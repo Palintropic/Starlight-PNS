@@ -13,13 +13,14 @@
 #
 # 有一条 AST 测试盯着这个模块不出现 `.exposures` / `.events` 属性访问 ——
 # 不是"现在没有"，是"以后也不许有"。
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Mapping, Dict, Optional, Sequence, Tuple
 
 from pns.models.action import LegalAction
 from pns.models.activation import ActivationDue
 from pns.models.event import EventType
+from pns.models.frozen import freeze_json_value, thaw_json_value
 from pns.models.observation import DEPARTED_PERCEIVED_TYPE, Observation
 from pns.models.world_state import WorldState
 from pns.runtime.agency.preconditions import legal_actions
@@ -61,6 +62,10 @@ class AgencyContext:
     # 的人：(角色 ID, 看见 ta 走的时刻)。在观察被裁剪**之前**从完整的自己的
     # 观察里派生，所以离场那条观察被数量预算挤掉了也还点得出名（FIX-46）。
     recent_departures: Tuple[Tuple[str, datetime], ...] = ()
+    # 此刻可互动 Picshare 帖子的公开只读快照（post_id -> 公开字段字典），
+    # 严格按 world.picshare.interactable_post_ids(character_id, now) 派生，
+    # 零 actor_id、零 author_character_id、零内部 source_event_id（WORLD-3 S2 §7.2）。
+    picshare_target_snapshots: Mapping[str, Mapping] = field(default_factory=dict)
 
     def has_legal(self, action_id, target_id: Optional[str] = None) -> bool:
         candidate = LegalAction(action_id=action_id, target_id=target_id)
@@ -101,6 +106,7 @@ class AgencyContext:
                 {"actor_id": actor, "at": at.isoformat()}
                 for actor, at in self.recent_departures
             ],
+            "picshare_target_snapshots": thaw_json_value(self.picshare_target_snapshots),
         }
 
 
@@ -227,6 +233,26 @@ def build_agency_context(
 
     legal, truncated = legal_actions(world, character_id, limit=max_legal_actions)
 
+    # WORLD-3 S2 §7.2：可互动帖子公开快照（与 interactable_post_ids 单一来源对齐，
+    # 仅含公开字段：post_id / account_id / display_handle / text / posted_at）。
+    raw_snapshots: Dict[str, Dict] = {}
+    for post_id in sorted(world.picshare.interactable_post_ids(character_id, world.clock)):
+        post = world.picshare.posts.get(post_id)
+        if post is None:
+            continue
+        account = world.social_accounts.get(post.account_id)
+        display_handle = account.display_handle if account is not None else post.account_id
+        raw_snapshots[post_id] = {
+            "post_id": post.post_id,
+            "account_id": post.account_id,
+            "display_handle": display_handle,
+            "text": post.text,
+            "posted_at": post.created_at.isoformat(),
+        }
+    frozen_snapshots = freeze_json_value(
+        raw_snapshots, path="picshare_target_snapshots", error=AgencyContextError
+    )
+
     co_located_ids = set(co_located)
     channel = tuple(
         cid
@@ -251,6 +277,7 @@ def build_agency_context(
         legal_actions_truncated=truncated,
         observations_truncated=observations_truncated,
         recent_departures=departures,
+        picshare_target_snapshots=frozen_snapshots,
     )
 
 

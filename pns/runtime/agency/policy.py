@@ -53,6 +53,8 @@ class PolicyDecision:
     proposals: Tuple[ActionProposal, ...] = ()
     rationale: str = ""
     detail: Mapping = field(default_factory=dict)
+    # 生成前冻结的传闻/召回证据快照（WORLD-3 S2 §7.3）；Router 判分直接复用。
+    grounded_evidence: Optional[object] = None
 
     def __post_init__(self) -> None:
         for proposal in self.proposals:

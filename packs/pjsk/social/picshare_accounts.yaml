@@ -1,0 +1,175 @@
+# packs/pjsk/social/picshare_accounts.yaml
+#
+# WORLD-3 S2 — 20 人原作对齐 Picshare 账号配置、授予、初始关注与可执行频率上限。
+#
+# 账号结构遵循 WORLD_3_PICSHARE_ST1_DESIGN.md (v6) §4.3：
+#   - 25 时：瑞希个人号、绘名双号（日常公开号 + 匿名画画号 haiiro_note）、奏匿名号 K、真冬只读浏览无发帖授予。
+#   - MMJ / L/n / WS：团体官方号；VBS：团队号 + 心羽摄影个人号。
+#   - 频率上限、口吻与隔离口径吸纳 WORLD_3_PICSHARE_S2_VOICE_GUIDE.md：
+#     * 低频即人设：超限直接丢弃，不排队补发。
+#     * 匿名号与本人号、同团号严格隔离：初始关注中禁止同团成员或本人关注匿名号。
+version: 1
+pack_id: pjsk
+
+accounts:
+  # ── 25 时、ナイトコードで。 ──────────────────────────────────────────
+  - account_id: acct_mizuki_main
+    display_handle: Amia
+    identity_link: public_self
+    visibility: public
+    unit_id: null
+    frequency_cap:
+      window_days: 7
+      max_posts: 4
+    voice_notes: "穿搭、手作服装、可爱小物；配文俏皮简短，评论区常调侃他人；不谈私事，被追问时打哈哈带过。"
+
+  - account_id: acct_ena_selfie
+    display_handle: enanan_daily
+    identity_link: public_self
+    visibility: public
+    unit_id: null
+    frequency_cap:
+      window_days: 7
+      max_posts: 2
+    voice_notes: "日常随拍与自拍；在意点赞与推荐流，配文短、直接，不写工整长句或正能量总结。"
+
+  - account_id: acct_ps_01
+    display_handle: haiiro_note
+    identity_link: pseudonymous
+    visibility: public
+    unit_id: null
+    frequency_cap:
+      window_days: 7
+      max_posts: 2
+    voice_notes: "匿名画画号，不挂 25 时名头；只发画，配文极短（如「练习」「没画完」）或留白，不在帖内表达情绪。"
+
+  - account_id: acct_ps_02
+    display_handle: K
+    identity_link: pseudonymous
+    visibility: public
+    unit_id: null
+    frequency_cap:
+      window_days: 30
+      max_posts: 1
+    voice_notes: "极低频，仅围绕作曲与作品发布；一行简短文字，不露脸、不发生活照、几乎不主动评论。"
+
+  # ── MORE MORE JUMP! ────────────────────────────────────────────────────
+  - account_id: acct_mmj_official
+    display_handle: MOREMOREJUMP_official
+    identity_link: unit_official
+    visibility: public
+    unit_id: mmj
+    frequency_cap:
+      window_days: 7
+      max_posts: 6
+    per_character_caps:
+      minori: { window_days: 7, max_posts: 6 }
+      haruka: { window_days: 7, max_posts: 2 }
+      airi: { window_days: 7, max_posts: 2 }
+      shizuku: { window_days: 7, max_posts: 1 }
+    voice_notes: "团体宣传、演出感想与粉丝反馈；经过筛选的职业内容，不转述传闻、不吐槽、不参与争论。"
+
+  # ── Leo/need ───────────────────────────────────────────────────────────
+  - account_id: acct_leoneed_official
+    display_handle: Leoneed_official
+    identity_link: unit_official
+    visibility: public
+    unit_id: leoneed
+    frequency_cap:
+      window_days: 7
+      max_posts: 6
+    per_character_caps:
+      saki: { window_days: 7, max_posts: 6 }
+      honami: { window_days: 7, max_posts: 1 }
+      ichika: { window_days: 7, max_posts: 1 }
+      shiho: { window_days: 30, max_posts: 1 }
+    voice_notes: "乐队练习、演出与感谢；咲希日常活力、穗波温和、一歌简短、志步极低频仅演出通知。"
+
+  # ── Vivid BAD SQUAD ────────────────────────────────────────────────────
+  - account_id: acct_kohane_photo
+    display_handle: koha_snap
+    identity_link: public_self
+    visibility: public
+    unit_id: null
+    frequency_cap:
+      window_days: 7
+      max_posts: 1
+    voice_notes: "摄影投稿事件驱动，动物与街头小风景，配文简短带一点不自信，在意点赞。"
+
+  - account_id: acct_vbs_official
+    display_handle: VividBADSQUAD_official
+    identity_link: unit_official
+    visibility: public
+    unit_id: vbs
+    frequency_cap:
+      window_days: 7
+      max_posts: 4
+    per_character_caps:
+      an: { window_days: 7, max_posts: 2 }
+      akito: { window_days: 7, max_posts: 1 }
+      kohane: { window_days: 7, max_posts: 1 }
+      toya: { window_days: 30, max_posts: 1 }
+    voice_notes: "街头音乐、演出与配信；杏带活动氛围、彰人克制冷淡、冬弥书面克制极低频。"
+
+  # ── ワンダーランズ×ショウタイム ────────────────────────────────────────
+  - account_id: acct_wxs_official
+    display_handle: WxS_WonderStage
+    identity_link: unit_official
+    visibility: public
+    unit_id: wxs
+    frequency_cap:
+      window_days: 7
+      max_posts: 6
+    per_character_caps:
+      tsukasa: { window_days: 7, max_posts: 6 }
+      emu: { window_days: 7, max_posts: 6 }
+      rui: { window_days: 7, max_posts: 1 }
+      nene: { window_days: 7, max_posts: 1 }
+    voice_notes: "演出与企划宣传；司与笑梦高频活泼、类简短带神秘感、宁宁低频以潜水点赞为主。"
+
+# 静态发帖授予（真冬无发帖授予，只读浏览）。
+grants:
+  mizuki: [acct_mizuki_main]
+  ena: [acct_ena_selfie, acct_ps_01]
+  kanade: [acct_ps_02]
+  mafuyu: []
+  minori: [acct_mmj_official]
+  haruka: [acct_mmj_official]
+  airi: [acct_mmj_official]
+  shizuku: [acct_mmj_official]
+  ichika: [acct_leoneed_official]
+  saki: [acct_leoneed_official]
+  honami: [acct_leoneed_official]
+  shiho: [acct_leoneed_official]
+  kohane: [acct_kohane_photo, acct_vbs_official]
+  an: [acct_vbs_official]
+  akito: [acct_vbs_official]
+  toya: [acct_vbs_official]
+  tsukasa: [acct_wxs_official]
+  emu: [acct_wxs_official]
+  nene: [acct_wxs_official]
+  rui: [acct_wxs_official]
+
+# 初始关注种子：跨团默认全空；团内仅装有原作基础的公开关注；
+# 严禁任何本人或同团成员初始关注 pseudonymous 匿名号。
+initial_follows:
+  mizuki: [acct_ena_selfie]
+  ena: [acct_mizuki_main]
+  kanade: []
+  mafuyu: []
+  minori: [acct_mmj_official]
+  haruka: [acct_mmj_official]
+  airi: [acct_mmj_official]
+  shizuku: [acct_mmj_official]
+  ichika: [acct_leoneed_official]
+  saki: [acct_leoneed_official]
+  honami: [acct_leoneed_official]
+  shiho: [acct_leoneed_official]
+  kohane: [acct_vbs_official]
+  an: [acct_vbs_official, acct_kohane_photo]
+  akito: [acct_vbs_official]
+  toya: [acct_vbs_official]
+  tsukasa: [acct_wxs_official]
+  emu: [acct_wxs_official]
+  nene: [acct_wxs_official]
+  rui: [acct_wxs_official]

@@ -1432,6 +1432,7 @@ class AutonomousRuntime:
             recent_lines=tuple(recent_lines[-_AUDIT_RECENT_LINES:]),
             task_instructions=DIALOGUE_OUTPUT_RULES,
             situation_facts=situation_facts,
+            grounded_evidence=plan.grounded_evidence,
         )
 
     @staticmethod

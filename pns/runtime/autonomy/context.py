@@ -21,11 +21,13 @@
 # 不是"现在没有"，是"以后也不许有"。
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Dict, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from pns.models.arrangement import ARRANGEMENT_PREFIX
 from pns.models.action import ActionId, LegalAction
+from pns.models.frozen import freeze_json_value, thaw_json_value
 from pns.models.observation import Observation
+from pns.models.picshare import PicshareError, decode_reply_target
 
 
 class GenerationContextError(ValueError):
@@ -116,6 +118,110 @@ class ActivationCue:
         return {"kind": self.kind, "at": self.at.isoformat(), "cue": self.cue}
 
 
+# 提示词里「【最近刷手机看到的】」传闻段落的条数上限（口吻单 §3.3：1-2 条，越旧越先淡出）。
+MAX_PICSHARE_RUMOR_LINES = 2
+
+
+@dataclass(frozen=True)
+class GroundedEvidenceSnapshot:
+    """生成前冻结的证据快照，供生成层与 Router 判分直接复用（WORLD-3 S2 §7.3）。
+
+    全部字段仅含公开展示名（display_handle）与已投影的回忆行，
+    绝不包含发帖者 actor_id 或内部 source_event_id。
+    """
+
+    rumor_lines: Tuple[str, ...] = ()
+    picshare_target_snapshot: Optional[Mapping] = None
+    recalled_memories: Tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        set_ = object.__setattr__
+        set_(self, "rumor_lines", tuple(str(line) for line in self.rumor_lines))
+        set_(self, "recalled_memories", tuple(str(line) for line in self.recalled_memories))
+        if self.picshare_target_snapshot is not None:
+            if not isinstance(self.picshare_target_snapshot, Mapping):
+                raise GenerationContextError("picshare_target_snapshot 必须是字典或 None")
+            set_(
+                self,
+                "picshare_target_snapshot",
+                freeze_json_value(
+                    self.picshare_target_snapshot,
+                    path="picshare_target_snapshot",
+                    error=GenerationContextError,
+                ),
+            )
+
+    def to_dict(self) -> Dict:
+        return {
+            "rumor_lines": list(self.rumor_lines),
+            "picshare_target_snapshot": (
+                thaw_json_value(self.picshare_target_snapshot)
+                if self.picshare_target_snapshot is not None
+                else None
+            ),
+            "recalled_memories": list(self.recalled_memories),
+        }
+
+
+def _relative_time_phrase(then_iso: Optional[str], now: datetime) -> str:
+    if not isinstance(then_iso, str) or not then_iso:
+        return "最近"
+    try:
+        then = datetime.fromisoformat(then_iso)
+    except ValueError:
+        return "最近"
+    minutes = max(0, int((now - then).total_seconds() // 60))
+    if minutes < 60:
+        return "刚才"
+    if minutes < 1440:
+        return f"{minutes // 60} 小时前"
+    days = minutes // 1440
+    if days == 1:
+        return "昨天"
+    if days == 2:
+        return "前天"
+    return f"{days} 天前"
+
+
+def extract_picshare_rumor_lines(
+    observations: Sequence[Observation],
+    now: datetime,
+    *,
+    limit: int = MAX_PICSHARE_RUMOR_LINES,
+) -> Tuple[str, ...]:
+    """从 picshare.browsed 观察里提取最多 limit 条最新传闻行（零 actor_id、零 event_id）。"""
+    collected: List[str] = []
+    for obs in reversed(observations):
+        perceived = obs.perceived
+        if perceived.get("type") != "picshare.browsed":
+            continue
+        when = _relative_time_phrase(obs.observed_at.isoformat(), now)
+        for post in perceived.get("seen_posts") or ():
+            if len(collected) >= limit:
+                break
+            handle = post.get("display_handle") or post.get("account_id") or "某账号"
+            text = post.get("text") or ""
+            collected.append(
+                f"{when}刷 Picshare 时，看到 @{handle} 发了：「{text}」（只是网上看到的，没亲眼见过，也没问过本人）"
+            )
+        if len(collected) >= limit:
+            break
+        for upd in perceived.get("own_updates") or ():
+            for reply in upd.get("new_replies") or ():
+                if len(collected) >= limit:
+                    break
+                handle = reply.get("display_handle") or reply.get("account_id") or "某账号"
+                text = reply.get("text") or ""
+                collected.append(
+                    f"{when}刷 Picshare 时，看到 @{handle} 在你动态下回复：「{text}」"
+                )
+            if len(collected) >= limit:
+                break
+        if len(collected) >= limit:
+            break
+    return tuple(collected)
+
+
 @dataclass(frozen=True)
 class GenerationContext:
     """一次"这个角色此刻说什么"所能依据的全部信息。
@@ -155,6 +261,10 @@ class GenerationContext:
     arrangement_cues: Tuple[Mapping, ...] = ()
     # Agency 在裁剪观察之前派生的"刚才从这里离开的人"：(角色 ID, 时刻)。
     recent_departures: Tuple[Tuple[str, datetime], ...] = ()
+    # 回复或点赞 Picshare 帖子时的公开目标快照（零 actor_id、零 source_event_id）。
+    picshare_target_snapshot: Optional[Mapping] = None
+    # 本次生成前冻结的证据快照，Router 判分直接复用。
+    grounded_evidence: Optional[GroundedEvidenceSnapshot] = None
 
     def __post_init__(self) -> None:
         set_ = object.__setattr__
@@ -197,6 +307,24 @@ class GenerationContext:
                     "recent_departures 只能包含 (角色 ID, datetime)"
                 )
         set_(self, "recent_departures", departures)
+        if self.picshare_target_snapshot is not None:
+            if not isinstance(self.picshare_target_snapshot, Mapping):
+                raise GenerationContextError("picshare_target_snapshot 必须是字典或 None")
+            set_(
+                self,
+                "picshare_target_snapshot",
+                freeze_json_value(
+                    self.picshare_target_snapshot,
+                    path="picshare_target_snapshot",
+                    error=GenerationContextError,
+                ),
+            )
+        if self.grounded_evidence is not None and not isinstance(
+            self.grounded_evidence, GroundedEvidenceSnapshot
+        ):
+            raise GenerationContextError(
+                "grounded_evidence 必须是 GroundedEvidenceSnapshot 或 None"
+            )
 
     @property
     def observed_lines(self) -> Tuple[str, ...]:
@@ -249,25 +377,58 @@ class GenerationContext:
                 {"actor_id": actor, "at": at.isoformat()}
                 for actor, at in self.recent_departures
             ],
+            "picshare_target_snapshot": (
+                thaw_json_value(self.picshare_target_snapshot)
+                if self.picshare_target_snapshot is not None
+                else None
+            ),
+            "grounded_evidence": (
+                self.grounded_evidence.to_dict()
+                if self.grounded_evidence is not None
+                else None
+            ),
         }
 
 
 # 一条观察在生成上下文里可以出现的字段。白名单式的 —— 没登记的键一个都
 # 不出现，尤其是曝光理由码。黑名单迟早会漏。
-_PERCEIVED_KEYS = ("type", "actor_id", "text", "char_name", "location_id", "channel_id")
+_PERCEIVED_KEYS = (
+    "type",
+    "actor_id",
+    "text",
+    "char_name",
+    "location_id",
+    "channel_id",
+    "seen_posts",
+    "own_updates",
+    "post_id",
+    "account_id",
+    "reply_to_post_id",
+    "target_post_id",
+    "title",
+)
 
 
 def _perceived(observation: Observation) -> Dict:
-    """一条**自己的**观察，删减成提示词那一侧可以看见的样子。"""
+    """一条**自己的**观察，删减成提示词那一侧可以看见的样子。
+
+    对于 Picshare 观察，物理剥离内部 source_event_id（仅留在 Observation 对象上
+    供存档溯源），杜绝从内部事件 ID 反推发帖者或系统时序（WORLD-3 S2 §7.2）。
+    """
     perceived = observation.perceived
-    return {
-        "source_event_id": observation.source_event_id,
+    kind = str(perceived.get("type") or "")
+    out: Dict = {
         "observed_at": observation.observed_at.isoformat(),
         "line": observation.render_line(),
         **{
-            key: perceived[key] for key in _PERCEIVED_KEYS if key in perceived
+            key: thaw_json_value(perceived[key])
+            for key in _PERCEIVED_KEYS
+            if key in perceived
         },
     }
+    if not kind.startswith("picshare."):
+        out["source_event_id"] = observation.source_event_id
+    return out
 
 
 def build_generation_context(
@@ -288,6 +449,33 @@ def build_generation_context(
     character_id = getattr(agency_context, "character_id", None)
     if not isinstance(character_id, str) or not character_id:
         raise GenerationContextError("agency_context 必须带上 character_id")
+
+    target_snapshot = None
+    if choice.action_id in (ActionId.PICSHARE_REPLY, ActionId.PICSHARE_LIKE):
+        snapshots = getattr(agency_context, "picshare_target_snapshots", None) or {}
+        target_post_id = choice.target_id
+        if choice.action_id is ActionId.PICSHARE_REPLY and isinstance(target_post_id, str):
+            try:
+                target_post_id, _ = decode_reply_target(target_post_id)
+            except PicshareError as e:
+                raise GenerationContextError(f"Picshare 回复目标不合法: {e}") from e
+        if target_post_id not in snapshots:
+            raise GenerationContextError(
+                f"角色 '{character_id}' 缺少可互动帖子 '{target_post_id}' 的公开快照"
+            )
+        target_snapshot = thaw_json_value(snapshots[target_post_id])
+
+    observations_tuple = tuple(agency_context.observations)
+    recalled_tuple = tuple(recalled)
+    rumor_lines = extract_picshare_rumor_lines(
+        observations_tuple, agency_context.observed_at
+    )
+    grounded = GroundedEvidenceSnapshot(
+        rumor_lines=rumor_lines,
+        picshare_target_snapshot=target_snapshot,
+        recalled_memories=recalled_tuple,
+    )
+
     return GenerationContext(
         character_id=character_id,
         # 收窄就是这一行：整条到期记录在这里变成角色看得见的那一点点。
@@ -311,13 +499,15 @@ def build_generation_context(
         perceived_characters=tuple(agency_context.perceived_characters),
         co_located_characters=tuple(agency_context.co_located_characters),
         channel_characters=tuple(agency_context.channel_characters),
-        observations=tuple(agency_context.observations),
-        recalled=tuple(recalled),
+        observations=observations_tuple,
+        recalled=recalled_tuple,
         legal_actions=tuple(agency_context.legal_actions),
         observations_truncated=agency_context.observations_truncated,
         legal_actions_truncated=agency_context.legal_actions_truncated,
         recall_truncated=bool(recall_truncated),
         recent_departures=tuple(getattr(agency_context, "recent_departures", ())),
+        picshare_target_snapshot=target_snapshot,
+        grounded_evidence=grounded,
     )
 
 
@@ -325,8 +515,11 @@ __all__ = [
     "CHARACTER_VISIBLE_PAYLOAD_KEYS",
     "DIALOGUE_OUTPUT_RULES",
     "MAX_CUE_CHARS",
+    "MAX_PICSHARE_RUMOR_LINES",
     "ActivationCue",
     "GenerationContext",
     "GenerationContextError",
+    "GroundedEvidenceSnapshot",
     "build_generation_context",
+    "extract_picshare_rumor_lines",
 ]

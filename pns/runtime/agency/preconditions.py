@@ -11,6 +11,7 @@
 #      说明有条件是从别处偷偷加进来的。有测试盯着这个映射跟枚举完全相等。
 #   2. 求值是**纯函数**：只读世界，不改世界。同一份世界快照必须给出同一个
 #      答案 —— 提交那一刻要拿它重判一遍，判出不同结果只能是因为世界变了。
+from functools import lru_cache
 from typing import Callable, Dict, Optional, Tuple
 
 from pns.models.action import (
@@ -31,6 +32,7 @@ from pns.models.picshare import (
     validate_picshare_post_id,
     validate_social_account_id,
 )
+from pns.models.picshare_pack import PicshareAccountCatalog, load_picshare_accounts
 from pns.models.world_state import Availability, WorldState
 
 
@@ -153,11 +155,28 @@ def _actor_may_post_to_account(
     return account_id is not None and world.may_post_to_account(actor, account_id)
 
 
+@lru_cache(maxsize=1)
+def _default_picshare_catalog() -> Optional[PicshareAccountCatalog]:
+    try:
+        return load_picshare_accounts()
+    except Exception:
+        return None
+
+
 def _picshare_post_cooldown_elapsed(
     world: WorldState, actor: str, target: Optional[str]
 ) -> bool:
     last = world.picshare.last_post_at.get(actor)
-    return last is None or (world.clock - last) >= DEFAULT_POST_COOLDOWN
+    if last is not None and (world.clock - last) < DEFAULT_POST_COOLDOWN:
+        return False
+    account_id = _extract_account_id(target)
+    if account_id is not None:
+        catalog = _default_picshare_catalog()
+        if catalog is not None and catalog.post_cap_exceeded(
+            world.picshare, actor, account_id, world.clock
+        ):
+            return False
+    return True
 
 
 def _target_post_exists(

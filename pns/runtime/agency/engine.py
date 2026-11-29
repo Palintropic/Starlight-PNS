@@ -217,6 +217,8 @@ class ProposalPlan:
     # 前置门的结论（PLAN-1）。它带着这次认知读到的观察日志游标，提交时写进
     # 记录，下一次前置门从那里往后数新观察。
     planning: Optional[PlanProposal] = None
+    # 生成前冻结的传闻/召回证据快照（WORLD-3 S2 §7.3）；判分直接复用。
+    grounded_evidence: Optional[object] = None
 
     @property
     def would_act(self) -> bool:
@@ -403,10 +405,11 @@ class AgencyEngine:
 
     # ── 前置门 ──────────────────────────────────────────────────────────
     def _plan(self, due: ActivationDue, character_id: str, context: AgencyContext) -> PlanProposal:
-        """这条到期此刻过不过前置门。纯读取。
+        """这条到期此刻过不过前置门。
 
         只读这个角色自己的观察（游标之后那一段）和自己的 Agency 记录，世界的
-        其它部分全部经由 AgencyContext。
+        其它部分全部经由 AgencyContext。对于未消费的非空 picshare.browsed 观察，
+        按每角色单槽原子租约（claimed_browse_wake）领取一次唤醒，绝不被后到观察覆盖。
         """
         observations = self._state.observations
         cursor = len(observations)
@@ -418,6 +421,21 @@ class AgencyEngine:
             raise AgencyEngineError(
                 f"记录 '{last.due_id}' 的观察游标 {since} 超过了观察日志长度 {cursor}"
             )
+        picshare_browse_wake = False
+        existing_claim = self._state.claimed_browse_wake.get(character_id)
+        if existing_claim is not None:
+            # 每角色至多一个在途租约：同一 due_id 继续沿用（不覆盖下标），
+            # 其他 due_id 禁止领取或覆盖。
+            picshare_browse_wake = existing_claim[1] == due.due_id
+        else:
+            consumed = self._state.consumed_browse_obs_index.get(character_id, -1)
+            latest_idx = observations.latest_nonempty_picshare_browse_index(
+                character_id, consumed
+            )
+            if latest_idx is not None:
+                picshare_browse_wake = self._state.claim_browse_wake(
+                    character_id, latest_idx, due.due_id
+                )
         planning_context = build_planning_context(
             context,
             reply=_reply_source(due) is not None,
@@ -426,6 +444,7 @@ class AgencyEngine:
                 character_id, since
             ),
             last_charged_at=last.decided_at if last is not None else None,
+            picshare_browse_wake=picshare_browse_wake,
         )
         minutes = self._budget.quiet_cooldown_minutes
         return plan_activation(
@@ -539,7 +558,13 @@ class AgencyEngine:
             proposed_at = self.clock
             planning: Optional[PlanProposal] = None
 
-            def plan(verdict, proposal=None, detail=None, rationale="") -> ProposalPlan:
+            def plan(
+                verdict,
+                proposal=None,
+                detail=None,
+                rationale="",
+                grounded_evidence=None,
+            ) -> ProposalPlan:
                 return ProposalPlan(
                     due=due,
                     character_id=character_id,
@@ -550,6 +575,7 @@ class AgencyEngine:
                     detail=dict(detail or {}),
                     rationale=rationale,
                     planning=planning,
+                    grounded_evidence=grounded_evidence,
                 )
 
             closure = self._closure(due, character_id)
@@ -669,7 +695,12 @@ class AgencyEngine:
                 detail=refusal,
                 rationale=decision.rationale,
             )
-        return plan(AgencyOutcome.ACTED, proposal=proposal, rationale=decision.rationale)
+        return plan(
+            AgencyOutcome.ACTED,
+            proposal=proposal,
+            rationale=decision.rationale,
+            grounded_evidence=decision.grounded_evidence,
+        )
 
     def _refuse_proposal(
         self, context: AgencyContext, proposal: ActionProposal
@@ -808,6 +839,9 @@ class AgencyEngine:
                 state.activation_outbox._acknowledge(due.due_id)
             except ActivationOutboxError as e:
                 raise AgencyEngineError(str(e)) from e
+
+            # WORLD-3 S2 §7.1：终局提交时在同一原子事务内推进已消费浏览下标并释放单槽租约。
+            state.settle_browse_wake(plan.character_id, due.due_id)
 
             state.arrangements = state.arrangements.offer(record)
 

@@ -27,12 +27,18 @@ from typing import Dict, Optional, Sequence, Tuple
 
 from pns.models.event import AUTHORITY_EVENT_TYPES, Event
 from pns.models.memory import (
+    EpistemicStatus,
     MemoryClass,
     MemoryError,
+    MemoryOrigin,
     MemoryRecord,
     MemoryStore,
+    MemoryTransformation,
     current_fact_ids,
     derive_memory_id,
+    derived_memory_dimensions,
+    derived_salience,
+    describe_observation,
     fact_already_known,
 )
 from pns.models.observation import Observation
@@ -166,6 +172,75 @@ class MemoryEncoder:
             decisions = self.encode(state.observations.for_event(event.event_id))
         return projection, decisions
 
+    def record_correction(
+        self, observation: Observation, corrects_memory_id: str
+    ) -> EncodingDecision:
+        """Article VI 只追加更正：保留原 reported 记忆不动，追加指向它的更正记录。"""
+        self._require_observation(observation)
+        if not isinstance(corrects_memory_id, str) or not corrects_memory_id:
+            raise MemoryEncoderError("corrects_memory_id 必须是非空字符串")
+        store = self.store
+        if not store.has(corrects_memory_id):
+            raise MemoryEncoderError(f"被更正的原记忆不存在: {corrects_memory_id!r}")
+        target = store.get(corrects_memory_id)
+        owner = observation.observer_id
+        if target.owner_id != owner:
+            raise MemoryEncoderError(
+                f"不能用 '{owner}' 的观察去更正 '{target.owner_id}' 的记忆"
+            )
+        memory_id = derive_memory_id(
+            owner,
+            observation.source_event_id,
+            MemoryClass.EPISODIC,
+            corrects_memory_id=corrects_memory_id,
+        )
+        if store.has(memory_id):
+            return EncodingDecision(
+                observation_id=observation.observation_id,
+                owner_id=owner,
+                outcome=EncodingOutcome.SKIPPED_DUPLICATE,
+                memory_class=MemoryClass.EPISODIC,
+                detail={"memory_id": memory_id},
+            )
+        encoded_at = self.clock
+        salience = derived_salience(observation)
+        record = MemoryRecord(
+            owner_id=owner,
+            memory_class=MemoryClass.EPISODIC,
+            source_event_id=observation.source_event_id,
+            observed_at=observation.observed_at,
+            encoded_at=encoded_at,
+            content={
+                "kind": "correction",
+                "corrects_memory_id": corrects_memory_id,
+                "about": observation.perceived.get("actor_id"),
+                "summary": describe_observation(observation),
+            },
+            salience=salience,
+            origin=MemoryOrigin.DIRECT_EXPERIENCE,
+            transformation=MemoryTransformation.SUMMARIZED,
+            epistemic_status=EpistemicStatus.CORRECTED,
+            corrects_memory_id=corrects_memory_id,
+            provenance={
+                "kind": "observation",
+                "encoder": self._name,
+                "reason": observation.reason.value,
+            },
+        )
+        with self._state.atomic_commit():
+            try:
+                self._state.record_memories((record,))
+            except MemoryError as e:
+                raise MemoryEncoderError(str(e)) from e
+        return EncodingDecision(
+            observation_id=observation.observation_id,
+            owner_id=owner,
+            outcome=EncodingOutcome.ENCODED,
+            memory_class=MemoryClass.EPISODIC,
+            memory_id=memory_id,
+            detail={"salience": salience, "corrects_memory_id": corrects_memory_id},
+        )
+
     # ── 单条观察 ────────────────────────────────────────────────────────
     def _encode_one(
         self, observation: Observation, encoded_at: datetime
@@ -276,6 +351,7 @@ class MemoryEncoder:
                     },
                 )
 
+        origin, transformation, epistemic_status = derived_memory_dimensions(observation)
         record = MemoryRecord(
             owner_id=owner,
             memory_class=draft.memory_class,
@@ -284,6 +360,9 @@ class MemoryEncoder:
             encoded_at=encoded_at,
             content=draft.content,
             salience=draft.salience,
+            origin=origin,
+            transformation=transformation,
+            epistemic_status=epistemic_status,
             provenance={
                 "kind": "observation",
                 "encoder": self._name,

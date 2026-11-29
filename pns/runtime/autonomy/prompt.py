@@ -211,6 +211,22 @@ def _action_line(context: GenerationContext, channels) -> str:
         return f"你现在要在「{_display(channels, context.target_id)}」里发一条消息。"
     if context.action_id is ActionId.SPEAK_HERE:
         return "你现在要在你所在的地方开口说一句话。"
+    if context.action_id is ActionId.PICSHARE_POST:
+        return (
+            "你现在要在 Picshare 上发一条纯文字动态。"
+            "不需要硬凑长句、情绪总结或话题标签堆叠；如果没有自然想发的，直接输出 <ABSTAIN>。"
+        )
+    if context.action_id is ActionId.PICSHARE_REPLY:
+        snap = context.picshare_target_snapshot
+        if snap is not None:
+            handle = snap.get("display_handle") or snap.get("account_id") or "对方"
+            return (
+                f"你现在要在 Picshare 上回复 @{handle} 的这条动态。"
+                "保持你平时的回复习惯，没有想回的就输出 <ABSTAIN>。"
+            )
+        return "你现在要在 Picshare 上回复一条动态。"
+    if context.action_id is ActionId.PICSHARE_LIKE:
+        return "你现在要给一条 Picshare 动态点赞。"
     # 目录以后会长出别的需要台词的动作。到那时这里要补一条它自己的说法，
     # 而不是让它悄悄套用上面某一条。
     return f"你现在要做的事：{context.action_id.value}。"
@@ -342,6 +358,26 @@ def render_situation(
                 for line in recalled
             )
         )
+
+    # WORLD-3 S2（口吻单 §3.2）：Picshare 刷到的动态作为独立传闻段落呈现，
+    # 绝不与亲眼所见的感知段落混排，且不出现 unverified 等系统标签。
+    rumor_lines = (
+        context.grounded_evidence.rumor_lines
+        if context.grounded_evidence is not None
+        else ()
+    )
+    if rumor_lines:
+        parts.append(
+            "【最近刷手机看到的】\n"
+            + "\n".join(f"- {line}" for line in rumor_lines)
+            + "\n（这些只是网上看到的，提到时要带着「网上看到说……」「好像……？」之类的限定；当事人在场时直接问本人，不要当成亲眼见过的事实。）"
+        )
+
+    if context.picshare_target_snapshot is not None:
+        snap = context.picshare_target_snapshot
+        handle = snap.get("display_handle") or snap.get("account_id") or "某账号"
+        text = snap.get("text") or ""
+        parts.append(f"【你要回复的 Picshare 动态】\n- @{handle}：「{text}」")
 
     for arrangement in context.arrangement_cues:
         parts.append(f"【安排·推定计划】{arrangement['cue']}")

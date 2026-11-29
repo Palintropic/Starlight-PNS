@@ -71,6 +71,9 @@ class AuditRequest:
     # 从当前世界重建出的角色作用域事实。只告诉 Router 这名角色自己的位置、
     # 频道，以及谁是同地/仅在线；不把完整 WorldState 交给判分器。
     situation_facts: tuple = ()
+    # 生成前冻结的证据快照（WORLD-3 S2 §7.3）：与生成层复用同一份冻结传闻/召回证据，
+    # 绝不在判分时重新扫描当前日志。
+    grounded_evidence: Optional[object] = None
 
     @property
     def text(self) -> str:
@@ -89,6 +92,11 @@ class AuditRequest:
             "recent_lines": list(self.recent_lines),
             "task_instructions": list(self.task_instructions),
             "situation_facts": list(self.situation_facts),
+            "grounded_evidence": (
+                self.grounded_evidence.to_dict()
+                if hasattr(self.grounded_evidence, "to_dict")
+                else self.grounded_evidence
+            ),
         }
 
 
