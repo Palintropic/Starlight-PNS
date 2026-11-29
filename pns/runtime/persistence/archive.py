@@ -50,9 +50,9 @@ from pns.runtime.world2_replay import WorldReplayError, verify_world2_history
 # 一律响亮拒绝，绝不"尽量读读看"。
 #
 # 版本 3：事件历史分卷（见文件头）。版本 2 就是"没有分卷的存档"，原样可读；
-# 版本 4 增加安排簿、提供证据与补跑目标；版本 2/3 显式迁移后统一写版本 4。
-WORLD_ARCHIVE_VERSION = 4
-READABLE_ARCHIVE_VERSIONS = frozenset({2, 3, 4})
+# 版本 4 增加安排簿、提供证据与补跑目标；版本 5 增加 Picshare 社交状态与全版本孤儿曝光拒收。
+WORLD_ARCHIVE_VERSION = 5
+READABLE_ARCHIVE_VERSIONS = frozenset({2, 3, 4, 5})
 # 版本 1 是 WORLD-1 之前的存档（旧 nightcord / deploy-smoke 世界）。2026-09-26 这些
 # 世界已退役：存档保留、不改写、不迁移，本进程明确拒绝加载它们。
 RETIRED_ARCHIVE_VERSIONS = frozenset({1})
@@ -500,6 +500,11 @@ class WorldArchive:
             raise ArchiveError("只能从 SessionState 捕获世界存档")
         if state.world_state is None:
             raise ArchiveError("没有权威 WorldState 的会话不是一个世界")
+        for decision in state.exposures.decisions():
+            if not state.events.has(decision.event_id):
+                raise ArchiveError(
+                    f"世界 '{world_id}' 存在无来源孤儿曝光判定 '{decision.event_id}'，拒绝写入 v5 存档"
+                )
         return cls.from_state_payload(
             world_id, state.to_dict(), revision=revision, saved_at=saved_at
         )
@@ -539,6 +544,8 @@ class WorldArchive:
         clock = _parse_clock(world_payload["clock"], "世界时钟")
         _cross_check(world_id, session_id, clock, state)
         _check_active(segments, state)
+        if not segments:
+            _check_no_orphan_exposures_in_payload(world_id, state)
         return cls(
             world_id=world_id,
             session_id=session_id,
@@ -749,6 +756,12 @@ class WorldArchive:
             raise ArchiveError("恢复出来的会话身份跟信封对不上")
         if state.world_state is None or state.world_state.clock != self.clock:
             raise ArchiveError("恢复出来的世界时钟跟信封对不上")
+        # 全版本无条件拒收无来源孤儿曝光（WORLD-3 R2）：避免损坏旧档恢复后首次写 v5 自锁。
+        for decision in state.exposures.decisions():
+            if not state.events.has(decision.event_id):
+                raise ArchiveError(
+                    f"世界 '{self.world_id}' 的存档包含无来源孤儿曝光判定: '{decision.event_id}'"
+                )
         # WORLD-2：用过入住 / 地点扩展的世界，从重放基准加后缀重放，与快照逐项互验。
         # 从没用过的存档这一步什么都不做。它要用提交边界的状态效果重放，所以放在
         # 运行时这一层，不在 SessionState.from_dict（models 不依赖 runtime）。
@@ -757,3 +770,28 @@ class WorldArchive:
         except WorldReplayError as e:
             raise ArchiveError(f"世界 '{self.world_id}' 的 WORLD-2 记录没通过互验: {e}") from e
         return state
+
+
+def _check_no_orphan_exposures_in_payload(world_id: str, state_payload: Mapping) -> None:
+    """写盘前核验无分卷快照中的每一条曝光判定都有对应事件，杜绝写出无法恢复的 v5 档。"""
+    events_section = state_payload.get("events")
+    exposures_section = state_payload.get("exposures")
+    if not isinstance(events_section, Mapping) or not isinstance(exposures_section, Mapping):
+        return
+    event_list = events_section.get("events")
+    decision_list = exposures_section.get("decisions")
+    if not isinstance(event_list, list) or not isinstance(decision_list, list):
+        return
+    event_ids = {
+        item.get("event_id")
+        for item in event_list
+        if isinstance(item, Mapping) and isinstance(item.get("event_id"), str)
+    }
+    for item in decision_list:
+        if not isinstance(item, Mapping):
+            continue
+        eid = item.get("event_id")
+        if not isinstance(eid, str) or eid not in event_ids:
+            raise ArchiveError(
+                f"世界 '{world_id}' 存在无来源孤儿曝光判定 '{eid}'，拒绝写入 v5 存档"
+            )

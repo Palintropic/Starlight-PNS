@@ -13,6 +13,7 @@ from typing import Dict, List, Optional, Set
 
 from pns.models.channel import ChannelRegistry
 from pns.models.location import LocationGraph, access_admits
+from pns.models.picshare import PicshareError, PicshareState, SocialAccount
 
 
 class WorldStateError(ValueError):
@@ -122,6 +123,11 @@ class WorldState:
     #   channel_grants:  角色 → {channel_id}
     location_grants: Dict[str, Dict[str, str]] = field(default_factory=dict)
     channel_grants: Dict[str, Set[str]] = field(default_factory=dict)
+    # Picshare 静态账号与发帖授予（WORLD-3）：只能通过 world.social_accounts_extended
+    # 权威操作装入（只增不改），初始全空。
+    social_accounts: Dict[str, SocialAccount] = field(default_factory=dict)
+    social_account_grants: Dict[str, Set[str]] = field(default_factory=dict)
+    picshare: PicshareState = field(default_factory=PicshareState)
 
     def __post_init__(self) -> None:
         """Own and validate all mutable state supplied at construction time."""
@@ -159,6 +165,27 @@ class WorldState:
             character_id: set(grants)
             for character_id, grants in self.channel_grants.items()
         }
+        try:
+            self.social_accounts = {
+                account_id: (
+                    account
+                    if isinstance(account, SocialAccount)
+                    else SocialAccount.from_dict(account)
+                )
+                for account_id, account in self.social_accounts.items()
+            }
+            self.social_account_grants = {
+                character_id: set(grants)
+                for character_id, grants in self.social_account_grants.items()
+                if grants
+            }
+            self.picshare = (
+                self.picshare
+                if isinstance(self.picshare, PicshareState)
+                else PicshareState.from_dict(self.picshare)
+            )
+        except PicshareError as e:
+            raise WorldStateError(str(e)) from None
         # 挂在 SessionState 上之后，由它装一个写守卫：会话关上（fence）之后、
         # 或处在只读快照块里时，这里的每个写方法都会失败。它不是世界状态的一部分，
         # 不进存档、不参与相等性比较；没挂到会话上的 WorldState（建世界、测试）
@@ -255,6 +282,25 @@ class WorldState:
                     raise WorldStateError(
                         f"角色 '{character_id}' 在频道 '{channel_id}' 里，但不是它的成员"
                     )
+        for account_id, account in self.social_accounts.items():
+            if not isinstance(account, SocialAccount):
+                raise WorldStateError(f"social_accounts['{account_id}'] 必须是 SocialAccount")
+            if account_id != account.account_id:
+                raise WorldStateError(
+                    f"social_accounts 键 {account_id!r} 与 account.account_id "
+                    f"{account.account_id!r} 不一致"
+                )
+        for character_id, grants in self.social_account_grants.items():
+            self._require_character_id(character_id)
+            for account_id in grants:
+                if account_id not in self.social_accounts:
+                    raise WorldStateError(
+                        f"角色 '{character_id}' 的社交账号授予引用了未知账号: {account_id!r}"
+                    )
+        try:
+            self.picshare.validate(self.social_accounts, known, self.clock)
+        except PicshareError as e:
+            raise WorldStateError(str(e)) from None
 
     # ── 时间 ────────────────────────────────────────────────────────────
     @property
@@ -334,6 +380,41 @@ class WorldState:
     def may_join(self, character_id: str, channel_id: str) -> bool:
         """这个角色是不是这个频道的成员（有没有资格加入，不是此刻在不在）。"""
         return channel_id in self.channel_grants.get(character_id, set())
+
+    def may_post_to_account(self, character_id: str, account_id: str) -> bool:
+        """这个角色是否有权使用指定 Picshare 账号发帖或回复。"""
+        return (
+            account_id in self.social_accounts
+            and account_id in self.social_account_grants.get(character_id, set())
+        )
+
+    def social_accounts_for(self, character_id: str) -> List[str]:
+        return sorted(self.social_account_grants.get(character_id, set()))
+
+    def has_empty_social_state(self) -> bool:
+        """账号、授予与 Picshare 状态是否三者全空（首份 v2 基准与无基准快照不变量）。"""
+        return (
+            not self.social_accounts
+            and not self.social_account_grants
+            and self.picshare.is_empty()
+        )
+
+    def _install_social_accounts(
+        self,
+        accounts: Dict[str, SocialAccount],
+        grants: Dict[str, Set[str]],
+        follows: Dict[str, Set[str]],
+    ) -> None:
+        """只增不改地装入社交账号、发帖授予与初始关注。只给 world.social_accounts_extended 用。"""
+        self._check_writable()
+        for account_id, account in accounts.items():
+            self.social_accounts[account_id] = account
+        for character_id, account_ids in grants.items():
+            if account_ids:
+                self.social_account_grants.setdefault(character_id, set()).update(account_ids)
+        for character_id, account_ids in follows.items():
+            if account_ids:
+                self.picshare.follows.setdefault(character_id, set()).update(account_ids)
 
     def _replace_locations(self, graph: LocationGraph) -> None:
         """整体换上一张新的地点图。**只给 WORLD-2 的地点扩展用**（事件提交边界）。
@@ -513,6 +594,12 @@ class WorldState:
             # 事务内整体换引用；失败时换回旧引用，不解冻、不就地改旧图。
             "locations": self.locations,
             "channels": self.channels,
+            "social_accounts": dict(self.social_accounts),
+            "social_account_grants": {
+                character_id: set(grants)
+                for character_id, grants in self.social_account_grants.items()
+            },
+            "picshare": self.picshare.snapshot(),
         }
 
     def _restore_mutable_state(self, snapshot: Dict) -> None:
@@ -543,6 +630,12 @@ class WorldState:
         }
         self.locations = snapshot["locations"]
         self.channels = snapshot["channels"]
+        self.social_accounts = dict(snapshot["social_accounts"])
+        self.social_account_grants = {
+            character_id: set(grants)
+            for character_id, grants in snapshot["social_account_grants"].items()
+        }
+        self.picshare.restore(snapshot["picshare"])
 
     # ── 序列化 ──────────────────────────────────────────────────────────
     def to_dict(self) -> Dict:
@@ -576,6 +669,16 @@ class WorldState:
                 character_id: sorted(grants)
                 for character_id, grants in self.channel_grants.items()
             },
+            "social_accounts": {
+                account_id: self.social_accounts[account_id].to_dict()
+                for account_id in sorted(self.social_accounts)
+            },
+            "social_account_grants": {
+                character_id: sorted(grants)
+                for character_id, grants in sorted(self.social_account_grants.items())
+                if grants
+            },
+            "picshare": self.picshare.to_dict(),
         }
 
     @classmethod
@@ -601,6 +704,12 @@ class WorldState:
                 character_id: set(grants)
                 for character_id, grants in payload.get("channel_grants", {}).items()
             },
+            social_accounts=dict(payload.get("social_accounts", {})),
+            social_account_grants={
+                character_id: set(grants)
+                for character_id, grants in payload.get("social_account_grants", {}).items()
+            },
+            picshare=PicshareState.from_dict(payload.get("picshare")),
         )
 
     @staticmethod

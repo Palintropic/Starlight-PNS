@@ -21,6 +21,13 @@ from pns.models.action import (
     action_definition,
     catalogue_ids,
 )
+from pns.models.picshare import (
+    DEFAULT_POST_COOLDOWN,
+    DEFAULT_REPLY_COOLDOWN,
+    PicshareError,
+    decode_reply_target,
+    encode_reply_target,
+)
 from pns.models.world_state import Availability, WorldState
 
 
@@ -99,6 +106,81 @@ def _actor_may_join_target_channel(
     return target is not None and world.may_join(actor, target)
 
 
+def _extract_account_id(target: Optional[str]) -> Optional[str]:
+    if not isinstance(target, str) or not target:
+        return None
+    if "@" in target:
+        try:
+            _, account_id = decode_reply_target(target)
+        except PicshareError:
+            return None
+        return account_id
+    return target
+
+
+def _extract_post_id(target: Optional[str]) -> Optional[str]:
+    if not isinstance(target, str) or not target:
+        return None
+    if "@" in target:
+        try:
+            post_id, _ = decode_reply_target(target)
+        except PicshareError:
+            return None
+        return post_id
+    return target
+
+
+def _target_account_exists(
+    world: WorldState, actor: str, target: Optional[str]
+) -> bool:
+    account_id = _extract_account_id(target)
+    return account_id is not None and account_id in world.social_accounts
+
+
+def _actor_may_post_to_account(
+    world: WorldState, actor: str, target: Optional[str]
+) -> bool:
+    account_id = _extract_account_id(target)
+    return account_id is not None and world.may_post_to_account(actor, account_id)
+
+
+def _picshare_post_cooldown_elapsed(
+    world: WorldState, actor: str, target: Optional[str]
+) -> bool:
+    last = world.picshare.last_post_at.get(actor)
+    return last is None or (world.clock - last) >= DEFAULT_POST_COOLDOWN
+
+
+def _target_post_exists(
+    world: WorldState, actor: str, target: Optional[str]
+) -> bool:
+    post_id = _extract_post_id(target)
+    return post_id is not None and post_id in world.picshare.posts
+
+
+def _actor_has_seen_target_post(
+    world: WorldState, actor: str, target: Optional[str]
+) -> bool:
+    post_id = _extract_post_id(target)
+    if post_id is None:
+        return False
+    return post_id in world.picshare.interactable_post_ids(actor, world.clock)
+
+
+def _picshare_reply_cooldown_elapsed(
+    world: WorldState, actor: str, target: Optional[str]
+) -> bool:
+    last = world.picshare.last_reply_at.get(actor)
+    return last is None or (world.clock - last) >= DEFAULT_REPLY_COOLDOWN
+
+
+def _actor_not_yet_liked_post(
+    world: WorldState, actor: str, target: Optional[str]
+) -> bool:
+    post_id = _extract_post_id(target)
+    return post_id is not None and not world.picshare.has_liked(actor, post_id)
+
+
 _EVALUATORS: Dict[
     Precondition, Callable[[WorldState, str, Optional[str]], bool]
 ] = {
@@ -113,6 +195,13 @@ _EVALUATORS: Dict[
     Precondition.ACTOR_NOT_IN_TARGET_CHANNEL: _actor_not_in_target_channel,
     Precondition.ACTOR_MAY_ENTER_TARGET_LOCATION: _actor_may_enter_target_location,
     Precondition.ACTOR_MAY_JOIN_TARGET_CHANNEL: _actor_may_join_target_channel,
+    Precondition.TARGET_ACCOUNT_EXISTS: _target_account_exists,
+    Precondition.ACTOR_MAY_POST_TO_ACCOUNT: _actor_may_post_to_account,
+    Precondition.PICSHARE_POST_COOLDOWN_ELAPSED: _picshare_post_cooldown_elapsed,
+    Precondition.TARGET_POST_EXISTS: _target_post_exists,
+    Precondition.ACTOR_HAS_SEEN_TARGET_POST: _actor_has_seen_target_post,
+    Precondition.PICSHARE_REPLY_COOLDOWN_ELAPSED: _picshare_reply_cooldown_elapsed,
+    Precondition.ACTOR_NOT_YET_LIKED_POST: _actor_not_yet_liked_post,
 }
 
 
@@ -158,6 +247,17 @@ def _candidate_targets(
         return tuple(world.locations.ids())
     if kind is TargetKind.CHANNEL:
         return tuple(world.channels.ids())
+    if kind is TargetKind.SOCIAL_ACCOUNT:
+        return tuple(sorted(world.social_accounts))
+    if kind is TargetKind.PICSHARE_POST:
+        return tuple(sorted(world.picshare.posts))
+    if kind is TargetKind.PICSHARE_REPLY_PAIR:
+        accounts = sorted(world.social_accounts)
+        return tuple(
+            encode_reply_target(post_id, account_id)
+            for post_id in sorted(world.picshare.posts)
+            for account_id in accounts
+        )
     raise KeyError(f"未知的目标类型: {kind!r}")
 
 

@@ -16,6 +16,12 @@ from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 from uuid import uuid4
 
 from pns.models.frozen import freeze_json_value, thaw_json_value
+from pns.models.picshare import (
+    PicshareError,
+    validate_browse_payload_shape,
+    validate_picshare_post_id,
+    validate_social_account_id,
+)
 
 
 class EventError(ValueError):
@@ -61,17 +67,33 @@ class EventType(str, Enum):
     WORLD_RESIDENT_ADMITTED = "world.resident_admitted"
     # SCHOOL-3：给已有居民追加地点授予（只增不改）。
     WORLD_GRANTS_EXTENDED = "world.grants_extended"
+    # WORLD-3：Picshare 异步动态事件与社交账号权威扩展。
+    PICSHARE_POSTED = "picshare.posted"
+    PICSHARE_REPLIED = "picshare.replied"
+    PICSHARE_LIKED = "picshare.liked"
+    PICSHARE_BROWSED = "picshare.browsed"
+    WORLD_SOCIAL_ACCOUNTS_EXTENDED = "world.social_accounts_extended"
 
 
-# 权威操作（WORLD-2）：世界开始以更高分辨率跟踪地点或居民。它们不是世界里发生的事，
-# 没有任何人感知得到——曝光、记忆编码、回话触发一律**按类型**跳过，不靠 scope、
-# actor 为空或 payload 不渲染（设计 D6）。只有维护入口能提交它们，Agency 与模型
+# 权威操作（WORLD-2 / SCHOOL-3 / WORLD-3）：世界开始以更高分辨率跟踪地点、居民或社交账号。
+# 它们不是世界里发生的事，没有任何人感知得到——曝光、记忆编码、回话触发一律**按类型**跳过，
+# 不靠 scope、actor 为空或 payload 不渲染（设计 D6）。只有维护入口能提交它们，Agency 与模型
 # 输出走的公共提交入口一律拒绝。
 AUTHORITY_EVENT_TYPES = frozenset(
     {
         EventType.WORLD_LOCATIONS_EXTENDED,
         EventType.WORLD_RESIDENT_ADMITTED,
         EventType.WORLD_GRANTS_EXTENDED,
+        EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED,
+    }
+)
+
+PICSHARE_EVENT_TYPES = frozenset(
+    {
+        EventType.PICSHARE_POSTED,
+        EventType.PICSHARE_REPLIED,
+        EventType.PICSHARE_LIKED,
+        EventType.PICSHARE_BROWSED,
     }
 )
 
@@ -117,10 +139,22 @@ _GRANTS_EXTENSION_PAYLOAD_KEYS = frozenset(
         "fingerprints",
     }
 )
+_SOCIAL_ACCOUNTS_EXTENSION_PAYLOAD_KEYS = frozenset(
+    {
+        "operation_id",
+        "envelope",
+        "accounts",
+        "grants",
+        "follows",
+        "fingerprints",
+        "baseline",
+    }
+)
 _AUTHORITY_PAYLOAD_KEYS = {
     EventType.WORLD_LOCATIONS_EXTENDED: _EXTENSION_PAYLOAD_KEYS,
     EventType.WORLD_RESIDENT_ADMITTED: _ADMISSION_PAYLOAD_KEYS,
     EventType.WORLD_GRANTS_EXTENDED: _GRANTS_EXTENSION_PAYLOAD_KEYS,
+    EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED: _SOCIAL_ACCOUNTS_EXTENSION_PAYLOAD_KEYS,
 }
 
 
@@ -302,8 +336,65 @@ class Event:
                 raise EventError(
                     "character.activity_changed 的 payload.activity 必须是非空字符串"
                 )
+        elif self.type in PICSHARE_EVENT_TYPES:
+            self._validate_picshare_shape()
         elif self.type in AUTHORITY_EVENT_TYPES:
             self._validate_authority_shape()
+
+    def _validate_picshare_shape(self) -> None:
+        """Picshare 四种异步事件的严格形状与白名单校验。"""
+        name = self.type.value
+        self._require_actor()
+        if self.participants or self.location_id is not None or self.channel_id is not None:
+            raise EventError(f"{name} 不接受 participants、地点或频道锚点")
+        if self.type is EventType.PICSHARE_BROWSED:
+            if self.scope is not EventScope.PRIVATE:
+                raise EventError("picshare.browsed 的 scope 必须是 private")
+            if set(self.payload) != {"seen_posts", "own_updates"}:
+                raise EventError(
+                    "picshare.browsed 的 payload 键必须正好是 own_updates、seen_posts"
+                )
+            validate_browse_payload_shape(
+                self.payload["seen_posts"],
+                self.payload["own_updates"],
+                error=EventError,
+            )
+            return
+
+        if self.scope is not EventScope.PUBLIC:
+            raise EventError(f"{name} 的 scope 必须是 public")
+        try:
+            if self.type is EventType.PICSHARE_POSTED:
+                keys = set(self.payload)
+                if not {"post_id", "account_id", "text"}.issubset(keys):
+                    raise EventError("picshare.posted 缺少必填 payload 键（post_id/account_id/text）")
+                extra = keys - {"post_id", "account_id", "text", "title"}
+                if extra:
+                    raise EventError(f"picshare.posted 不接受 payload 键: {sorted(extra)}")
+                validate_picshare_post_id(self.payload["post_id"])
+                validate_social_account_id(self.payload["account_id"])
+                self._require_text()
+                if "title" in self.payload and self.payload["title"] is not None:
+                    title = self.payload["title"]
+                    if not isinstance(title, str) or not title.strip():
+                        raise EventError("picshare.posted 的 payload.title 必须是非空字符串")
+            elif self.type is EventType.PICSHARE_REPLIED:
+                if set(self.payload) != {"post_id", "account_id", "reply_to_post_id", "text"}:
+                    raise EventError(
+                        "picshare.replied 的 payload 键必须正好是 account_id、post_id、reply_to_post_id、text"
+                    )
+                validate_picshare_post_id(self.payload["post_id"])
+                validate_social_account_id(self.payload["account_id"])
+                validate_picshare_post_id(self.payload["reply_to_post_id"])
+                if self.payload["post_id"] == self.payload["reply_to_post_id"]:
+                    raise EventError("picshare.replied 不能回复自己")
+                self._require_text()
+            elif self.type is EventType.PICSHARE_LIKED:
+                if set(self.payload) != {"target_post_id"}:
+                    raise EventError("picshare.liked 的 payload 键必须正好是 target_post_id")
+                validate_picshare_post_id(self.payload["target_post_id"])
+        except PicshareError as e:
+            raise EventError(str(e)) from None
 
     def _validate_authority_shape(self) -> None:
         """权威操作的形状：世界级、无锚点、payload 白名单。内容合不合法由提交边界对着世界判。"""

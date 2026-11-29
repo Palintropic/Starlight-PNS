@@ -21,16 +21,20 @@
 from typing import Dict, List, Tuple
 
 from pns.models.content_ledger import ContentLedgerError, genesis_from_origin
-from pns.models.event import AUTHORITY_EVENT_TYPES, EventType
+from pns.models.event import AUTHORITY_EVENT_TYPES, PICSHARE_EVENT_TYPES, EventType
 from pns.models.event_store import EventStore
 from pns.models.frozen import thaw_json_value
 from pns.models.session import SessionState
 from pns.models.world_state import WorldState
 from pns.runtime.event_commit import _commit_event
+from pns.runtime.exposure import evaluate_event_exposure, observations_for
 from pns.runtime.formal_world import rhythm_subject
 from pns.runtime.world2_seed import SeedError, activation_from_seed
 from pns.runtime.world2_baseline import (
+    BASELINE_SCHEMA,
+    BASELINE_SCHEMA_V1,
     WORLD_FIELDS,
+    WORLD_FIELDS_V1,
     BaselineError,
     calendar_binding,
     check_rhythms_against_adopted,
@@ -38,16 +42,50 @@ from pns.runtime.world2_baseline import (
     events_fingerprint,
 )
 
+_BASELINE_CARRIER_TYPES = frozenset(
+    {
+        EventType.WORLD_LOCATIONS_EXTENDED,
+        EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED,
+    }
+)
+_PICSHARE_EVENT_TYPE_VALUES = frozenset(t.value for t in PICSHARE_EVENT_TYPES)
+
 
 class WorldReplayError(ValueError):
     """WORLD-2 的基准、后缀历史、账本与快照互相对不上：这份存档不能打开。"""
 
 
+def _verify_no_orphan_picshare_observations(state: SessionState) -> None:
+    """反向扫描：任意 Picshare 观察的 source_event_id 必存在于历史且类型一致。"""
+    for obs in state.observations.observations():
+        perceived_type = obs.perceived.get("type")
+        if perceived_type not in _PICSHARE_EVENT_TYPE_VALUES:
+            continue
+        if not state.events.has(obs.source_event_id):
+            raise WorldReplayError(
+                f"检测到孤儿 Picshare 观察 '{obs.observation_id}'："
+                f"来源事件 '{obs.source_event_id}' 不存在于事件历史"
+            )
+        source_event = state.events.get(obs.source_event_id)
+        if source_event.type.value != perceived_type:
+            raise WorldReplayError(
+                f"Picshare 观察 '{obs.observation_id}' 声明类型 {perceived_type!r}，"
+                f"与来源事件 '{obs.source_event_id}' 类型 {source_event.type.value!r} 不一致"
+            )
+
+
 def verify_world2_history(state: SessionState) -> None:
     events = state.events.events()
+    _verify_no_orphan_picshare_observations(state)
     positions = [i for i, event in enumerate(events) if event.type in AUTHORITY_EVENT_TYPES]
     ledger = state.content
     if not positions:
+        if any(event.type in PICSHARE_EVENT_TYPES for event in events):
+            raise WorldReplayError("存在 picshare.* 事件但世界历史里没有任何 WORLD-2 基准")
+        if state.world_state is not None and not state.world_state.has_empty_social_state():
+            raise WorldReplayError(
+                "无 WORLD-2 基准的存档快照中 social_accounts / social_account_grants / picshare 必须全空"
+            )
         if ledger is not None and ledger.admissions:
             raise WorldReplayError("账本里有入住采用，世界历史里却没有任何 WORLD-2 操作")
         return
@@ -59,12 +97,15 @@ def verify_world2_history(state: SessionState) -> None:
         raise WorldReplayError("世界历史里有两笔 WORLD-2 操作用了同一个 operation_id")
 
     start = positions[0]
+    if any(event.type in PICSHARE_EVENT_TYPES for event in events[:start]):
+        raise WorldReplayError("picshare.* 事件不能出现在首份 WORLD-2 基准之前")
+
     first = events[start]
-    if first.type is not EventType.WORLD_LOCATIONS_EXTENDED or first.payload["baseline"] is None:
-        raise WorldReplayError("世界上第一笔 WORLD-2 操作不是带重放基准的地点扩展")
+    if first.type not in _BASELINE_CARRIER_TYPES or first.payload["baseline"] is None:
+        raise WorldReplayError("世界上第一笔 WORLD-2 操作不是带重放基准的扩展操作")
     for index in positions[1:]:
         later = events[index]
-        if later.type is EventType.WORLD_LOCATIONS_EXTENDED and later.payload["baseline"] is not None:
+        if later.type in _BASELINE_CARRIER_TYPES and later.payload["baseline"] is not None:
             raise WorldReplayError("世界历史里出现了第二份重放基准")
 
     baseline = thaw_json_value(first.payload["baseline"])
@@ -73,6 +114,13 @@ def verify_world2_history(state: SessionState) -> None:
     except BaselineError as e:
         raise WorldReplayError(str(e)) from None
     _check_anchoring(state, baseline, rhythms, start)
+
+    decisions_by_event: Dict[str, List] = {}
+    for decision in state.exposures.decisions():
+        decisions_by_event.setdefault(decision.event_id, []).append(decision)
+    observations_by_event: Dict[str, List] = {}
+    for obs in state.observations.observations():
+        observations_by_event.setdefault(obs.source_event_id, []).append(obs)
 
     world = _world_from(baseline)
     roster = list(baseline["roster"])
@@ -89,6 +137,19 @@ def verify_world2_history(state: SessionState) -> None:
             raise WorldReplayError(
                 f"从基准重放到事件 '{event.event_id}' 时不成立：{e}"
             ) from None
+        if event.type in PICSHARE_EVENT_TYPES:
+            expected_decisions = list(evaluate_event_exposure(world, event))
+            actual_decisions = decisions_by_event.get(event.event_id, [])
+            if actual_decisions != expected_decisions:
+                raise WorldReplayError(
+                    f"事件 '{event.event_id}' 的存档曝光判定与重算结果不一致"
+                )
+            expected_obs = list(observations_for(event, expected_decisions))
+            actual_obs = observations_by_event.get(event.event_id, [])
+            if actual_obs != expected_obs:
+                raise WorldReplayError(
+                    f"事件 '{event.event_id}' 的存档观察与重算结果不一致"
+                )
         if event.type is EventType.WORLD_RESIDENT_ADMITTED:
             payload = event.payload
             roster.append(payload["character_id"])
@@ -187,8 +248,10 @@ def _check_anchoring(state: SessionState, baseline: Dict, rhythms, start: int) -
 
 
 def _world_from(baseline: Dict) -> WorldState:
+    schema = baseline["schema"]
     world_part = baseline["world"]
-    if not isinstance(world_part, dict) or set(world_part) != set(WORLD_FIELDS):
+    expected_fields = set(WORLD_FIELDS_V1 if schema == BASELINE_SCHEMA_V1 else WORLD_FIELDS)
+    if not isinstance(world_part, dict) or set(world_part) != expected_fields:
         raise WorldReplayError("重放基准的世界状态字段不对")
     try:
         world = WorldState.from_dict(
@@ -202,6 +265,10 @@ def _world_from(baseline: Dict) -> WorldState:
         world.validate()
     except (ValueError, KeyError, TypeError) as e:
         raise WorldReplayError(f"重放基准里的世界状态不成立：{e}") from None
+    if schema == BASELINE_SCHEMA and not world.has_empty_social_state():
+        raise WorldReplayError(
+            "首份 v2 重放基准中的 social_accounts / social_account_grants / picshare 必须全空"
+        )
     return world
 
 

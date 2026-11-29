@@ -486,7 +486,7 @@ class VersionTests(SegmentTestCase):
         self.assertEqual(_ids(restored.state), before)
         restored.checkpoint()
         payload = self.archive_json()
-        self.assertEqual(payload["version"], 4)
+        self.assertEqual(payload["version"], 5)
         self.assertEqual(len(payload["segments"]), 1)
         self.assertEqual(_ids(self.reopen(restored).state), before)
 

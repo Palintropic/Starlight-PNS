@@ -38,6 +38,13 @@ _PERCEIVED_PAYLOAD_KEYS: Dict[EventType, Tuple[str, ...]] = {
     EventType.WORLD_LOCATIONS_EXTENDED: (),
     EventType.WORLD_RESIDENT_ADMITTED: (),
     EventType.WORLD_GRANTS_EXTENDED: (),
+    EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED: (),
+    # WORLD-3 Picshare：写事件只有本人 SELF_ACTION 拿自观察，旁观者零观察；
+    # 读事件 picshare.browsed 是 PRIVATE，只给 reader 本人，payload 已走严格白名单。
+    EventType.PICSHARE_POSTED: ("post_id", "account_id", "text", "title"),
+    EventType.PICSHARE_REPLIED: ("post_id", "account_id", "reply_to_post_id", "text"),
+    EventType.PICSHARE_LIKED: ("target_post_id",),
+    EventType.PICSHARE_BROWSED: ("seen_posts", "own_updates"),
 }
 
 # participants 只有在这两档里才表示"被点名的人"，也只有这两档的收件人
