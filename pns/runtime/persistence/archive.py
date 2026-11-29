@@ -802,20 +802,30 @@ def _check_no_orphans_in_payload(
     known_event_types: Optional[Mapping[str, str]] = None,
 ) -> None:
     """写盘前核验全部曝光判定与 picshare.* 观察均有对应事件且事件类型严格一致，杜绝写出无法恢复的 v5 档。"""
+    active_types: Optional[Dict[str, str]] = None
+    events_section = state_payload.get("events")
+    if isinstance(events_section, Mapping):
+        event_list = events_section.get("events")
+        if isinstance(event_list, list):
+            active_types = {
+                item["event_id"]: item.get("type", "")
+                for item in event_list
+                if isinstance(item, Mapping) and isinstance(item.get("event_id"), str)
+            }
+
     if known_event_types is not None:
         event_types: Dict[str, str] = dict(known_event_types)
+        if active_types is not None:
+            for eid, active_type in active_types.items():
+                if eid not in event_types or event_types[eid] != active_type:
+                    raise ArchiveError(
+                        f"世界 '{world_id}' 传入的 known_event_types 与活动段事件 '{eid}' "
+                        f"（类型 {active_type!r}）不一致，拒绝写入 v5 存档"
+                    )
     else:
-        events_section = state_payload.get("events")
-        if not isinstance(events_section, Mapping):
+        if active_types is None:
             return
-        event_list = events_section.get("events")
-        if not isinstance(event_list, list):
-            return
-        event_types = {
-            item["event_id"]: item.get("type", "")
-            for item in event_list
-            if isinstance(item, Mapping) and isinstance(item.get("event_id"), str)
-        }
+        event_types = active_types
 
     exposures_section = state_payload.get("exposures")
     if isinstance(exposures_section, Mapping):

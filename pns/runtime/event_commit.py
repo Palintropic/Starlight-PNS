@@ -402,9 +402,11 @@ def _forbidden_pseudonymous_tokens(
             ) from None
         if registry is None:
             raise EventCommitError("活动内容注册表为空，拒绝提交匿名账号")
-        for cid in known_characters:
+        for cid in sorted(known_characters):
             if not registry.has_character(cid):
-                continue
+                raise EventCommitError(
+                    f"活动内容注册表缺少现有住民 '{cid}' 的资料，拒绝提交匿名账号"
+                )
             meta = registry.character_metadata(cid) or {}
             for key in ("name", "name_jp"):
                 val = meta.get(key)

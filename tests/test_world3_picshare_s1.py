@@ -776,6 +776,14 @@ class PicshareS1AcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ArchiveError, "不一致"):
             WorldArchive.capture("segw", state_bad_obs, revision=2)
 
+        # R3-F5：传入与活动段事件类型冲突的 known_event_types 也必拒
+        spoofed_types = dict(known_types)
+        spoofed_types[posted_id] = EventType.PICSHARE_LIKED.value
+        with self.assertRaisesRegex(ArchiveError, "known_event_types 与活动段事件"):
+            WorldArchive.from_state_payload(
+                "segw", active_payload, revision=2, segments=(seg,), known_event_types=spoofed_types
+            )
+
         # 直接调用 verify_world2_history 也必拒孤儿曝光
         state_copy = SessionState.from_dict(state.to_dict())
         state_copy.exposures._append(orphan)
@@ -842,6 +850,28 @@ class PicshareS1AcceptanceTests(unittest.TestCase):
                         EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED,
                         err_payload,
                         "w3:reg:down",
+                    ),
+                )
+
+        # R3-F2：注册表成功加载但缺少任一现有住民时，提交匿名号也必须 fail-closed
+        active_reg = BOUNDARY.active()
+
+        class _PartialRegistry:
+            def has_character(self, cid):
+                return False if cid == "ena" else active_reg.has_character(cid)
+
+            def character_metadata(self, cid):
+                return active_reg.character_metadata(cid)
+
+        with patch("pns.runtime.reload.BOUNDARY.active", return_value=_PartialRegistry()):
+            with self.assertRaisesRegex(EventCommitError, "缺少现有住民"):
+                commit_authority_event(
+                    state_err,
+                    _w2_event(
+                        state_err.world_state,
+                        EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED,
+                        err_payload,
+                        "w3:reg:omit",
                     ),
                 )
 
