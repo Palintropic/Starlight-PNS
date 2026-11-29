@@ -566,12 +566,16 @@ class PersistentWorld:
         # 下一个进程照样能拿到这个世界 —— 那一刻两个进程都以为自己是拥有者。
         # 这一步把"两个写手静静互相覆盖"变成"第二笔就响亮失败"。
         self._ownership.verify()
-        payload, fingerprint = self._snapshot_locked()
+        payload, fingerprint, known_event_ids = self._snapshot_locked()
         # 边界之外：序列化 + 写盘。一次 fsync 不该让停机跟着卡住。
         archive = None
         try:
             archive = WorldArchive.from_state_payload(
-                self._world_id, payload, revision=revision, segments=self._segments
+                self._world_id,
+                payload,
+                revision=revision,
+                segments=self._segments,
+                known_event_ids=known_event_ids,
             )
             # 先封存已满的整段（分卷先耐久），再写 world.json 让清单生效。
             archive = self._store.seal(archive)
@@ -620,7 +624,7 @@ class PersistentWorld:
             return False
         return on_disk.revision == archive.revision and on_disk.saved_at == archive.saved_at
 
-    def _snapshot_locked(self) -> Tuple[Dict, Tuple]:
+    def _snapshot_locked(self) -> Tuple[Dict, Tuple, frozenset]:
         """在独占边界之内取一份一致快照。调用方持着世界锁。
 
         边界是**互斥**，不是一次检查：进得去就说明没有任何事务在跑，而且块
@@ -634,6 +638,7 @@ class PersistentWorld:
             with self._runtime.lifecycle_boundary(self._snapshot_timeout):
                 sealed = self._segments[-1].last_sequence + 1 if self._segments else 0
                 payload = self._state.to_dict(events_from=sealed)
+                known_event_ids = frozenset(e.event_id for e in self._state.events.events())
                 fingerprint = _fingerprint(self._state)
                 if fingerprint is None:
                     # 边界攥着的时候不该发生。真发生了就说明有代码绕过
@@ -642,7 +647,7 @@ class PersistentWorld:
                         f"世界 '{self._world_id}' 在独占边界内仍然读不出一致"
                         "状态：有代码绕过 atomic_commit() 在改它"
                     )
-                return payload, fingerprint
+                return payload, fingerprint, known_event_ids
         except Exception as e:
             self._last_error = f"{type(e).__name__}: {e}"
             raise CheckpointError(
@@ -833,9 +838,13 @@ class PersistentWorld:
         """创建时的第一份存档（第 1 版）。失败由调用方负责还所有权。"""
         with self._lock:
             self._ownership.verify()
-            payload, fingerprint = self._snapshot_locked()
+            payload, fingerprint, known_event_ids = self._snapshot_locked()
             archive = WorldArchive.from_state_payload(
-                self._world_id, payload, revision=self._revision, segments=self._segments
+                self._world_id,
+                payload,
+                revision=self._revision,
+                segments=self._segments,
+                known_event_ids=known_event_ids,
             )
             archive = self._store.seal(archive)
             result = self._store.save(archive)

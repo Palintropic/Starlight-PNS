@@ -41,6 +41,7 @@ from pns.models.picshare import (
     PicsharePost,
     SocialAccount,
     format_picshare_post_id,
+    strict_json_equal,
 )
 from pns.models.session import SessionState, Turn
 from pns.models.world_state import ActivityKind, Availability, WorldState
@@ -375,6 +376,33 @@ def social_state_fingerprint(
     )
 
 
+def _forbidden_pseudonymous_tokens(known_characters: Set[str]) -> Set[str]:
+    """收集所有住民的 ID、中日文名与别名（排除原作公开网名 'k'），用于匿名号防泄漏检查。"""
+    tokens: Set[str] = {cid.lower() for cid in known_characters if cid}
+    try:
+        from pns.runtime.reload import BOUNDARY
+
+        registry = BOUNDARY.active()
+    except Exception:
+        registry = None
+    if registry is not None:
+        for cid in known_characters:
+            if not registry.has_character(cid):
+                continue
+            meta = registry.character_metadata(cid) or {}
+            for key in ("name", "name_jp"):
+                val = meta.get(key)
+                if isinstance(val, str) and val.strip():
+                    tokens.add(val.strip().lower())
+            aliases = meta.get("aliases") or ()
+            if isinstance(aliases, (list, tuple, set)):
+                for alias in aliases:
+                    if isinstance(alias, str) and alias.strip():
+                        tokens.add(alias.strip().lower())
+    tokens.discard("k")
+    return tokens
+
+
 def _social_accounts_extension_of(
     world: WorldState, event: Event
 ) -> Tuple[Dict[str, SocialAccount], Dict[str, Set[str]], Dict[str, Set[str]]]:
@@ -391,7 +419,7 @@ def _social_accounts_extension_of(
         raise EventCommitError("social_accounts_extended 的 grants 与 follows 必须是字典")
 
     known = set(world.known_characters())
-    known_lower = {cid.lower() for cid in known}
+    forbidden_tokens = _forbidden_pseudonymous_tokens(known)
     new_accounts: Dict[str, SocialAccount] = {}
     for item in raw_accounts:
         try:
@@ -404,14 +432,14 @@ def _social_accounts_extension_of(
             )
         if account.identity_link == "pseudonymous":
             aid_lower = account.account_id.lower()
-            handle_lower = account.display_handle.lower()
-            for cid_lower in known_lower:
-                if cid_lower in aid_lower or (
-                    handle_lower != "k" and cid_lower in handle_lower
+            handle_lower = account.display_handle.strip().lower()
+            for token in sorted(forbidden_tokens):
+                if token in aid_lower or (
+                    handle_lower != "k" and token in handle_lower
                 ):
                     raise EventCommitError(
                         f"匿名账号 '{account.account_id}' / '{account.display_handle}' "
-                        f"不得包含住民标识 '{cid_lower}'"
+                        f"不得包含住民标识或姓名 '{token}'"
                     )
         new_accounts[account.account_id] = account
 
@@ -502,7 +530,7 @@ def _validate_picshare_event(world: WorldState, event: Event) -> None:
             raise EventCommitError(f"角色 '{actor}' 当前没有可刷到的 Picshare 动态或未读互动")
         actual = thaw_json_value(event.payload)
         expected = {"seen_posts": expected_seen, "own_updates": expected_own}
-        if actual != expected:
+        if not strict_json_equal(actual, expected):
             raise EventCommitError(
                 f"picshare.browsed 事件 '{event.event_id}' 的 payload 与事件前世界确定性重算结果不一致"
             )
@@ -830,6 +858,11 @@ def commit_event(world: WorldState, store: EventStore, event: Event) -> Dict:
     使用；下游拿到的是新的可变结构，改它影响不到已提交的事件。
     """
     _refuse_rhythm_identity(event)
+    if isinstance(event, Event) and event.type in PICSHARE_EVENT_TYPES:
+        raise EventCommitError(
+            f"{event.type.value} 需要基准与曝光守卫，必须经会话或专用入口提交"
+            "（commit_session_event / _commit_picshare_browse）"
+        )
     return _commit_event(world, store, event)
 
 

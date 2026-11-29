@@ -24,9 +24,12 @@ from pns.models.action import (
 from pns.models.picshare import (
     DEFAULT_POST_COOLDOWN,
     DEFAULT_REPLY_COOLDOWN,
+    MAX_PICSHARE_POST_SEQ,
     PicshareError,
     decode_reply_target,
     encode_reply_target,
+    validate_picshare_post_id,
+    validate_social_account_id,
 )
 from pns.models.world_state import Availability, WorldState
 
@@ -104,6 +107,12 @@ def _actor_may_join_target_channel(
     world: WorldState, actor: str, target: Optional[str]
 ) -> bool:
     return target is not None and world.may_join(actor, target)
+
+
+def _picshare_seq_available(
+    world: WorldState, actor: str, target: Optional[str]
+) -> bool:
+    return world.picshare.next_seq < MAX_PICSHARE_POST_SEQ
 
 
 def _extract_account_id(target: Optional[str]) -> Optional[str]:
@@ -195,6 +204,7 @@ _EVALUATORS: Dict[
     Precondition.ACTOR_NOT_IN_TARGET_CHANNEL: _actor_not_in_target_channel,
     Precondition.ACTOR_MAY_ENTER_TARGET_LOCATION: _actor_may_enter_target_location,
     Precondition.ACTOR_MAY_JOIN_TARGET_CHANNEL: _actor_may_join_target_channel,
+    Precondition.PICSHARE_SEQ_AVAILABLE: _picshare_seq_available,
     Precondition.TARGET_ACCOUNT_EXISTS: _target_account_exists,
     Precondition.ACTOR_MAY_POST_TO_ACCOUNT: _actor_may_post_to_account,
     Precondition.PICSHARE_POST_COOLDOWN_ELAPSED: _picshare_post_cooldown_elapsed,
@@ -210,6 +220,28 @@ def evaluators() -> Dict[Precondition, Callable]:
     return dict(_EVALUATORS)
 
 
+def _target_matches_kind(kind: TargetKind, target_id: Optional[str]) -> bool:
+    if kind is TargetKind.SOCIAL_ACCOUNT:
+        try:
+            validate_social_account_id(target_id)
+            return True
+        except PicshareError:
+            return False
+    if kind is TargetKind.PICSHARE_POST:
+        try:
+            validate_picshare_post_id(target_id)
+            return True
+        except PicshareError:
+            return False
+    if kind is TargetKind.PICSHARE_REPLY_PAIR:
+        try:
+            decode_reply_target(target_id)
+            return True
+        except PicshareError:
+            return False
+    return True
+
+
 def failed_preconditions(
     world: WorldState, character_id: str, action_id, target_id: Optional[str]
 ) -> Tuple[Precondition, ...]:
@@ -218,6 +250,7 @@ def failed_preconditions(
     返回全部失败项而不是第一条：一条提案为什么不合法，说全了才是可查的事实。
     """
     definition = action_definition(action_id)
+    target_ok = _target_matches_kind(definition.target_kind, target_id)
     failed = []
     for precondition in definition.preconditions:
         evaluate = _EVALUATORS.get(precondition)
@@ -227,6 +260,15 @@ def failed_preconditions(
                 f"前置条件 {precondition.value} 没有求值器，动作 "
                 f"'{definition.action_id.value}' 不能被判定"
             )
+        if not target_ok and precondition in (
+            Precondition.TARGET_ACCOUNT_EXISTS,
+            Precondition.ACTOR_MAY_POST_TO_ACCOUNT,
+            Precondition.TARGET_POST_EXISTS,
+            Precondition.ACTOR_HAS_SEEN_TARGET_POST,
+            Precondition.ACTOR_NOT_YET_LIKED_POST,
+        ):
+            failed.append(precondition)
+            continue
         if not evaluate(world, character_id, target_id):
             failed.append(precondition)
     return tuple(failed)

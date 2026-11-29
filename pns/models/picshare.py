@@ -291,8 +291,35 @@ class PicsharePost:
         )
 
 
+def strict_json_equal(left, right) -> bool:
+    """严格 JSON 类型相等：拒绝 Python 中 True == 1、False == 0、0.0 == 0 的隐式等价。"""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, Mapping):
+        if len(left) != len(right) or set(left) != set(right):
+            return False
+        return all(strict_json_equal(left[k], right[k]) for k in left)
+    if isinstance(left, (list, tuple)):
+        if len(left) != len(right):
+            return False
+        return all(strict_json_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _require_strict_int(value, label: str, *, error) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise error(f"{label} 必须是严格整数，收到 {type(value).__name__}: {value!r}")
+    return value
+
+
+def _require_strict_str(value, label: str, *, error) -> str:
+    if not isinstance(value, str):
+        raise error(f"{label} 必须是字符串，收到 {type(value).__name__}: {value!r}")
+    return value
+
+
 def validate_browse_payload_shape(seen_posts, own_updates, *, error=PicshareError) -> None:
-    """强校验 picshare.browsed 的 payload 白名单与非空约束。"""
+    """强校验 picshare.browsed 的 payload 白名单、严格字段类型与非空约束。"""
     if not isinstance(seen_posts, (list, tuple)):
         raise error("picshare.browsed 的 payload.seen_posts 必须是列表")
     if not isinstance(own_updates, (list, tuple)):
@@ -307,6 +334,18 @@ def validate_browse_payload_shape(seen_posts, own_updates, *, error=PicshareErro
                 f"seen_posts[{idx}] 键必须严格为 {sorted(SEEN_POST_SNAPSHOT_KEYS)}，"
                 f"收到 {sorted(map(str, item))}"
             )
+        _require_strict_str(item["post_id"], f"seen_posts[{idx}].post_id", error=error)
+        _require_strict_int(item["post_seq"], f"seen_posts[{idx}].post_seq", error=error)
+        _require_strict_str(item["account_id"], f"seen_posts[{idx}].account_id", error=error)
+        _require_strict_str(item["display_handle"], f"seen_posts[{idx}].display_handle", error=error)
+        _require_strict_str(item["text"], f"seen_posts[{idx}].text", error=error)
+        _require_strict_str(item["posted_at"], f"seen_posts[{idx}].posted_at", error=error)
+        if item["reply_to_post_id"] is not None:
+            _require_strict_str(
+                item["reply_to_post_id"], f"seen_posts[{idx}].reply_to_post_id", error=error
+            )
+        _require_strict_int(item["like_count"], f"seen_posts[{idx}].like_count", error=error)
+        _require_strict_int(item["reply_count"], f"seen_posts[{idx}].reply_count", error=error)
     for idx, item in enumerate(own_updates):
         if not isinstance(item, Mapping):
             raise error(f"own_updates[{idx}] 必须是字典")
@@ -315,8 +354,11 @@ def validate_browse_payload_shape(seen_posts, own_updates, *, error=PicshareErro
                 f"own_updates[{idx}] 键必须严格为 {sorted(OWN_UPDATE_KEYS)}，"
                 f"收到 {sorted(map(str, item))}"
             )
-        new_likes = item["new_likes"]
-        if isinstance(new_likes, bool) or not isinstance(new_likes, int) or new_likes < 0:
+        _require_strict_str(item["post_id"], f"own_updates[{idx}].post_id", error=error)
+        new_likes = _require_strict_int(
+            item["new_likes"], f"own_updates[{idx}].new_likes", error=error
+        )
+        if new_likes < 0:
             raise error(f"own_updates[{idx}].new_likes 必须是非负整数")
         replies = item["new_replies"]
         if not isinstance(replies, (list, tuple)):
@@ -331,6 +373,30 @@ def validate_browse_payload_shape(seen_posts, own_updates, *, error=PicshareErro
                     f"own_updates[{idx}].new_replies[{r_idx}] 键必须严格为 "
                     f"{sorted(OWN_REPLY_SNAPSHOT_KEYS)}，收到 {sorted(map(str, reply))}"
                 )
+            _require_strict_str(
+                reply["post_id"], f"own_updates[{idx}].new_replies[{r_idx}].post_id", error=error
+            )
+            _require_strict_int(
+                reply["post_seq"], f"own_updates[{idx}].new_replies[{r_idx}].post_seq", error=error
+            )
+            _require_strict_str(
+                reply["account_id"],
+                f"own_updates[{idx}].new_replies[{r_idx}].account_id",
+                error=error,
+            )
+            _require_strict_str(
+                reply["display_handle"],
+                f"own_updates[{idx}].new_replies[{r_idx}].display_handle",
+                error=error,
+            )
+            _require_strict_str(
+                reply["text"], f"own_updates[{idx}].new_replies[{r_idx}].text", error=error
+            )
+            _require_strict_str(
+                reply["posted_at"],
+                f"own_updates[{idx}].new_replies[{r_idx}].posted_at",
+                error=error,
+            )
 
 
 @dataclass

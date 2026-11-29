@@ -700,25 +700,188 @@ class PicshareS1AcceptanceTests(unittest.TestCase):
                     with self.assertRaisesRegex(EventCommitError, "没有可刷到"):
                         _commit_picshare_browse(state, "ena")
 
-    # ⑥ 写入后注错必整体回滚
+    # ⑥ 写入后注错必整体回滚（含曝光与观察实际写入后的故障点）
     def test_injected_failure_after_exposure_rolls_back_all_state(self):
         state = self._new_world_with_social_baseline()
         _wake_and_idle(state, "ena", "act:ena")
-        before_picshare = state.world_state.picshare.to_dict()
-        before_events = len(state.events)
-        before_exposures = len(state.exposures)
-        before_obs = len(state.observations)
+        before_dict = state.to_dict()
 
-        with patch.object(
-            state, "record_observations", side_effect=RuntimeError("injected-boom")
-        ):
-            with self.assertRaisesRegex(RuntimeError, "injected-boom"):
+        real_record = state.record_observations
+
+        def record_then_boom(decisions, observations):
+            real_record(decisions, observations)
+            raise RuntimeError("injected-after-write")
+
+        with patch.object(state, "record_observations", side_effect=record_then_boom):
+            with self.assertRaisesRegex(RuntimeError, "injected-after-write"):
                 _commit_post(state, "ena", "acct_ps_01", "应当回滚", seq=1)
 
-        self.assertEqual(state.world_state.picshare.to_dict(), before_picshare)
-        self.assertEqual(len(state.events), before_events)
-        self.assertEqual(len(state.exposures), before_exposures)
-        self.assertEqual(len(state.observations), before_obs)
+        self.assertEqual(state.to_dict(), before_dict)
+
+    # ⑦ R1 审查回归：F1 分卷孤儿曝光 + verify_world2_history、F2 中日文名/别名与 SELF_ACTION 无 actor_id、
+    #    F3 commit_event 拒写 Picshare、F4 JSON 严格类型相等、F5 孤儿观察写盘前与 picshare.forged、F6 目标类型与上限一致
+    def test_f1_segmented_payload_and_verify_world2_reject_orphan_exposure(self):
+        from pns.runtime.persistence.archive import describe_segment, encode_segment
+
+        state = self._new_world_with_social_baseline()
+        _wake_and_idle(state, "ena", "act:ena")
+        _commit_post(state, "ena", "acct_ps_01", "分卷测试", seq=1)
+        all_events = state.to_dict()["events"]["events"]
+        blob = encode_segment(all_events[:1])
+        seg = describe_segment(1, all_events[:1], blob)
+        active_payload = state.to_dict(events_from=1)
+
+        # 不提供 known_event_ids 时带分卷必拒
+        with self.assertRaisesRegex(ArchiveError, "known_event_ids"):
+            WorldArchive.from_state_payload(
+                "segw", active_payload, revision=2, segments=(seg,)
+            )
+
+        # 提供 known_event_ids 但注入孤儿曝光时必拒
+        known_ids = frozenset(e["event_id"] for e in all_events)
+        orphan = ExposureDecision(
+            event_id="evt_missing_seg",
+            character_id="mizuki",
+            reason=ExposureReason.PRIVATE_SCOPE_DENIED,
+            evaluated_at=state.world_state.clock,
+            detail={"scope": "private"},
+        )
+        bad_payload = copy.deepcopy(active_payload)
+        bad_payload["exposures"]["decisions"].append(orphan.to_dict())
+        with self.assertRaisesRegex(ArchiveError, "孤儿曝光"):
+            WorldArchive.from_state_payload(
+                "segw", bad_payload, revision=2, segments=(seg,), known_event_ids=known_ids
+            )
+
+        # 直接调用 verify_world2_history 也必拒孤儿曝光
+        state_copy = SessionState.from_dict(state.to_dict())
+        state_copy.exposures._append(orphan)
+        with self.assertRaisesRegex(WorldReplayError, "孤儿曝光"):
+            verify_world2_history(state_copy)
+
+    def test_f2_pseudonymous_blocks_jp_cn_aliases_and_self_observation_omits_actor_id(self):
+        for bad_handle in ("東雲絵名", "东云绘名", "えなな"):
+            with self.subTest(bad_handle=bad_handle):
+                state = _old_world_state()
+                bad_accounts = [
+                    {
+                        "account_id": "acct_ps_99",
+                        "display_handle": bad_handle,
+                        "identity_link": "pseudonymous",
+                        "visibility": "public",
+                        "unit_id": None,
+                    }
+                ]
+                payload = _social_ext_payload(
+                    state,
+                    operation_id="op-bad-name",
+                    accounts=bad_accounts,
+                    grants={"ena": ["acct_ps_99"]},
+                    follows={},
+                    with_baseline=True,
+                )
+                with self.assertRaisesRegex(EventCommitError, "不得包含住民标识或姓名"):
+                    commit_authority_event(
+                        state,
+                        _w2_event(
+                            state.world_state,
+                            EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED,
+                            payload,
+                            "w3:bad:name",
+                        ),
+                    )
+
+        # 作者自己的 SELF_ACTION 观察绝不携带 actor_id
+        state = self._new_world_with_social_baseline()
+        _wake_and_idle(state, "ena", "act:ena")
+        post_event = _commit_post(state, "ena", "acct_ps_01", "匿名自观察测试", seq=1)
+        self_obs = [
+            o for o in state.observations.observations() if o.source_event_id == post_event.event_id
+        ]
+        self.assertEqual(len(self_obs), 1)
+        self.assertNotIn("actor_id", self_obs[0].perceived)
+
+    def test_f3_commit_event_refuses_picshare_writes(self):
+        state = self._new_world_with_social_baseline()
+        world = state.world_state
+        _wake_and_idle(state, "ena", "act:ena")
+        post_event = Event(
+            event_id="direct:post",
+            type=EventType.PICSHARE_POSTED,
+            occurred_at=world.clock,
+            scope=EventScope.PUBLIC,
+            actor_id="ena",
+            payload={"post_id": "ps_00000001", "account_id": "acct_ps_01", "text": "绕过提交"},
+        )
+        with self.assertRaisesRegex(EventCommitError, "commit_session_event"):
+            commit_event(world, state.events, post_event)
+
+    def test_f4_strict_json_type_rejects_bool_and_float_coercion(self):
+        state = self._new_world_with_social_baseline()
+        _wake_and_idle(state, "ena", "act:ena")
+        _wake_and_idle(state, "mizuki", "act:mizuki")
+        _commit_post(state, "ena", "acct_ps_01", "类型测试", seq=1)
+        browse_proj = _commit_picshare_browse(state, "mizuki")
+        base_archive = WorldArchive.capture("types", state, revision=1).to_dict()
+
+        for field_name, bad_val in (("post_seq", True), ("like_count", False), ("reply_count", 0.0)):
+            with self.subTest(target="event", field=field_name, bad_val=bad_val):
+                tampered = copy.deepcopy(base_archive)
+                for e in tampered["state"]["events"]["events"]:
+                    if e["event_id"] == browse_proj["event_id"]:
+                        e["payload"]["seen_posts"][0][field_name] = bad_val
+                with self.assertRaises(ArchiveError):
+                    WorldArchive.from_dict(tampered).restore_state()
+
+        # 单独篡改观察里的 post_seq 为 True（事件保持原样）也必拒
+        tampered_obs = copy.deepcopy(base_archive)
+        for o in tampered_obs["state"]["observations"]["observations"]:
+            if o["source_event_id"] == browse_proj["event_id"]:
+                o["perceived"]["seen_posts"][0]["post_seq"] = True
+        with self.assertRaisesRegex(ArchiveError, "存档观察与重算结果不一致"):
+            WorldArchive.from_dict(tampered_obs).restore_state()
+
+    def test_f5_orphan_picshare_observations_rejected_at_write_and_forged_type_at_restore(self):
+        state = _old_world_state()
+        for ptype in ("picshare.browsed", "picshare.forged"):
+            with self.subTest(ptype=ptype):
+                orphan_obs = Observation(
+                    source_event_id="evt_missing_obs",
+                    observer_id="mizuki",
+                    reason=ExposureReason.SELF_ACTION,
+                    observed_at=state.world_state.clock,
+                    perceived={"type": ptype},
+                )
+                bad_archive = WorldArchive.capture("obs_chk", state, revision=1).to_dict()
+                bad_archive["state"]["observations"]["observations"].append(orphan_obs.to_dict())
+                with self.assertRaisesRegex(ArchiveError, "孤儿 Picshare 观察"):
+                    WorldArchive.from_state_payload("obs_chk", bad_archive["state"], revision=2)
+                with self.assertRaisesRegex(ArchiveError, "孤儿 Picshare 观察"):
+                    WorldArchive.from_dict(bad_archive).restore_state()
+
+    def test_f6_is_legal_enforces_target_kind_and_seq_upper_bound(self):
+        state = self._new_world_with_social_baseline()
+        world = state.world_state
+        _wake_and_idle(state, "ena", "act:ena")
+        _wake_and_idle(state, "mizuki", "act:mizuki")
+        _commit_post(state, "ena", "acct_ps_01", "合法性测试", seq=1)
+        _commit_picshare_browse(state, "mizuki")
+
+        # 单目标动作不得接受回复对目标
+        pair = encode_reply_target("ps_00000001", "acct_mizuki_main")
+        self.assertFalse(is_legal(world, "mizuki", ActionId.PICSHARE_POST, pair))
+        self.assertFalse(is_legal(world, "mizuki", ActionId.PICSHARE_LIKE, pair))
+        self.assertTrue(is_legal(world, "mizuki", ActionId.PICSHARE_REPLY, pair))
+
+        # 序号达到上限 99_999_999 时，legal_actions 不得再列出任何 Picshare 动作
+        world.picshare.next_seq = MAX_PICSHARE_POST_SEQ
+        actions, _ = legal_actions(world, "mizuki")
+        picshare_actions = {
+            ActionId.PICSHARE_POST,
+            ActionId.PICSHARE_REPLY,
+            ActionId.PICSHARE_LIKE,
+        }
+        self.assertFalse(any(a.action_id in picshare_actions for a in actions))
 
 
 if __name__ == "__main__":

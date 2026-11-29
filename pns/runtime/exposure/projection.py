@@ -20,7 +20,13 @@
 # pns.models.observation.PERCEIVED_EVENT_TYPES 把它对回移动事件。
 from typing import Dict, Optional, Sequence, Tuple
 
-from pns.models.event import MOVE_ORIGIN_KEY, Event, EventScope, EventType
+from pns.models.event import (
+    MOVE_ORIGIN_KEY,
+    PICSHARE_EVENT_TYPES,
+    Event,
+    EventScope,
+    EventType,
+)
 from pns.models.exposure import ExposureDecision, ExposureReason
 from pns.models.observation import DEPARTED_PERCEIVED_TYPE, Observation
 
@@ -86,7 +92,11 @@ def perceived_content(event: Event, decision: ExposureDecision) -> Dict:
             "actor_id": event.actor_id,
             "location_id": event.payload[MOVE_ORIGIN_KEY],
         }
-    perceived: Dict = {"type": event.type.value, "actor_id": event.actor_id}
+    # WORLD-3 §4.2：Picshare 观察的 perceived 绝不携带 actor_id（避免与匿名 account_id 同框暴露实名）。
+    if event.type in PICSHARE_EVENT_TYPES:
+        perceived: Dict = {"type": event.type.value}
+    else:
+        perceived = {"type": event.type.value, "actor_id": event.actor_id}
     for key in _PERCEIVED_PAYLOAD_KEYS.get(event.type, ()):
         if key in event.payload:
             perceived[key] = event.payload[key]

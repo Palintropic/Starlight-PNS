@@ -24,6 +24,7 @@ from pns.models.content_ledger import ContentLedgerError, genesis_from_origin
 from pns.models.event import AUTHORITY_EVENT_TYPES, PICSHARE_EVENT_TYPES, EventType
 from pns.models.event_store import EventStore
 from pns.models.frozen import thaw_json_value
+from pns.models.picshare import strict_json_equal
 from pns.models.session import SessionState
 from pns.models.world_state import WorldState
 from pns.runtime.event_commit import _commit_event
@@ -55,11 +56,20 @@ class WorldReplayError(ValueError):
     """WORLD-2 的基准、后缀历史、账本与快照互相对不上：这份存档不能打开。"""
 
 
+def _verify_no_orphan_exposures(state: SessionState) -> None:
+    """全版本无条件拒收无来源孤儿曝光（即使直接调用 verify_world2_history 也不漏检）。"""
+    for decision in state.exposures.decisions():
+        if not state.events.has(decision.event_id):
+            raise WorldReplayError(
+                f"检测到无来源孤儿曝光判定: '{decision.event_id}'"
+            )
+
+
 def _verify_no_orphan_picshare_observations(state: SessionState) -> None:
-    """反向扫描：任意 Picshare 观察的 source_event_id 必存在于历史且类型一致。"""
+    """反向扫描：任意 picshare.* 观察（含伪造未知子类型）的 source_event_id 必存在于历史且类型一致。"""
     for obs in state.observations.observations():
         perceived_type = obs.perceived.get("type")
-        if perceived_type not in _PICSHARE_EVENT_TYPE_VALUES:
+        if not isinstance(perceived_type, str) or not perceived_type.startswith("picshare."):
             continue
         if not state.events.has(obs.source_event_id):
             raise WorldReplayError(
@@ -76,6 +86,7 @@ def _verify_no_orphan_picshare_observations(state: SessionState) -> None:
 
 def verify_world2_history(state: SessionState) -> None:
     events = state.events.events()
+    _verify_no_orphan_exposures(state)
     _verify_no_orphan_picshare_observations(state)
     positions = [i for i, event in enumerate(events) if event.type in AUTHORITY_EVENT_TYPES]
     ledger = state.content
@@ -140,13 +151,19 @@ def verify_world2_history(state: SessionState) -> None:
         if event.type in PICSHARE_EVENT_TYPES:
             expected_decisions = list(evaluate_event_exposure(world, event))
             actual_decisions = decisions_by_event.get(event.event_id, [])
-            if actual_decisions != expected_decisions:
+            if not strict_json_equal(
+                [d.to_dict() for d in actual_decisions],
+                [d.to_dict() for d in expected_decisions],
+            ):
                 raise WorldReplayError(
                     f"事件 '{event.event_id}' 的存档曝光判定与重算结果不一致"
                 )
             expected_obs = list(observations_for(event, expected_decisions))
             actual_obs = observations_by_event.get(event.event_id, [])
-            if actual_obs != expected_obs:
+            if not strict_json_equal(
+                [o.to_dict() for o in actual_obs],
+                [o.to_dict() for o in expected_obs],
+            ):
                 raise WorldReplayError(
                     f"事件 '{event.event_id}' 的存档观察与重算结果不一致"
                 )

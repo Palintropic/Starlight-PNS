@@ -505,8 +505,19 @@ class WorldArchive:
                 raise ArchiveError(
                     f"世界 '{world_id}' 存在无来源孤儿曝光判定 '{decision.event_id}'，拒绝写入 v5 存档"
                 )
+        for obs in state.observations.observations():
+            perceived_type = obs.perceived.get("type")
+            if isinstance(perceived_type, str) and perceived_type.startswith("picshare."):
+                if not state.events.has(obs.source_event_id):
+                    raise ArchiveError(
+                        f"世界 '{world_id}' 存在无来源孤儿 Picshare 观察 '{obs.observation_id}'，拒绝写入 v5 存档"
+                    )
         return cls.from_state_payload(
-            world_id, state.to_dict(), revision=revision, saved_at=saved_at
+            world_id,
+            state.to_dict(),
+            revision=revision,
+            saved_at=saved_at,
+            known_event_ids=frozenset(e.event_id for e in state.events.events()),
         )
 
     @classmethod
@@ -518,6 +529,7 @@ class WorldArchive:
         revision: int,
         saved_at: Optional[str] = None,
         segments: Sequence[EventSegment] = (),
+        known_event_ids: Optional[Sequence[str]] = None,
     ) -> "WorldArchive":
         """从**已经取好的**状态快照建信封。
 
@@ -544,8 +556,12 @@ class WorldArchive:
         clock = _parse_clock(world_payload["clock"], "世界时钟")
         _cross_check(world_id, session_id, clock, state)
         _check_active(segments, state)
-        if not segments:
-            _check_no_orphan_exposures_in_payload(world_id, state)
+        if segments and known_event_ids is None:
+            raise ArchiveError(
+                f"世界 '{world_id}' 带已封存分卷写入 v5 存档时必须提供完整事件 ID 集合"
+                "（known_event_ids）以核验孤儿曝光与观察"
+            )
+        _check_no_orphans_in_payload(world_id, state, known_event_ids=known_event_ids)
         return cls(
             world_id=world_id,
             session_id=session_id,
@@ -772,26 +788,56 @@ class WorldArchive:
         return state
 
 
-def _check_no_orphan_exposures_in_payload(world_id: str, state_payload: Mapping) -> None:
-    """写盘前核验无分卷快照中的每一条曝光判定都有对应事件，杜绝写出无法恢复的 v5 档。"""
-    events_section = state_payload.get("events")
+def _check_no_orphans_in_payload(
+    world_id: str,
+    state_payload: Mapping,
+    *,
+    known_event_ids=None,
+) -> None:
+    """写盘前核验全部曝光判定与 picshare.* 观察均有对应事件，杜绝写出无法恢复的 v5 档。"""
+    if known_event_ids is not None:
+        event_ids = set(known_event_ids)
+    else:
+        events_section = state_payload.get("events")
+        if not isinstance(events_section, Mapping):
+            return
+        event_list = events_section.get("events")
+        if not isinstance(event_list, list):
+            return
+        event_ids = {
+            item.get("event_id")
+            for item in event_list
+            if isinstance(item, Mapping) and isinstance(item.get("event_id"), str)
+        }
+
     exposures_section = state_payload.get("exposures")
-    if not isinstance(events_section, Mapping) or not isinstance(exposures_section, Mapping):
-        return
-    event_list = events_section.get("events")
-    decision_list = exposures_section.get("decisions")
-    if not isinstance(event_list, list) or not isinstance(decision_list, list):
-        return
-    event_ids = {
-        item.get("event_id")
-        for item in event_list
-        if isinstance(item, Mapping) and isinstance(item.get("event_id"), str)
-    }
-    for item in decision_list:
-        if not isinstance(item, Mapping):
-            continue
-        eid = item.get("event_id")
-        if not isinstance(eid, str) or eid not in event_ids:
-            raise ArchiveError(
-                f"世界 '{world_id}' 存在无来源孤儿曝光判定 '{eid}'，拒绝写入 v5 存档"
-            )
+    if isinstance(exposures_section, Mapping):
+        decision_list = exposures_section.get("decisions")
+        if isinstance(decision_list, list):
+            for item in decision_list:
+                if not isinstance(item, Mapping):
+                    continue
+                eid = item.get("event_id")
+                if not isinstance(eid, str) or eid not in event_ids:
+                    raise ArchiveError(
+                        f"世界 '{world_id}' 存在无来源孤儿曝光判定 '{eid}'，拒绝写入 v5 存档"
+                    )
+
+    observations_section = state_payload.get("observations")
+    if isinstance(observations_section, Mapping):
+        obs_list = observations_section.get("observations")
+        if isinstance(obs_list, list):
+            for item in obs_list:
+                if not isinstance(item, Mapping):
+                    continue
+                perceived = item.get("perceived")
+                if not isinstance(perceived, Mapping):
+                    continue
+                ptype = perceived.get("type")
+                if isinstance(ptype, str) and ptype.startswith("picshare."):
+                    source_id = item.get("source_event_id")
+                    if not isinstance(source_id, str) or source_id not in event_ids:
+                        raise ArchiveError(
+                            f"世界 '{world_id}' 存在无来源孤儿 Picshare 观察 "
+                            f"'{source_id}'，拒绝写入 v5 存档"
+                        )

@@ -94,6 +94,7 @@ class Precondition(str, Enum):
     ACTOR_NOT_IN_TARGET_CHANNEL = "actor_not_in_target_channel"
     ACTOR_MAY_JOIN_TARGET_CHANNEL = "actor_may_join_target_channel"  # 是频道成员
     # WORLD-3 Picshare 前置条件
+    PICSHARE_SEQ_AVAILABLE = "picshare_seq_available"
     TARGET_ACCOUNT_EXISTS = "target_account_exists"
     ACTOR_MAY_POST_TO_ACCOUNT = "actor_may_post_to_account"
     PICSHARE_POST_COOLDOWN_ELAPSED = "picshare_post_cooldown_elapsed"
@@ -272,6 +273,7 @@ _CATALOGUE: Dict[ActionId, ActionDefinition] = {
         anchor_kind=AnchorKind.NONE,
         preconditions=_ACTOR_BASE
         + (
+            Precondition.PICSHARE_SEQ_AVAILABLE,
             Precondition.TARGET_ACCOUNT_EXISTS,
             Precondition.ACTOR_MAY_POST_TO_ACCOUNT,
             Precondition.PICSHARE_POST_COOLDOWN_ELAPSED,
@@ -289,6 +291,7 @@ _CATALOGUE: Dict[ActionId, ActionDefinition] = {
         anchor_kind=AnchorKind.NONE,
         preconditions=_ACTOR_BASE
         + (
+            Precondition.PICSHARE_SEQ_AVAILABLE,
             Precondition.TARGET_POST_EXISTS,
             Precondition.ACTOR_HAS_SEEN_TARGET_POST,
             Precondition.TARGET_ACCOUNT_EXISTS,
@@ -307,6 +310,7 @@ _CATALOGUE: Dict[ActionId, ActionDefinition] = {
         anchor_kind=AnchorKind.NONE,
         preconditions=_ACTOR_BASE
         + (
+            Precondition.PICSHARE_SEQ_AVAILABLE,
             Precondition.TARGET_POST_EXISTS,
             Precondition.ACTOR_HAS_SEEN_TARGET_POST,
             Precondition.ACTOR_NOT_YET_LIKED_POST,
