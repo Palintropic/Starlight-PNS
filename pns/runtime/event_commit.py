@@ -67,7 +67,9 @@ class EventCommitError(ValueError):
 
 
 # ── 阶段一：校验 ────────────────────────────────────────────────────────
-def validate_against_world(world: WorldState, event: Event) -> None:
+def validate_against_world(
+    world: WorldState, event: Event, *, check_live_registry: bool = True
+) -> None:
     """事件里的每个标识符都必须在这个世界里真实存在。
 
     Event 自己只能校验形状（scope 必填字段、类型必填字段）；它不认识具体
@@ -168,7 +170,9 @@ def validate_against_world(world: WorldState, event: Event) -> None:
     if event.type is EventType.WORLD_GRANTS_EXTENDED:
         _grants_extension_of(world, event)
     if event.type is EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED:
-        _social_accounts_extension_of(world, event)
+        _social_accounts_extension_of(
+            world, event, check_live_registry=check_live_registry
+        )
     if event.type in PICSHARE_EVENT_TYPES:
         _validate_picshare_event(world, event)
 
@@ -376,16 +380,28 @@ def social_state_fingerprint(
     )
 
 
-def _forbidden_pseudonymous_tokens(known_characters: Set[str]) -> Set[str]:
-    """收集所有住民的 ID、中日文名与别名（排除原作公开网名 'k'），用于匿名号防泄漏检查。"""
-    tokens: Set[str] = {cid.lower() for cid in known_characters if cid}
-    try:
-        from pns.runtime.reload import BOUNDARY
+def _forbidden_pseudonymous_tokens(
+    known_characters: Set[str], *, check_live_registry: bool = True
+) -> Set[str]:
+    """收集所有住民的 ID、中日文名与别名（排除原作公开网名 'k'），用于匿名号防泄漏检查。
 
-        registry = BOUNDARY.active()
-    except Exception:
-        registry = None
-    if registry is not None:
+    提交期（check_live_registry=True）读取活动内容注册表且 fail-closed：注册表不可用时
+    直接拒绝提交匿名账号，绝不静默降级。
+    历史重放期（check_live_registry=False）只用世界内不可变的 character_id，避免未来
+    内容包新增别名破坏既有合法存档的确定性重放。
+    """
+    tokens: Set[str] = {cid.lower() for cid in known_characters if cid}
+    if check_live_registry:
+        try:
+            from pns.runtime.reload import BOUNDARY
+
+            registry = BOUNDARY.active()
+        except Exception as e:
+            raise EventCommitError(
+                f"无法加载活动内容注册表以核验匿名账号防泄漏规则：{e}"
+            ) from None
+        if registry is None:
+            raise EventCommitError("活动内容注册表为空，拒绝提交匿名账号")
         for cid in known_characters:
             if not registry.has_character(cid):
                 continue
@@ -404,7 +420,7 @@ def _forbidden_pseudonymous_tokens(known_characters: Set[str]) -> Set[str]:
 
 
 def _social_accounts_extension_of(
-    world: WorldState, event: Event
+    world: WorldState, event: Event, *, check_live_registry: bool = True
 ) -> Tuple[Dict[str, SocialAccount], Dict[str, Set[str]], Dict[str, Set[str]]]:
     """校验 world.social_accounts_extended：只增不改地扩展社交账号、授予与初始关注。"""
     payload = event.payload
@@ -419,7 +435,7 @@ def _social_accounts_extension_of(
         raise EventCommitError("social_accounts_extended 的 grants 与 follows 必须是字典")
 
     known = set(world.known_characters())
-    forbidden_tokens = _forbidden_pseudonymous_tokens(known)
+    forbidden_tokens: Optional[Set[str]] = None
     new_accounts: Dict[str, SocialAccount] = {}
     for item in raw_accounts:
         try:
@@ -431,6 +447,10 @@ def _social_accounts_extension_of(
                 f"社交账号 '{account.account_id}' 已存在（或本笔重复）：扩展只增不改"
             )
         if account.identity_link == "pseudonymous":
+            if forbidden_tokens is None:
+                forbidden_tokens = _forbidden_pseudonymous_tokens(
+                    known, check_live_registry=check_live_registry
+                )
             aid_lower = account.account_id.lower()
             handle_lower = account.display_handle.strip().lower()
             for token in sorted(forbidden_tokens):
@@ -680,8 +700,12 @@ def _apply_resident_admitted(world: WorldState, event: Event) -> None:
         world.join_channel(character_id, event.payload["channel_id"])
 
 
-def _apply_social_accounts_extended(world: WorldState, event: Event) -> None:
-    accounts, grants, follows = _social_accounts_extension_of(world, event)
+def _apply_social_accounts_extended(
+    world: WorldState, event: Event, *, check_live_registry: bool = True
+) -> None:
+    accounts, grants, follows = _social_accounts_extension_of(
+        world, event, check_live_registry=check_live_registry
+    )
     world._install_social_accounts(accounts, grants, follows)
 
 
@@ -802,7 +826,9 @@ _APPLY = {
 }
 
 
-def apply_event(world: WorldState, event: Event) -> None:
+def apply_event(
+    world: WorldState, event: Event, *, check_live_registry: bool = True
+) -> None:
     """把事件声明的状态效果作用到世界上。
 
     payload 永远不会被当成"要写进世界状态的字典"—— 每种类型走各自写死的
@@ -813,6 +839,11 @@ def apply_event(world: WorldState, event: Event) -> None:
         raise EventCommitError(
             f"事件类型 {event.type.value} 还没有已实现的状态效果，不能提交"
         )
+    if event.type is EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED:
+        _apply_social_accounts_extended(
+            world, event, check_live_registry=check_live_registry
+        )
+        return
     handler(world, event)
 
 
@@ -866,17 +897,23 @@ def commit_event(world: WorldState, store: EventStore, event: Event) -> Dict:
     return _commit_event(world, store, event)
 
 
-def _commit_event(world: WorldState, store: EventStore, event: Event) -> Dict:
+def _commit_event(
+    world: WorldState,
+    store: EventStore,
+    event: Event,
+    *,
+    check_live_registry: bool = True,
+) -> Dict:
     if not isinstance(store, EventStore):
         raise EventCommitError("世界历史必须是 EventStore")
 
-    validate_against_world(world, event)
+    validate_against_world(world, event, check_live_registry=check_live_registry)
     store._check_can_append(event)
 
     snapshot = world.snapshot_mutable_state()
     length = len(store)
     try:
-        apply_event(world, event)
+        apply_event(world, event, check_live_registry=check_live_registry)
         sequence = store._append(event)
     except BaseException:
         world._restore_mutable_state(snapshot)

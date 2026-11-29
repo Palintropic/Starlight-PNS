@@ -143,7 +143,7 @@ def verify_world2_history(state: SessionState) -> None:
         # 所以重放按事件自己的时刻对齐时钟，不重放推进本身。
         world.clock = event.occurred_at
         try:
-            _commit_event(world, scratch, event)
+            _commit_event(world, scratch, event, check_live_registry=False)
         except (ValueError, KeyError, TypeError) as e:
             raise WorldReplayError(
                 f"从基准重放到事件 '{event.event_id}' 时不成立：{e}"

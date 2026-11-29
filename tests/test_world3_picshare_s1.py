@@ -563,11 +563,12 @@ class PicshareS1AcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ArchiveError, "孤儿 Picshare 观察"):
             WorldArchive.from_dict(nobase_archive).restore_state()
 
-        # 2. 伪造曝光判定
+        # 2. 伪造曝光判定（连 exposed 一起改过解码层，仍被重放互验拦下）
         bad_exp = copy.deepcopy(base_archive)
         for d in bad_exp["state"]["exposures"]["decisions"]:
             if d["event_id"] == post_event.event_id and d["character_id"] == "mizuki":
                 d["reason"] = ExposureReason.PUBLIC_VISIBLE.value
+                d["exposed"] = True
         with self.assertRaisesRegex(ArchiveError, "存档曝光判定与重算结果不一致"):
             WorldArchive.from_dict(bad_exp).restore_state()
 
@@ -731,14 +732,14 @@ class PicshareS1AcceptanceTests(unittest.TestCase):
         seg = describe_segment(1, all_events[:1], blob)
         active_payload = state.to_dict(events_from=1)
 
-        # 不提供 known_event_ids 时带分卷必拒
-        with self.assertRaisesRegex(ArchiveError, "known_event_ids"):
+        # 不提供 known_event_types 时带分卷必拒
+        with self.assertRaisesRegex(ArchiveError, "known_event_types"):
             WorldArchive.from_state_payload(
                 "segw", active_payload, revision=2, segments=(seg,)
             )
 
-        # 提供 known_event_ids 但注入孤儿曝光时必拒
-        known_ids = frozenset(e["event_id"] for e in all_events)
+        # 提供 known_event_types 但注入孤儿曝光时必拒
+        known_types = {e["event_id"]: e["type"] for e in all_events}
         orphan = ExposureDecision(
             event_id="evt_missing_seg",
             character_id="mizuki",
@@ -750,8 +751,30 @@ class PicshareS1AcceptanceTests(unittest.TestCase):
         bad_payload["exposures"]["decisions"].append(orphan.to_dict())
         with self.assertRaisesRegex(ArchiveError, "孤儿曝光"):
             WorldArchive.from_state_payload(
-                "segw", bad_payload, revision=2, segments=(seg,), known_event_ids=known_ids
+                "segw", bad_payload, revision=2, segments=(seg,), known_event_types=known_types
             )
+
+        # R2-F5：来源 ID 存在但事件类型不符（如 picshare.forged 指着真实 picshare.posted）写盘前必拒
+        posted_id = next(
+            e["event_id"] for e in all_events if e["type"] == EventType.PICSHARE_POSTED.value
+        )
+        mismatched_obs = Observation(
+            source_event_id=posted_id,
+            observer_id="mizuki",
+            reason=ExposureReason.SELF_ACTION,
+            observed_at=state.world_state.clock,
+            perceived={"type": "picshare.forged"},
+        )
+        bad_obs_payload = copy.deepcopy(active_payload)
+        bad_obs_payload["observations"]["observations"].append(mismatched_obs.to_dict())
+        with self.assertRaisesRegex(ArchiveError, "不一致"):
+            WorldArchive.from_state_payload(
+                "segw", bad_obs_payload, revision=2, segments=(seg,), known_event_types=known_types
+            )
+        state_bad_obs = SessionState.from_dict(state.to_dict())
+        state_bad_obs.observations._append(mismatched_obs)
+        with self.assertRaisesRegex(ArchiveError, "不一致"):
+            WorldArchive.capture("segw", state_bad_obs, revision=2)
 
         # 直接调用 verify_world2_history 也必拒孤儿曝光
         state_copy = SessionState.from_dict(state.to_dict())
@@ -790,6 +813,44 @@ class PicshareS1AcceptanceTests(unittest.TestCase):
                             "w3:bad:name",
                         ),
                     )
+
+        # R2-F2：注册表异常时提交匿名号必须 fail-closed；历史重放不因未来新增别名失败
+        state_err = _old_world_state()
+        bad_accounts = [
+            {
+                "account_id": "acct_ps_99",
+                "display_handle": "東雲絵名",
+                "identity_link": "pseudonymous",
+                "visibility": "public",
+                "unit_id": None,
+            }
+        ]
+        err_payload = _social_ext_payload(
+            state_err,
+            operation_id="op-reg-down",
+            accounts=bad_accounts,
+            grants={"ena": ["acct_ps_99"]},
+            follows={},
+            with_baseline=True,
+        )
+        with patch("pns.runtime.reload.BOUNDARY.active", side_effect=RuntimeError("registry-down")):
+            with self.assertRaisesRegex(EventCommitError, "无法加载活动内容注册表"):
+                commit_authority_event(
+                    state_err,
+                    _w2_event(
+                        state_err.world_state,
+                        EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED,
+                        err_payload,
+                        "w3:reg:down",
+                    ),
+                )
+
+        # 正常存档在注册表不可用或新增别名时仍能确定性重放恢复
+        good_state = self._new_world_with_social_baseline()
+        good_archive = WorldArchive.capture("replay_iso", good_state, revision=1).to_dict()
+        with patch("pns.runtime.reload.BOUNDARY.active", side_effect=RuntimeError("registry-changed")):
+            restored = WorldArchive.from_dict(good_archive).restore_state()
+            self.assertIn("acct_ps_01", restored.world_state.social_accounts)
 
         # 作者自己的 SELF_ACTION 观察绝不携带 actor_id
         state = self._new_world_with_social_baseline()
@@ -840,6 +901,17 @@ class PicshareS1AcceptanceTests(unittest.TestCase):
                 o["perceived"]["seen_posts"][0]["post_seq"] = True
         with self.assertRaisesRegex(ArchiveError, "存档观察与重算结果不一致"):
             WorldArchive.from_dict(tampered_obs).restore_state()
+
+        # R2-F4：篡改曝光记录的 exposed（false / 0 / 1）也必拒
+        for bad_exposed in (False, 0, 1):
+            with self.subTest(bad_exposed=bad_exposed):
+                tampered_exp = copy.deepcopy(base_archive)
+                for d in tampered_exp["state"]["exposures"]["decisions"]:
+                    if d["reason"] == ExposureReason.SELF_ACTION.value:
+                        d["exposed"] = bad_exposed
+                        break
+                with self.assertRaises(ArchiveError):
+                    WorldArchive.from_dict(tampered_exp).restore_state()
 
     def test_f5_orphan_picshare_observations_rejected_at_write_and_forged_type_at_restore(self):
         state = _old_world_state()

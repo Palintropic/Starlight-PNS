@@ -512,12 +512,19 @@ class WorldArchive:
                     raise ArchiveError(
                         f"世界 '{world_id}' 存在无来源孤儿 Picshare 观察 '{obs.observation_id}'，拒绝写入 v5 存档"
                     )
+                source_event = state.events.get(obs.source_event_id)
+                if source_event.type.value != perceived_type:
+                    raise ArchiveError(
+                        f"世界 '{world_id}' 的 Picshare 观察 '{obs.observation_id}' 类型 "
+                        f"{perceived_type!r} 与来源事件 '{obs.source_event_id}' 类型 "
+                        f"{source_event.type.value!r} 不一致，拒绝写入 v5 存档"
+                    )
         return cls.from_state_payload(
             world_id,
             state.to_dict(),
             revision=revision,
             saved_at=saved_at,
-            known_event_ids=frozenset(e.event_id for e in state.events.events()),
+            known_event_types={e.event_id: e.type.value for e in state.events.events()},
         )
 
     @classmethod
@@ -529,7 +536,7 @@ class WorldArchive:
         revision: int,
         saved_at: Optional[str] = None,
         segments: Sequence[EventSegment] = (),
-        known_event_ids: Optional[Sequence[str]] = None,
+        known_event_types: Optional[Mapping[str, str]] = None,
     ) -> "WorldArchive":
         """从**已经取好的**状态快照建信封。
 
@@ -556,12 +563,12 @@ class WorldArchive:
         clock = _parse_clock(world_payload["clock"], "世界时钟")
         _cross_check(world_id, session_id, clock, state)
         _check_active(segments, state)
-        if segments and known_event_ids is None:
+        if segments and known_event_types is None:
             raise ArchiveError(
-                f"世界 '{world_id}' 带已封存分卷写入 v5 存档时必须提供完整事件 ID 集合"
-                "（known_event_ids）以核验孤儿曝光与观察"
+                f"世界 '{world_id}' 带已封存分卷写入 v5 存档时必须提供完整事件类型映射"
+                "（known_event_types）以核验孤儿曝光与观察"
             )
-        _check_no_orphans_in_payload(world_id, state, known_event_ids=known_event_ids)
+        _check_no_orphans_in_payload(world_id, state, known_event_types=known_event_types)
         return cls(
             world_id=world_id,
             session_id=session_id,
@@ -792,11 +799,11 @@ def _check_no_orphans_in_payload(
     world_id: str,
     state_payload: Mapping,
     *,
-    known_event_ids=None,
+    known_event_types: Optional[Mapping[str, str]] = None,
 ) -> None:
-    """写盘前核验全部曝光判定与 picshare.* 观察均有对应事件，杜绝写出无法恢复的 v5 档。"""
-    if known_event_ids is not None:
-        event_ids = set(known_event_ids)
+    """写盘前核验全部曝光判定与 picshare.* 观察均有对应事件且事件类型严格一致，杜绝写出无法恢复的 v5 档。"""
+    if known_event_types is not None:
+        event_types: Dict[str, str] = dict(known_event_types)
     else:
         events_section = state_payload.get("events")
         if not isinstance(events_section, Mapping):
@@ -804,8 +811,8 @@ def _check_no_orphans_in_payload(
         event_list = events_section.get("events")
         if not isinstance(event_list, list):
             return
-        event_ids = {
-            item.get("event_id")
+        event_types = {
+            item["event_id"]: item.get("type", "")
             for item in event_list
             if isinstance(item, Mapping) and isinstance(item.get("event_id"), str)
         }
@@ -818,7 +825,7 @@ def _check_no_orphans_in_payload(
                 if not isinstance(item, Mapping):
                     continue
                 eid = item.get("event_id")
-                if not isinstance(eid, str) or eid not in event_ids:
+                if not isinstance(eid, str) or eid not in event_types:
                     raise ArchiveError(
                         f"世界 '{world_id}' 存在无来源孤儿曝光判定 '{eid}'，拒绝写入 v5 存档"
                     )
@@ -836,8 +843,14 @@ def _check_no_orphans_in_payload(
                 ptype = perceived.get("type")
                 if isinstance(ptype, str) and ptype.startswith("picshare."):
                     source_id = item.get("source_event_id")
-                    if not isinstance(source_id, str) or source_id not in event_ids:
+                    if not isinstance(source_id, str) or source_id not in event_types:
                         raise ArchiveError(
                             f"世界 '{world_id}' 存在无来源孤儿 Picshare 观察 "
                             f"'{source_id}'，拒绝写入 v5 存档"
+                        )
+                    if event_types[source_id] != ptype:
+                        raise ArchiveError(
+                            f"世界 '{world_id}' 的 Picshare 观察声明类型 {ptype!r}，"
+                            f"与来源事件 '{source_id}' 类型 {event_types[source_id]!r} 不一致，"
+                            "拒绝写入 v5 存档"
                         )

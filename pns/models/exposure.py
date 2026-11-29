@@ -129,13 +129,21 @@ class ExposureDecision:
 
     @classmethod
     def from_dict(cls, payload: Dict) -> "ExposureDecision":
-        return cls(
+        decision = cls(
             event_id=payload["event_id"],
             character_id=payload["character_id"],
             reason=payload["reason"],
             evaluated_at=datetime.fromisoformat(payload["evaluated_at"]),
             detail=payload.get("detail", {}),
         )
+        if "exposed" in payload:
+            raw_exposed = payload["exposed"]
+            if type(raw_exposed) is not bool or raw_exposed is not decision.exposed:
+                raise ExposureError(
+                    f"曝光判定 '{decision.event_id}' 的 exposed 字段 ({raw_exposed!r}) "
+                    f"与理由码 '{decision.reason.value}' 推导出的 {decision.exposed!r} 不一致"
+                )
+        return decision
 
 
 class ExposureLog:
