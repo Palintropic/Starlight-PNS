@@ -12,22 +12,39 @@
 #
 # 另一条边界同样重要：只有被接受的结果才走到这里。生成失败、判分失败、
 # 漂移记录写盘失败的候选输出留在审计/错误历史里，永远不进世界历史。
+from dataclasses import replace
 from itertools import permutations
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Set, Tuple
 
 from pns.models.channel import ChannelKind
+from pns.models.content_ledger import content_fingerprint
 from pns.models.event import (
     AUTHORITY_EVENT_TYPES,
     MOVE_ORIGIN_KEY,
+    PICSHARE_EVENT_TYPES,
     Event,
     EventScope,
     EventType,
+    new_event_id,
 )
 from pns.models.event_store import EventStore
+from pns.models.frozen import thaw_json_value
 from pns.models.location import access_admits
 from pns.models.observation import Observation
+from pns.models.picshare import (
+    DEFAULT_BROWSE_COOLDOWN,
+    DEFAULT_POST_COOLDOWN,
+    DEFAULT_REPLY_COOLDOWN,
+    MAX_PICSHARE_POST_SEQ,
+    PICSHARE_INTERACTION_WINDOW,
+    PicshareError,
+    PicsharePost,
+    SocialAccount,
+    format_picshare_post_id,
+    strict_json_equal,
+)
 from pns.models.session import SessionState, Turn
-from pns.models.world_state import ActivityKind, WorldState
+from pns.models.world_state import ActivityKind, Availability, WorldState
 from pns.runtime.exposure import evaluate_event_exposure, observations_for
 from pns.runtime.formal_world import grants_fingerprint, rhythm_fingerprint, rhythm_subject
 from pns.runtime.world2_baseline import BaselineError, check_baseline_at_commit
@@ -50,7 +67,9 @@ class EventCommitError(ValueError):
 
 
 # ── 阶段一：校验 ────────────────────────────────────────────────────────
-def validate_against_world(world: WorldState, event: Event) -> None:
+def validate_against_world(
+    world: WorldState, event: Event, *, check_live_registry: bool = True
+) -> None:
     """事件里的每个标识符都必须在这个世界里真实存在。
 
     Event 自己只能校验形状（scope 必填字段、类型必填字段）；它不认识具体
@@ -150,6 +169,12 @@ def validate_against_world(world: WorldState, event: Event) -> None:
         _admission_of(world, event)
     if event.type is EventType.WORLD_GRANTS_EXTENDED:
         _grants_extension_of(world, event)
+    if event.type is EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED:
+        _social_accounts_extension_of(
+            world, event, check_live_registry=check_live_registry
+        )
+    if event.type in PICSHARE_EVENT_TYPES:
+        _validate_picshare_event(world, event)
 
 
 # ── WORLD-2 的三种权威操作 ──────────────────────────────────────────────
@@ -330,6 +355,267 @@ def _admission_of(world: WorldState, event: Event) -> Tuple[DailyRhythm, Charact
 
 
 
+_PICSHARE_BROWSE_ALLOWED_ACTIVITIES = frozenset(
+    {
+        ActivityKind.IDLE,
+        ActivityKind.EATING,
+        ActivityKind.COMMUTING,
+        ActivityKind.ONLINE_CHATTING,
+    }
+)
+
+
+def social_state_fingerprint(
+    accounts: Dict[str, SocialAccount],
+    grants: Dict[str, Set[str]],
+    follows: Dict[str, Set[str]],
+) -> str:
+    """社交账号、授予与关注集合的稳定指纹（供 world.social_accounts_extended 核验）。"""
+    return content_fingerprint(
+        {
+            "accounts": {aid: accounts[aid].to_dict() for aid in sorted(accounts)},
+            "grants": {cid: sorted(aids) for cid, aids in sorted(grants.items()) if aids},
+            "follows": {cid: sorted(aids) for cid, aids in sorted(follows.items()) if aids},
+        }
+    )
+
+
+def _forbidden_pseudonymous_tokens(
+    known_characters: Set[str], *, check_live_registry: bool = True
+) -> Set[str]:
+    """收集所有住民的 ID、中日文名与别名（排除原作公开网名 'k'），用于匿名号防泄漏检查。
+
+    提交期（check_live_registry=True）读取活动内容注册表且 fail-closed：注册表不可用时
+    直接拒绝提交匿名账号，绝不静默降级。
+    历史重放期（check_live_registry=False）只用世界内不可变的 character_id，避免未来
+    内容包新增别名破坏既有合法存档的确定性重放。
+    """
+    tokens: Set[str] = {cid.lower() for cid in known_characters if cid}
+    if check_live_registry:
+        try:
+            from pns.runtime.reload import BOUNDARY
+
+            registry = BOUNDARY.active()
+        except Exception as e:
+            raise EventCommitError(
+                f"无法加载活动内容注册表以核验匿名账号防泄漏规则：{e}"
+            ) from None
+        if registry is None:
+            raise EventCommitError("活动内容注册表为空，拒绝提交匿名账号")
+        for cid in sorted(known_characters):
+            if not registry.has_character(cid):
+                raise EventCommitError(
+                    f"活动内容注册表缺少现有住民 '{cid}' 的资料，拒绝提交匿名账号"
+                )
+            meta = registry.character_metadata(cid) or {}
+            for key in ("name", "name_jp"):
+                val = meta.get(key)
+                if isinstance(val, str) and val.strip():
+                    tokens.add(val.strip().lower())
+            aliases = meta.get("aliases") or ()
+            if isinstance(aliases, (list, tuple, set)):
+                for alias in aliases:
+                    if isinstance(alias, str) and alias.strip():
+                        tokens.add(alias.strip().lower())
+    tokens.discard("k")
+    return tokens
+
+
+def _social_accounts_extension_of(
+    world: WorldState, event: Event, *, check_live_registry: bool = True
+) -> Tuple[Dict[str, SocialAccount], Dict[str, Set[str]], Dict[str, Set[str]]]:
+    """校验 world.social_accounts_extended：只增不改地扩展社交账号、授予与初始关注。"""
+    payload = event.payload
+    raw_accounts = payload["accounts"]
+    raw_grants = payload["grants"]
+    raw_follows = payload["follows"]
+    fingerprints = payload["fingerprints"]
+
+    if isinstance(raw_accounts, (str, bytes)) or not isinstance(raw_accounts, (list, tuple)):
+        raise EventCommitError("social_accounts_extended 的 accounts 必须是列表")
+    if not hasattr(raw_grants, "keys") or not hasattr(raw_follows, "keys"):
+        raise EventCommitError("social_accounts_extended 的 grants 与 follows 必须是字典")
+
+    known = set(world.known_characters())
+    forbidden_tokens: Optional[Set[str]] = None
+    new_accounts: Dict[str, SocialAccount] = {}
+    for item in raw_accounts:
+        try:
+            account = SocialAccount.from_dict(item)
+        except PicshareError as e:
+            raise EventCommitError(f"社交账号定义不合法：{e}") from None
+        if account.account_id in world.social_accounts or account.account_id in new_accounts:
+            raise EventCommitError(
+                f"社交账号 '{account.account_id}' 已存在（或本笔重复）：扩展只增不改"
+            )
+        if account.identity_link == "pseudonymous":
+            if forbidden_tokens is None:
+                forbidden_tokens = _forbidden_pseudonymous_tokens(
+                    known, check_live_registry=check_live_registry
+                )
+            aid_lower = account.account_id.lower()
+            handle_lower = account.display_handle.strip().lower()
+            for token in sorted(forbidden_tokens):
+                if token in aid_lower or (
+                    handle_lower != "k" and token in handle_lower
+                ):
+                    raise EventCommitError(
+                        f"匿名账号 '{account.account_id}' / '{account.display_handle}' "
+                        f"不得包含住民标识或姓名 '{token}'"
+                    )
+        new_accounts[account.account_id] = account
+
+    all_accounts = {**world.social_accounts, **new_accounts}
+    new_grants: Dict[str, Set[str]] = {}
+    for character_id in sorted(raw_grants):
+        if character_id not in known:
+            raise EventCommitError(f"社交账号授予引用了未知角色: {character_id!r}")
+        entries = raw_grants[character_id]
+        if isinstance(entries, (str, bytes)) or not isinstance(entries, (list, tuple)):
+            raise EventCommitError(f"'{character_id}' 的社交账号授予必须是列表")
+        existing = world.social_account_grants.get(character_id, set())
+        added: Set[str] = set()
+        for account_id in entries:
+            if not isinstance(account_id, str) or account_id not in all_accounts:
+                raise EventCommitError(
+                    f"'{character_id}' 的社交账号授予引用了未知账号: {account_id!r}"
+                )
+            if account_id in existing or account_id in added:
+                raise EventCommitError(
+                    f"'{character_id}' 已有（或重复写了）账号 '{account_id}' 的授予：只增不改"
+                )
+            added.add(account_id)
+        if added:
+            new_grants[character_id] = added
+
+    new_follows: Dict[str, Set[str]] = {}
+    for character_id in sorted(raw_follows):
+        if character_id not in known:
+            raise EventCommitError(f"初始关注引用了未知角色: {character_id!r}")
+        entries = raw_follows[character_id]
+        if isinstance(entries, (str, bytes)) or not isinstance(entries, (list, tuple)):
+            raise EventCommitError(f"'{character_id}' 的初始关注必须是列表")
+        existing = world.picshare.follows.get(character_id, set())
+        added_f: Set[str] = set()
+        for account_id in entries:
+            if not isinstance(account_id, str) or account_id not in all_accounts:
+                raise EventCommitError(
+                    f"'{character_id}' 的初始关注引用了未知账号: {account_id!r}"
+                )
+            if account_id in existing or account_id in added_f:
+                raise EventCommitError(
+                    f"'{character_id}' 已关注（或重复写了）账号 '{account_id}'：只增不改"
+                )
+            added_f.add(account_id)
+        if added_f:
+            new_follows[character_id] = added_f
+
+    if not new_accounts and not new_grants and not new_follows:
+        raise EventCommitError("social_accounts_extended 必须至少新增一条账号、授予或关注")
+
+    before_fp = social_state_fingerprint(
+        world.social_accounts, world.social_account_grants, world.picshare.follows
+    )
+    after_grants = {cid: set(aids) for cid, aids in world.social_account_grants.items()}
+    for cid, aids in new_grants.items():
+        after_grants.setdefault(cid, set()).update(aids)
+    after_follows = {cid: set(aids) for cid, aids in world.picshare.follows.items()}
+    for cid, aids in new_follows.items():
+        after_follows.setdefault(cid, set()).update(aids)
+    after_fp = social_state_fingerprint(all_accounts, after_grants, after_follows)
+
+    expected = {"before": before_fp, "after": after_fp}
+    if not hasattr(fingerprints, "keys") or dict(fingerprints) != expected:
+        raise EventCommitError("social_accounts_extended 的 fingerprints 与实际前后状态不符")
+    return new_accounts, new_grants, new_follows
+
+
+def _validate_picshare_event(world: WorldState, event: Event) -> None:
+    """校验四类 picshare.* 事件对当前世界状态的合法性与确定性。"""
+    actor = event.actor_id
+    if world.availability_of(actor) is Availability.ASLEEP:
+        raise EventCommitError(f"角色 '{actor}' 正在睡觉，不能执行 {event.type.value}")
+
+    if event.type is EventType.PICSHARE_BROWSED:
+        activity = world.activity_of(actor).kind
+        if activity not in _PICSHARE_BROWSE_ALLOWED_ACTIVITIES:
+            raise EventCommitError(
+                f"角色 '{actor}' 当前活动为 '{activity.value}'，不允许刷 Picshare"
+            )
+        last_browsed = world.picshare.last_browsed_at.get(actor)
+        if last_browsed is not None and (event.occurred_at - last_browsed) < DEFAULT_BROWSE_COOLDOWN:
+            raise EventCommitError(f"角色 '{actor}' 刷 Picshare 仍在冷却期内")
+        expected_seen, expected_own = world.picshare.compute_browse_payload(
+            actor, event.occurred_at, world.social_accounts
+        )
+        if not expected_seen and not expected_own:
+            raise EventCommitError(f"角色 '{actor}' 当前没有可刷到的 Picshare 动态或未读互动")
+        actual = thaw_json_value(event.payload)
+        expected = {"seen_posts": expected_seen, "own_updates": expected_own}
+        if not strict_json_equal(actual, expected):
+            raise EventCommitError(
+                f"picshare.browsed 事件 '{event.event_id}' 的 payload 与事件前世界确定性重算结果不一致"
+            )
+        return
+
+    if world.picshare.next_seq >= MAX_PICSHARE_POST_SEQ:
+        raise EventCommitError(
+            f"Picshare 序号已达上限 {MAX_PICSHARE_POST_SEQ}，拒绝继续分配"
+        )
+
+    if event.type is EventType.PICSHARE_POSTED:
+        expected_post_id = format_picshare_post_id(world.picshare.next_seq + 1)
+        if event.payload["post_id"] != expected_post_id:
+            raise EventCommitError(
+                f"picshare.posted 的 post_id 必须是 {expected_post_id!r}，"
+                f"收到 {event.payload['post_id']!r}"
+            )
+        account_id = event.payload["account_id"]
+        if not world.may_post_to_account(actor, account_id):
+            raise EventCommitError(
+                f"角色 '{actor}' 没有使用账号 '{account_id}' 发帖的授予"
+            )
+        last_post = world.picshare.last_post_at.get(actor)
+        if last_post is not None and (event.occurred_at - last_post) < DEFAULT_POST_COOLDOWN:
+            raise EventCommitError(f"角色 '{actor}' 发 Picshare 主帖仍在冷却期内")
+        return
+
+    if event.type is EventType.PICSHARE_REPLIED:
+        expected_post_id = format_picshare_post_id(world.picshare.next_seq + 1)
+        if event.payload["post_id"] != expected_post_id:
+            raise EventCommitError(
+                f"picshare.replied 的 post_id 必须是 {expected_post_id!r}，"
+                f"收到 {event.payload['post_id']!r}"
+            )
+        account_id = event.payload["account_id"]
+        if not world.may_post_to_account(actor, account_id):
+            raise EventCommitError(
+                f"角色 '{actor}' 没有使用账号 '{account_id}' 回复的授予"
+            )
+        reply_to = event.payload["reply_to_post_id"]
+        if reply_to not in world.picshare.posts:
+            raise EventCommitError(f"picshare.replied 引用了不存在的父帖: {reply_to!r}")
+        if reply_to not in world.picshare.interactable_post_ids(actor, event.occurred_at):
+            raise EventCommitError(
+                f"角色 '{actor}' 尚未看过帖子 '{reply_to}'（或已过期），不能回复"
+            )
+        last_reply = world.picshare.last_reply_at.get(actor)
+        if last_reply is not None and (event.occurred_at - last_reply) < DEFAULT_REPLY_COOLDOWN:
+            raise EventCommitError(f"角色 '{actor}' 回复 Picshare 仍在冷却期内")
+        return
+
+    if event.type is EventType.PICSHARE_LIKED:
+        target_post_id = event.payload["target_post_id"]
+        if target_post_id not in world.picshare.posts:
+            raise EventCommitError(f"picshare.liked 引用了不存在的帖子: {target_post_id!r}")
+        if target_post_id not in world.picshare.interactable_post_ids(actor, event.occurred_at):
+            raise EventCommitError(
+                f"角色 '{actor}' 尚未看过帖子 '{target_post_id}'（或已过期），不能点赞"
+            )
+        if world.picshare.has_liked(actor, target_post_id):
+            raise EventCommitError(f"角色 '{actor}' 已经赞过帖子 '{target_post_id}'")
+
+
 _SPEECH_TYPES = (EventType.DIALOGUE_SPOKEN, EventType.MESSAGE_SENT)
 
 # 世界元数据里的键：这个世界从第几条事件（含）起，台词的在场名单受下面这条核对。
@@ -416,6 +702,113 @@ def _apply_resident_admitted(world: WorldState, event: Event) -> None:
         world.join_channel(character_id, event.payload["channel_id"])
 
 
+def _apply_social_accounts_extended(
+    world: WorldState, event: Event, *, check_live_registry: bool = True
+) -> None:
+    accounts, grants, follows = _social_accounts_extension_of(
+        world, event, check_live_registry=check_live_registry
+    )
+    world._install_social_accounts(accounts, grants, follows)
+
+
+def _apply_picshare_posted(world: WorldState, event: Event) -> None:
+    world._check_writable()
+    post_seq = world.picshare.next_seq + 1
+    world.picshare.next_seq = post_seq
+    post = PicsharePost(
+        post_id=event.payload["post_id"],
+        post_seq=post_seq,
+        account_id=event.payload["account_id"],
+        author_character_id=event.actor_id,
+        source_event_id=event.event_id,
+        text=event.payload["text"],
+        created_at=event.occurred_at,
+        title=event.payload.get("title"),
+    )
+    world.picshare.posts[post.post_id] = post
+    world.picshare.last_post_at[event.actor_id] = event.occurred_at
+
+
+def _apply_picshare_replied(world: WorldState, event: Event) -> None:
+    world._check_writable()
+    post_seq = world.picshare.next_seq + 1
+    world.picshare.next_seq = post_seq
+    reply_to = event.payload["reply_to_post_id"]
+    parent = world.picshare.posts[reply_to]
+    reply = PicsharePost(
+        post_id=event.payload["post_id"],
+        post_seq=post_seq,
+        account_id=event.payload["account_id"],
+        author_character_id=event.actor_id,
+        source_event_id=event.event_id,
+        text=event.payload["text"],
+        created_at=event.occurred_at,
+        reply_to_post_id=reply_to,
+    )
+    world.picshare.posts[reply.post_id] = reply
+    world.picshare.posts[reply_to] = replace(parent, reply_count=parent.reply_count + 1)
+    if (
+        event.actor_id != parent.author_character_id
+        and (event.occurred_at - parent.created_at) <= PICSHARE_INTERACTION_WINDOW
+    ):
+        pending = world.picshare.pending_own_replies.setdefault(
+            parent.author_character_id, []
+        )
+        if reply.post_id not in pending:
+            pending.append(reply.post_id)
+    world.picshare.last_reply_at[event.actor_id] = event.occurred_at
+
+
+def _apply_picshare_liked(world: WorldState, event: Event) -> None:
+    world._check_writable()
+    world.picshare.next_seq += 1
+    target_id = event.payload["target_post_id"]
+    post = world.picshare.posts[target_id]
+    world.picshare.likes.setdefault(target_id, set()).add(event.actor_id)
+    in_window = (
+        event.actor_id != post.author_character_id
+        and (event.occurred_at - post.created_at) <= PICSHARE_INTERACTION_WINDOW
+    )
+    world.picshare.posts[target_id] = replace(
+        post,
+        like_count=post.like_count + 1,
+        notifiable_like_count=post.notifiable_like_count + (1 if in_window else 0),
+    )
+
+
+def _apply_picshare_browsed(world: WorldState, event: Event) -> None:
+    world._check_writable()
+    reader = event.actor_id
+    now = event.occurred_at
+    world.picshare.prune_expired_seen(reader, now)
+    seen_posts = event.payload["seen_posts"]
+    if seen_posts:
+        seen_map = world.picshare.seen_post_ids.setdefault(reader, {})
+        for item in seen_posts:
+            seen_map[item["post_id"]] = now
+    own_updates = event.payload["own_updates"]
+    if own_updates:
+        pending = world.picshare.pending_own_replies.get(reader)
+        seen_replies = world.picshare.seen_own_reply_ids.setdefault(reader, {})
+        last_likes = world.picshare.last_seen_notifiable_like_count.setdefault(reader, {})
+        for item in own_updates:
+            pid = item["post_id"]
+            if item["new_likes"] > 0:
+                last_likes[pid] = world.picshare.posts[pid].notifiable_like_count
+            for reply in item["new_replies"]:
+                rid = reply["post_id"]
+                seen_replies[rid] = now
+                if pending and rid in pending:
+                    pending.remove(rid)
+        if pending is not None and not pending:
+            world.picshare.pending_own_replies.pop(reader, None)
+        if not seen_replies:
+            world.picshare.seen_own_reply_ids.pop(reader, None)
+        if not last_likes:
+            world.picshare.last_seen_notifiable_like_count.pop(reader, None)
+    world.picshare.last_browsed_at[reader] = now
+
+
 _APPLY = {
     EventType.DIALOGUE_SPOKEN: _apply_nothing,
     EventType.MESSAGE_SENT: _apply_nothing,
@@ -427,10 +820,17 @@ _APPLY = {
     EventType.WORLD_LOCATIONS_EXTENDED: _apply_locations_extended,
     EventType.WORLD_RESIDENT_ADMITTED: _apply_resident_admitted,
     EventType.WORLD_GRANTS_EXTENDED: _apply_grants_extended,
+    EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED: _apply_social_accounts_extended,
+    EventType.PICSHARE_POSTED: _apply_picshare_posted,
+    EventType.PICSHARE_REPLIED: _apply_picshare_replied,
+    EventType.PICSHARE_LIKED: _apply_picshare_liked,
+    EventType.PICSHARE_BROWSED: _apply_picshare_browsed,
 }
 
 
-def apply_event(world: WorldState, event: Event) -> None:
+def apply_event(
+    world: WorldState, event: Event, *, check_live_registry: bool = True
+) -> None:
     """把事件声明的状态效果作用到世界上。
 
     payload 永远不会被当成"要写进世界状态的字典"—— 每种类型走各自写死的
@@ -441,6 +841,11 @@ def apply_event(world: WorldState, event: Event) -> None:
         raise EventCommitError(
             f"事件类型 {event.type.value} 还没有已实现的状态效果，不能提交"
         )
+    if event.type is EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED:
+        _apply_social_accounts_extended(
+            world, event, check_live_registry=check_live_registry
+        )
+        return
     handler(world, event)
 
 
@@ -471,6 +876,11 @@ def _refuse_rhythm_identity(event: Event) -> None:
         raise EventCommitError(
             f"{event.type.value} 只能经世界的维护入口提交（commit_authority_event）"
         )
+    if isinstance(event, Event) and event.type is EventType.PICSHARE_BROWSED:
+        # 浏览事件只能经专用提交入口 _commit_picshare_browse() 生成，禁止从两处公开入口伪造。
+        raise EventCommitError(
+            "picshare.browsed 只能经专用提交入口提交（_commit_picshare_browse）"
+        )
 
 
 # ── 提交 ────────────────────────────────────────────────────────────────
@@ -481,20 +891,31 @@ def commit_event(world: WorldState, store: EventStore, event: Event) -> Dict:
     使用；下游拿到的是新的可变结构，改它影响不到已提交的事件。
     """
     _refuse_rhythm_identity(event)
+    if isinstance(event, Event) and event.type in PICSHARE_EVENT_TYPES:
+        raise EventCommitError(
+            f"{event.type.value} 需要基准与曝光守卫，必须经会话或专用入口提交"
+            "（commit_session_event / _commit_picshare_browse）"
+        )
     return _commit_event(world, store, event)
 
 
-def _commit_event(world: WorldState, store: EventStore, event: Event) -> Dict:
+def _commit_event(
+    world: WorldState,
+    store: EventStore,
+    event: Event,
+    *,
+    check_live_registry: bool = True,
+) -> Dict:
     if not isinstance(store, EventStore):
         raise EventCommitError("世界历史必须是 EventStore")
 
-    validate_against_world(world, event)
+    validate_against_world(world, event, check_live_registry=check_live_registry)
     store._check_can_append(event)
 
     snapshot = world.snapshot_mutable_state()
     length = len(store)
     try:
-        apply_event(world, event)
+        apply_event(world, event, check_live_registry=check_live_registry)
         sequence = store._append(event)
     except BaseException:
         world._restore_mutable_state(snapshot)
@@ -539,9 +960,73 @@ def _commit_rhythm_event(state: SessionState, event: Event) -> Dict:
     return _commit_session_event(state, event)
 
 
+def _require_picshare_baseline(state: SessionState, event: Event) -> None:
+    """正式世界在建立首份可重放 WORLD-2 基准前，禁止提交任何 picshare.* 事件。"""
+    if event.type not in PICSHARE_EVENT_TYPES:
+        return
+    if state.content is not None and not any(
+        e.type in AUTHORITY_EVENT_TYPES for e in state.events
+    ):
+        raise EventCommitError(
+            "正式世界在建立首份可重放 WORLD-2 基准之前，禁止提交 picshare.* 事件"
+        )
+
+
 def _commit_session_event(state: SessionState, event: Event) -> Dict:
     with state.atomic_commit():
+        _require_picshare_baseline(state, event)
         projection = _commit_event(state.world_state, state.events, event)
+        _record_exposure(state, event)
+    return projection
+
+
+def _commit_picshare_browse(state: SessionState, character_id: str) -> Dict:
+    """Picshare 浏览的唯一专用提交入口：锁内按当前世界确定性计算并提交。
+
+    不经过 Agency 引擎、不写 ACTED 记录、不消耗每日额度 N。
+    """
+    if not isinstance(state, SessionState) or state.world_state is None:
+        raise EventCommitError("提交 Picshare 浏览前必须绑定权威 WorldState")
+    if not isinstance(character_id, str) or not character_id:
+        raise EventCommitError("character_id 必须是非空字符串")
+    with state.atomic_commit():
+        world = state.world_state
+        if state.content is not None and not any(
+            e.type in AUTHORITY_EVENT_TYPES for e in state.events
+        ):
+            raise EventCommitError(
+                "正式世界在建立首份可重放 WORLD-2 基准之前，禁止提交 picshare.browsed 事件"
+            )
+        if character_id not in world.known_characters():
+            raise EventCommitError(f"世界里不存在角色: {character_id!r}")
+        if world.availability_of(character_id) is Availability.ASLEEP:
+            raise EventCommitError(f"角色 '{character_id}' 正在睡觉，不能刷 Picshare")
+        activity = world.activity_of(character_id).kind
+        if activity not in _PICSHARE_BROWSE_ALLOWED_ACTIVITIES:
+            raise EventCommitError(
+                f"角色 '{character_id}' 当前活动为 '{activity.value}'，不允许刷 Picshare"
+            )
+        last_browsed = world.picshare.last_browsed_at.get(character_id)
+        if last_browsed is not None and (world.clock - last_browsed) < DEFAULT_BROWSE_COOLDOWN:
+            raise EventCommitError(f"角色 '{character_id}' 刷 Picshare 仍在冷却期内")
+        seen_posts, own_updates = world.picshare.compute_browse_payload(
+            character_id, world.clock, world.social_accounts
+        )
+        if not seen_posts and not own_updates:
+            raise EventCommitError(f"角色 '{character_id}' 当前没有可刷到的 Picshare 动态或未读互动")
+        latest = state.events.latest()
+        event = Event(
+            event_id=new_event_id("ps_browse"),
+            type=EventType.PICSHARE_BROWSED,
+            occurred_at=world.clock,
+            scope=EventScope.PRIVATE,
+            actor_id=character_id,
+            payload={"seen_posts": seen_posts, "own_updates": own_updates},
+            provenance={"kind": "picshare_browse", "session_id": state.session_id},
+            causation_id=latest.event_id if latest is not None else None,
+            correlation_id=state.session_id,
+        )
+        projection = _commit_event(world, state.events, event)
         _record_exposure(state, event)
     return projection
 
@@ -593,8 +1078,16 @@ def _schedule_seed(state: SessionState, event: Event) -> None:
     queue._append(activation)
 
 
+_BASELINE_CARRIER_TYPES = frozenset(
+    {
+        EventType.WORLD_LOCATIONS_EXTENDED,
+        EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED,
+    }
+)
+
+
 def _check_baseline_order(state: SessionState, event: Event) -> None:
-    """世界上第一笔 WORLD-2 操作必须是带基准的地点扩展；之后谁都不再带基准。
+    """世界上第一笔 WORLD-2 操作必须是带基准的地点扩展或社交账号扩展；之后谁都不再带基准。
 
     operation_id 在全部 WORLD-2 事件里唯一：同一个 id 只能对应一个提交结果，
     查询与重试才认得出是哪一笔（扩展不进账本，账本互验管不到它）。
@@ -606,10 +1099,10 @@ def _check_baseline_order(state: SessionState, event: Event) -> None:
     ):
         raise EventCommitError(f"operation_id '{operation_id}' 已经被另一笔 WORLD-2 操作用过")
     first = not any(e.type in AUTHORITY_EVENT_TYPES for e in state.events)
-    if event.type is not EventType.WORLD_LOCATIONS_EXTENDED:
+    if event.type not in _BASELINE_CARRIER_TYPES:
         # 入住、追加授予都不带基准，也都不能是第一笔。
         if first:
-            raise EventCommitError("世界上第一笔 WORLD-2 操作必须是带重放基准的地点扩展")
+            raise EventCommitError("世界上第一笔 WORLD-2 操作必须是带重放基准的扩展操作")
         return
     baseline = event.payload["baseline"]
     if not first:

@@ -283,9 +283,18 @@ class GapValidationTests(QuietTimeTestCase):
 
         def later(p):
             p["state"]["time_events"]["epoch"] = "2026-08-22T23:55:00"
+            dropped = {
+                e["event_id"]
+                for e in p["state"]["events"]["events"]
+                if e["type"] == "world.time_advanced"
+            }
             p["state"]["events"]["events"] = [
                 e for e in p["state"]["events"]["events"]
                 if e["type"] != "world.time_advanced"
+            ]
+            p["state"]["exposures"]["decisions"] = [
+                d for d in p["state"]["exposures"]["decisions"]
+                if d["event_id"] not in dropped
             ]
             for index, entry in enumerate(p["state"]["events"]["events"]):
                 entry["sequence"] = index
@@ -322,7 +331,14 @@ class GapValidationTests(QuietTimeTestCase):
             p["version"] = 2
             del p["segments"]
             p["state"]["time_events"] = None
+            before_ids = {e["event_id"] for e in p["state"]["events"]["events"]}
             self.drop_time_event(p, 0)
+            after_ids = {e["event_id"] for e in p["state"]["events"]["events"]}
+            dropped = before_ids - after_ids
+            p["state"]["exposures"]["decisions"] = [
+                d for d in p["state"]["exposures"]["decisions"]
+                if d["event_id"] not in dropped
+            ]
 
         self.rewrite_archive(downgrade_and_drop_first)
         with self.assertRaises(ArchiveError) as caught:
@@ -338,7 +354,14 @@ class GapValidationTests(QuietTimeTestCase):
             p["version"] = 2
             del p["segments"]
             p["state"]["time_events"] = None
+            before_ids = {e["event_id"] for e in p["state"]["events"]["events"]}
             self.drop_time_event(p, 0)
+            after_ids = {e["event_id"] for e in p["state"]["events"]["events"]}
+            dropped = before_ids - after_ids
+            p["state"]["exposures"]["decisions"] = [
+                d for d in p["state"]["exposures"]["decisions"]
+                if d["event_id"] not in dropped
+            ]
 
         self.rewrite_archive(downgrade_and_drop_first)
         restored = self.service.restore("nightcord", adapters=_adapters())

@@ -20,7 +20,13 @@
 # pns.models.observation.PERCEIVED_EVENT_TYPES 把它对回移动事件。
 from typing import Dict, Optional, Sequence, Tuple
 
-from pns.models.event import MOVE_ORIGIN_KEY, Event, EventScope, EventType
+from pns.models.event import (
+    MOVE_ORIGIN_KEY,
+    PICSHARE_EVENT_TYPES,
+    Event,
+    EventScope,
+    EventType,
+)
 from pns.models.exposure import ExposureDecision, ExposureReason
 from pns.models.observation import DEPARTED_PERCEIVED_TYPE, Observation
 
@@ -38,6 +44,13 @@ _PERCEIVED_PAYLOAD_KEYS: Dict[EventType, Tuple[str, ...]] = {
     EventType.WORLD_LOCATIONS_EXTENDED: (),
     EventType.WORLD_RESIDENT_ADMITTED: (),
     EventType.WORLD_GRANTS_EXTENDED: (),
+    EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED: (),
+    # WORLD-3 Picshare：写事件只有本人 SELF_ACTION 拿自观察，旁观者零观察；
+    # 读事件 picshare.browsed 是 PRIVATE，只给 reader 本人，payload 已走严格白名单。
+    EventType.PICSHARE_POSTED: ("post_id", "account_id", "text", "title"),
+    EventType.PICSHARE_REPLIED: ("post_id", "account_id", "reply_to_post_id", "text"),
+    EventType.PICSHARE_LIKED: ("target_post_id",),
+    EventType.PICSHARE_BROWSED: ("seen_posts", "own_updates"),
 }
 
 # participants 只有在这两档里才表示"被点名的人"，也只有这两档的收件人
@@ -79,7 +92,11 @@ def perceived_content(event: Event, decision: ExposureDecision) -> Dict:
             "actor_id": event.actor_id,
             "location_id": event.payload[MOVE_ORIGIN_KEY],
         }
-    perceived: Dict = {"type": event.type.value, "actor_id": event.actor_id}
+    # WORLD-3 §4.2：Picshare 观察的 perceived 绝不携带 actor_id（避免与匿名 account_id 同框暴露实名）。
+    if event.type in PICSHARE_EVENT_TYPES:
+        perceived: Dict = {"type": event.type.value}
+    else:
+        perceived = {"type": event.type.value, "actor_id": event.actor_id}
     for key in _PERCEIVED_PAYLOAD_KEYS.get(event.type, ()):
         if key in event.payload:
             perceived[key] = event.payload[key]

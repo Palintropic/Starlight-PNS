@@ -26,7 +26,9 @@ from pns.runtime.formal_world import rhythm_fingerprint, rhythm_subject
 from pns.world.calendar import CALENDAR_RULES_VERSION, calendar_fingerprint
 from pns.world.rhythm import DailyRhythm, RhythmError, decode_rhythm, encode_rhythm
 
-BASELINE_SCHEMA = "pns.world2_baseline/1"
+BASELINE_SCHEMA_V1 = "pns.world2_baseline/1"
+BASELINE_SCHEMA = "pns.world2_baseline/2"
+SUPPORTED_BASELINE_SCHEMAS = frozenset({BASELINE_SCHEMA_V1, BASELINE_SCHEMA})
 
 _BASELINE_KEYS = frozenset(
     {
@@ -44,7 +46,7 @@ _BASELINE_KEYS = frozenset(
 )
 # 世界状态里进基准的那几项（WorldState.to_dict 的同名字段）。环境状态（天气）与
 # metadata 不在其中：前者不是居民状态，后者装着 origin，origin 自有校验。
-WORLD_FIELDS = (
+WORLD_FIELDS_V1 = (
     "character_locations",
     "channel_members",
     "character_availability",
@@ -52,6 +54,12 @@ WORLD_FIELDS = (
     "location_grants",
     "channel_grants",
 )
+SOCIAL_WORLD_FIELDS = (
+    "social_accounts",
+    "social_account_grants",
+    "picshare",
+)
+WORLD_FIELDS = WORLD_FIELDS_V1 + SOCIAL_WORLD_FIELDS
 
 
 class BaselineError(ValueError):
@@ -73,6 +81,10 @@ def build_baseline(state: SessionState, rhythms: Mapping[str, DailyRhythm]) -> D
     ledger = state.content
     if world is None or ledger is None:
         raise BaselineError("只有带内容账本的正式世界才有重放基准")
+    if not world.has_empty_social_state():
+        raise BaselineError(
+            "建立首份 v2 重放基准时，social_accounts / social_account_grants / picshare 必须全空"
+        )
     snapshot = world.to_dict()
     events = state.events.events()
     return {
@@ -93,7 +105,7 @@ def decode_baseline_rhythms(baseline: Mapping) -> Dict[str, DailyRhythm]:
     """基准的形状，以及其中的作息定义。不对照任何世界。"""
     if not isinstance(baseline, Mapping) or set(baseline) != _BASELINE_KEYS:
         raise BaselineError("重放基准的字段不对")
-    if baseline["schema"] != BASELINE_SCHEMA:
+    if baseline["schema"] not in SUPPORTED_BASELINE_SCHEMAS:
         raise BaselineError(f"不认识的重放基准版本: {baseline['schema']!r}")
     encoded = baseline["rhythms"]
     if not isinstance(encoded, Mapping):
@@ -120,15 +132,23 @@ def check_rhythms_against_adopted(
 
 
 def check_baseline_at_commit(state: SessionState, baseline) -> None:
-    """第一笔 WORLD-2 操作带的基准，必须逐字就是此刻这个世界的基准。
+    """第一笔 WORLD-2 操作带的基准，必须逐字就是此刻这个世界的 v2 基准且社会初态全空。
 
     作息定义取自基准本身（会话里没有定义，只有指纹），先核它们正是账本已采用的
     那一版，再用它们重算一份基准整体比较。
     """
     baseline = thaw_json_value(baseline)
     rhythms = decode_baseline_rhythms(baseline)
-    if state.content is None:
+    if baseline["schema"] != BASELINE_SCHEMA:
+        raise BaselineError(
+            f"新提交的首份重放基准必须使用 {BASELINE_SCHEMA!r}，收到 {baseline['schema']!r}"
+        )
+    if state.content is None or state.world_state is None:
         raise BaselineError("只有带内容账本的正式世界才有重放基准")
+    if not state.world_state.has_empty_social_state():
+        raise BaselineError(
+            "提交首份 v2 重放基准前，social_accounts / social_account_grants / picshare 必须全空"
+        )
     check_rhythms_against_adopted(rhythms, dict(state.content.adopted))
     if baseline != build_baseline(state, rhythms):
         raise BaselineError("重放基准与此刻的世界不符")
@@ -136,8 +156,12 @@ def check_baseline_at_commit(state: SessionState, baseline) -> None:
 
 __all__ = [
     "BASELINE_SCHEMA",
+    "BASELINE_SCHEMA_V1",
     "BaselineError",
+    "SOCIAL_WORLD_FIELDS",
+    "SUPPORTED_BASELINE_SCHEMAS",
     "WORLD_FIELDS",
+    "WORLD_FIELDS_V1",
     "build_baseline",
     "calendar_binding",
     "check_baseline_at_commit",

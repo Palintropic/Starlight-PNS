@@ -18,13 +18,14 @@ from typing import Dict, Optional, Tuple
 
 from pns.models.action import (
     ActionProposal,
+    AnchorKind,
     ParticipantSource,
-    TargetKind,
     agency_event_fields,
 )
 from pns.models.activation import ActivationDue
 from pns.models.event import MOVE_ORIGIN_KEY, Event
 from pns.models.event_store import EventStore
+from pns.models.picshare import PicshareError, format_picshare_post_id
 from pns.models.world_state import WorldState
 
 
@@ -35,14 +36,16 @@ class AgencyEffectError(ValueError):
 def _anchor(
     world: WorldState, proposal: ActionProposal
 ) -> Tuple[Optional[str], Optional[str]]:
-    """算出这条动作落在哪个地点 / 哪个频道上。"""
-    kind = proposal.definition.target_kind
-    if kind is TargetKind.CHANNEL:
+    """按 AnchorKind 算出这条动作落在哪个地点 / 哪个频道上。"""
+    anchor = proposal.definition.anchor_kind
+    if anchor is AnchorKind.TARGET_CHANNEL:
         # 频道动作不带地点：从频道里发生的事不透出发起者坐在哪个房间。
         return None, proposal.target_id
-    if kind is TargetKind.LOCATION:
+    if anchor is AnchorKind.TARGET_LOCATION:
         return proposal.target_id, None
-    if kind is TargetKind.NONE:
+    if anchor is AnchorKind.NONE:
+        return None, None
+    if anchor is AnchorKind.CURRENT_LOCATION:
         location_id = world.location_of(proposal.character_id)
         if location_id is None:
             # 前置条件 ACTOR_HAS_LOCATION 应该已经拦下了；走到这里说明有人
@@ -52,7 +55,7 @@ def _anchor(
                 f"'{proposal.action_id.value}' 没有落点"
             )
         return location_id, None
-    raise AgencyEffectError(f"未知的目标类型: {kind!r}")
+    raise AgencyEffectError(f"未知的锚点类型: {anchor!r}")
 
 
 def _participants(
@@ -87,13 +90,18 @@ def _participants(
 def _world_payload(world: WorldState, proposal: ActionProposal) -> Dict:
     """动作声明的世界派生 payload 键，从提交前的世界里取值。
 
-    现在只有一个键：移动的出发地 = 执行者此刻所在的地点。显式逐键登记，
-    新声明一个键而这里没登记会响亮失败，而不是悄悄不写。
+    显式逐键登记，新声明一个键而这里没登记会响亮失败，而不是悄悄不写。
     """
     values: Dict = {}
     for key in proposal.definition.world_payload_keys:
         if key == MOVE_ORIGIN_KEY:
             values[key] = world.location_of(proposal.character_id)
+            continue
+        if key == "post_id":
+            try:
+                values[key] = format_picshare_post_id(world.picshare.next_seq + 1)
+            except PicshareError as e:
+                raise AgencyEffectError(str(e)) from None
             continue
         raise AgencyEffectError(f"不知道怎么从世界派生 payload 键 {key!r}")
     return values

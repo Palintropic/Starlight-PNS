@@ -29,10 +29,30 @@ from uuid import uuid4
 from pns.models.authored import AuthoredTextError, GenerationAudit
 from pns.models.event import MOVE_ORIGIN_KEY, EventScope, EventType
 from pns.models.frozen import freeze_json_value, thaw_json_value
+from pns.models.picshare import (
+    PicshareError,
+    decode_reply_target,
+    encode_reply_target,
+    validate_picshare_post_id,
+    validate_social_account_id,
+)
 
 
 class ActionError(ValueError):
     """动作提案本身不合法（未知动作、目标不符、payload 键没声明等）。"""
+
+
+class AnchorKind(str, Enum):
+    """一个动作产出的事件落在哪种顶层锚点上。
+
+    显式区分“无目标但落在当前地点（speak.here）”与“真正无顶层锚点（Picshare 异步动作）”，
+    避免把 TargetKind.NONE 混同为“取角色当前位置”。
+    """
+
+    CURRENT_LOCATION = "current_location"
+    TARGET_LOCATION = "target_location"
+    TARGET_CHANNEL = "target_channel"
+    NONE = "none"
 
 
 class TargetKind(str, Enum):
@@ -46,6 +66,9 @@ class TargetKind(str, Enum):
     NONE = "none"
     LOCATION = "location"
     CHANNEL = "channel"
+    SOCIAL_ACCOUNT = "social_account"
+    PICSHARE_POST = "picshare_post"
+    PICSHARE_REPLY_PAIR = "picshare_reply_pair"
 
 
 class Precondition(str, Enum):
@@ -70,6 +93,15 @@ class Precondition(str, Enum):
     ACTOR_IN_TARGET_CHANNEL = "actor_in_target_channel"
     ACTOR_NOT_IN_TARGET_CHANNEL = "actor_not_in_target_channel"
     ACTOR_MAY_JOIN_TARGET_CHANNEL = "actor_may_join_target_channel"  # 是频道成员
+    # WORLD-3 Picshare 前置条件
+    PICSHARE_SEQ_AVAILABLE = "picshare_seq_available"
+    TARGET_ACCOUNT_EXISTS = "target_account_exists"
+    ACTOR_MAY_POST_TO_ACCOUNT = "actor_may_post_to_account"
+    PICSHARE_POST_COOLDOWN_ELAPSED = "picshare_post_cooldown_elapsed"
+    TARGET_POST_EXISTS = "target_post_exists"
+    ACTOR_HAS_SEEN_TARGET_POST = "actor_has_seen_target_post"
+    PICSHARE_REPLY_COOLDOWN_ELAPSED = "picshare_reply_cooldown_elapsed"
+    ACTOR_NOT_YET_LIKED_POST = "actor_not_yet_liked_post"
 
 
 class ParticipantSource(str, Enum):
@@ -101,6 +133,9 @@ class ActionId(str, Enum):
     JOIN_CHANNEL = "presence.join_channel"
     LEAVE_CHANNEL = "presence.leave_channel"
     MOVE_TO = "movement.move_to"  # 移动到相邻地点
+    PICSHARE_POST = "picshare.post"  # 在 Picshare 发主帖
+    PICSHARE_REPLY = "picshare.reply"  # 回复已看过的 Picshare 帖子
+    PICSHARE_LIKE = "picshare.like"  # 点赞已看过的 Picshare 帖子
 
 
 @dataclass(frozen=True)
@@ -111,6 +146,7 @@ class ActionDefinition:
     event_type: EventType
     event_scope: EventScope
     target_kind: TargetKind
+    anchor_kind: AnchorKind = AnchorKind.NONE
     preconditions: Tuple[Precondition, ...] = ()
     # 必须出现的 payload 键；缺一个就整条拒绝。
     required_payload_keys: Tuple[str, ...] = ()
@@ -118,8 +154,8 @@ class ActionDefinition:
     optional_payload_keys: Tuple[str, ...] = ()
     # 事件的 participants 从哪儿来。构造和校验读的是同一条声明。
     participants_from: ParticipantSource = ParticipantSource.NONE
-    # 由世界派生、不来自提案的 payload 键（FIX-46：移动的出发地）。提案里出现
-    # 这些键一律拒绝；构造从世界取值，存档核验按规则约束后借用。
+    # 由世界派生、不来自提案的 payload 键（FIX-46：移动的出发地；WORLD-3：post_id）。
+    # 提案里出现这些键一律拒绝；构造从世界取值，存档核验按规则约束后借用。
     world_payload_keys: Tuple[str, ...] = ()
 
     @property
@@ -142,6 +178,7 @@ class ActionDefinition:
             "event_type": self.event_type.value,
             "event_scope": self.event_scope.value,
             "target_kind": self.target_kind.value,
+            "anchor_kind": self.anchor_kind.value,
             "preconditions": [p.value for p in self.preconditions],
             "required_payload_keys": list(self.required_payload_keys),
             "optional_payload_keys": list(self.optional_payload_keys),
@@ -160,6 +197,7 @@ _CATALOGUE: Dict[ActionId, ActionDefinition] = {
         event_type=EventType.DIALOGUE_SPOKEN,
         event_scope=EventScope.LOCATION,
         target_kind=TargetKind.NONE,
+        anchor_kind=AnchorKind.CURRENT_LOCATION,
         preconditions=_ACTOR_BASE + (Precondition.ACTOR_HAS_LOCATION,),
         required_payload_keys=("text",),
         optional_payload_keys=("char_name",),
@@ -170,6 +208,7 @@ _CATALOGUE: Dict[ActionId, ActionDefinition] = {
         event_type=EventType.MESSAGE_SENT,
         event_scope=EventScope.CHANNEL,
         target_kind=TargetKind.CHANNEL,
+        anchor_kind=AnchorKind.TARGET_CHANNEL,
         preconditions=_ACTOR_BASE
         + (
             Precondition.TARGET_CHANNEL_EXISTS,
@@ -184,6 +223,7 @@ _CATALOGUE: Dict[ActionId, ActionDefinition] = {
         event_type=EventType.PRESENCE_JOINED_CHANNEL,
         event_scope=EventScope.CHANNEL,
         target_kind=TargetKind.CHANNEL,
+        anchor_kind=AnchorKind.TARGET_CHANNEL,
         preconditions=_ACTOR_BASE
         + (
             Precondition.TARGET_CHANNEL_EXISTS,
@@ -197,6 +237,7 @@ _CATALOGUE: Dict[ActionId, ActionDefinition] = {
         event_type=EventType.PRESENCE_LEFT_CHANNEL,
         event_scope=EventScope.CHANNEL,
         target_kind=TargetKind.CHANNEL,
+        anchor_kind=AnchorKind.TARGET_CHANNEL,
         preconditions=_ACTOR_BASE
         + (
             Precondition.TARGET_CHANNEL_EXISTS,
@@ -209,6 +250,7 @@ _CATALOGUE: Dict[ActionId, ActionDefinition] = {
         event_type=EventType.CHARACTER_LOCATION_CHANGED,
         event_scope=EventScope.LOCATION,
         target_kind=TargetKind.LOCATION,
+        anchor_kind=AnchorKind.TARGET_LOCATION,
         preconditions=_ACTOR_BASE
         + (
             Precondition.ACTOR_HAS_LOCATION,
@@ -222,6 +264,58 @@ _CATALOGUE: Dict[ActionId, ActionDefinition] = {
         participants_from=ParticipantSource.NONE,
         # 出发地让原地的人感知到"ta 走了"；它是提交前的世界状态，模型填不了。
         world_payload_keys=(MOVE_ORIGIN_KEY,),
+    ),
+    ActionId.PICSHARE_POST: ActionDefinition(
+        action_id=ActionId.PICSHARE_POST,
+        event_type=EventType.PICSHARE_POSTED,
+        event_scope=EventScope.PUBLIC,
+        target_kind=TargetKind.SOCIAL_ACCOUNT,
+        anchor_kind=AnchorKind.NONE,
+        preconditions=_ACTOR_BASE
+        + (
+            Precondition.PICSHARE_SEQ_AVAILABLE,
+            Precondition.TARGET_ACCOUNT_EXISTS,
+            Precondition.ACTOR_MAY_POST_TO_ACCOUNT,
+            Precondition.PICSHARE_POST_COOLDOWN_ELAPSED,
+        ),
+        required_payload_keys=("text",),
+        optional_payload_keys=("title",),
+        participants_from=ParticipantSource.NONE,
+        world_payload_keys=("post_id",),
+    ),
+    ActionId.PICSHARE_REPLY: ActionDefinition(
+        action_id=ActionId.PICSHARE_REPLY,
+        event_type=EventType.PICSHARE_REPLIED,
+        event_scope=EventScope.PUBLIC,
+        target_kind=TargetKind.PICSHARE_REPLY_PAIR,
+        anchor_kind=AnchorKind.NONE,
+        preconditions=_ACTOR_BASE
+        + (
+            Precondition.PICSHARE_SEQ_AVAILABLE,
+            Precondition.TARGET_POST_EXISTS,
+            Precondition.ACTOR_HAS_SEEN_TARGET_POST,
+            Precondition.TARGET_ACCOUNT_EXISTS,
+            Precondition.ACTOR_MAY_POST_TO_ACCOUNT,
+            Precondition.PICSHARE_REPLY_COOLDOWN_ELAPSED,
+        ),
+        required_payload_keys=("text",),
+        participants_from=ParticipantSource.NONE,
+        world_payload_keys=("post_id",),
+    ),
+    ActionId.PICSHARE_LIKE: ActionDefinition(
+        action_id=ActionId.PICSHARE_LIKE,
+        event_type=EventType.PICSHARE_LIKED,
+        event_scope=EventScope.PUBLIC,
+        target_kind=TargetKind.PICSHARE_POST,
+        anchor_kind=AnchorKind.NONE,
+        preconditions=_ACTOR_BASE
+        + (
+            Precondition.PICSHARE_SEQ_AVAILABLE,
+            Precondition.TARGET_POST_EXISTS,
+            Precondition.ACTOR_HAS_SEEN_TARGET_POST,
+            Precondition.ACTOR_NOT_YET_LIKED_POST,
+        ),
+        participants_from=ParticipantSource.NONE,
     ),
 }
 
@@ -377,6 +471,15 @@ class ActionProposal:
             raise ActionError(
                 f"动作 '{self.action_id.value}' 需要一个 {kind.value} 目标"
             )
+        try:
+            if kind is TargetKind.SOCIAL_ACCOUNT:
+                validate_social_account_id(self.target_id)
+            elif kind is TargetKind.PICSHARE_POST:
+                validate_picshare_post_id(self.target_id)
+            elif kind is TargetKind.PICSHARE_REPLY_PAIR:
+                decode_reply_target(self.target_id)
+        except PicshareError as e:
+            raise ActionError(str(e)) from None
 
     def __hash__(self) -> int:
         # 冻结后的 payload 不可哈希；提案的身份本来就是 proposal_id。
@@ -495,6 +598,19 @@ def _require_committable(
         )
 
 
+def _target_payload(definition: ActionDefinition, proposal: "ActionProposal") -> Dict:
+    """单一来源的目标→Payload 派生：构造与恢复共用。"""
+    kind = definition.target_kind
+    if kind is TargetKind.SOCIAL_ACCOUNT:
+        return {"account_id": proposal.target_id}
+    if kind is TargetKind.PICSHARE_POST:
+        return {"target_post_id": proposal.target_id}
+    if kind is TargetKind.PICSHARE_REPLY_PAIR:
+        reply_to_post_id, account_id = decode_reply_target(proposal.target_id)
+        return {"reply_to_post_id": reply_to_post_id, "account_id": account_id}
+    return {}
+
+
 def agency_event_fields(
     session_id: str,
     due,
@@ -545,7 +661,11 @@ def agency_event_fields(
         "participants": tuple(participants),
         "location_id": location_id,
         "channel_id": channel_id,
-        "payload": {**proposal.event_payload(), **world_payload},
+        "payload": {
+            **proposal.event_payload(),
+            **_target_payload(definition, proposal),
+            **world_payload,
+        },
         # 系统侧簿记：这条事件是哪次到期、哪条提案、哪个策略产出的。
         # provenance 从不进任何角色的观察（P6 的投影白名单挡着）。
         "provenance": {
@@ -563,14 +683,9 @@ def agency_event_fields(
 
 
 def _borrowed_anchor(definition: ActionDefinition, proposal, event):
-    """落点：能推导的精确核对，不能推导的按规则约束之后原样借用。
-
-    有目标的动作，落点**就是**目标，可以精确核对。目标类型为 none 的动作
-    （现在只有 speak.here）落在角色当时所在的房间，那是提交那一刻的世界状态，
-    存档里再也算不出来 —— 但它仍然必须是一个非空地点、且不带频道。
-    """
-    kind = definition.target_kind
-    if kind is TargetKind.CHANNEL:
+    """落点：按 AnchorKind 显式分派；能推导的精确核对，不能推导的按规则约束后原样借用。"""
+    anchor = definition.anchor_kind
+    if anchor is AnchorKind.TARGET_CHANNEL:
         if event.channel_id != proposal.target_id:
             raise ActionEventMismatch(
                 f"事件 '{event.event_id}' 落在频道 {event.channel_id!r}，"
@@ -582,7 +697,7 @@ def _borrowed_anchor(definition: ActionDefinition, proposal, event):
                 f"{event.location_id!r}"
             )
         return None, proposal.target_id
-    if kind is TargetKind.LOCATION:
+    if anchor is AnchorKind.TARGET_LOCATION:
         if event.location_id != proposal.target_id:
             raise ActionEventMismatch(
                 f"事件 '{event.event_id}' 落在地点 {event.location_id!r}，"
@@ -594,32 +709,31 @@ def _borrowed_anchor(definition: ActionDefinition, proposal, event):
                 f"{event.channel_id!r}"
             )
         return proposal.target_id, None
+    if anchor is AnchorKind.NONE:
+        if event.location_id is not None or event.channel_id is not None:
+            raise ActionEventMismatch(
+                f"无顶层锚点动作产出的事件 '{event.event_id}' 不该带地点或频道 "
+                f"({event.location_id!r}, {event.channel_id!r})"
+            )
+        return None, None
+    # AnchorKind.CURRENT_LOCATION
     if event.channel_id is not None:
         raise ActionEventMismatch(
-            f"无目标动作产出的事件 '{event.event_id}' 不该带频道 "
+            f"当前地点动作产出的事件 '{event.event_id}' 不该带频道 "
             f"{event.channel_id!r}"
         )
     if not isinstance(event.location_id, str) or not event.location_id:
         raise ActionEventMismatch(
-            f"事件 '{event.event_id}' 没有落点，无目标动作必须落在角色当时"
+            f"事件 '{event.event_id}' 没有落点，当前地点动作必须落在角色当时"
             "所在的地点上"
         )
     return event.location_id, None
 
 
 def _borrowed_world_payload(definition: ActionDefinition, proposal, event) -> Dict:
-    """世界派生的 payload 键：只借动作声明过的那几个，原样借用。
-
-    出发地是提交那一刻的世界状态，存档里算不出来（跟无目标动作的落点同一个
-    处境）。它的形状（非空字符串、不等于目的地）由 Event 模型自己校验，这里
-    不再写一份；这一层只管"借来的只能是声明过的键"—— 别的键留在实际 payload
-    里，跟重建出来的整体一比就对不上。
-    它是不是真的出发地，由提交时的校验和有 WORLD-2 基准时的历史重放来证明；
-    没有基准的会话，这一层证明不了，也不假装能证明。
-    键可以缺失：FIX-46 之前的存档里没有它。
-    """
+    """世界派生的 payload 键：只借动作声明过的那几个，统一解冻后再比对。"""
     return {
-        key: event.payload[key]
+        key: thaw_json_value(event.payload[key])
         for key in definition.world_payload_keys
         if key in event.payload
     }

@@ -284,7 +284,7 @@ class CommitBaselineTests(unittest.TestCase):
 
     def test_an_admission_cannot_come_first(self):
         payload = _admission_payload(self.world)
-        with self.assertRaisesRegex(EventCommitError, "第一笔 WORLD-2 操作必须是带重放基准的地点扩展"):
+        with self.assertRaisesRegex(EventCommitError, "第一笔 WORLD-2 操作必须是带重放基准的扩展操作"):
             commit_authority_event(
                 self.state, _event(self.world, EventType.WORLD_RESIDENT_ADMITTED, payload)
             )
@@ -498,19 +498,19 @@ class ReplayTests(unittest.TestCase):
             events.insert(ext, events.pop(ext + 1))
             _renumbered(p)
 
-        self.tampered(mutate, "第一笔 WORLD-2 操作不是带重放基准的地点扩展")
+        self.tampered(mutate, "第一笔 WORLD-2 操作不是带重放基准的扩展操作")
 
     def test_deleted_first_extension(self):
         def mutate(p):
             p["events"]["events"] = [e for e in p["events"]["events"] if e["event_id"] != "w2:ext"]
             _renumbered(p)
 
-        self.tampered(mutate, "第一笔 WORLD-2 操作不是带重放基准的地点扩展")
+        self.tampered(mutate, "第一笔 WORLD-2 操作不是带重放基准的扩展操作")
 
     def test_deleted_baseline(self):
         self.tampered(
             lambda p: self._event_entry(p, "w2:ext")["payload"].update(baseline=None),
-            "第一笔 WORLD-2 操作不是带重放基准的地点扩展",
+            "第一笔 WORLD-2 操作不是带重放基准的扩展操作",
         )
 
     def test_a_second_baseline(self):
