@@ -188,6 +188,18 @@ class MemoryEncoder:
             raise MemoryEncoderError(
                 f"不能用 '{owner}' 的观察去更正 '{target.owner_id}' 的记忆"
             )
+        if derived_memory_dimensions(observation)[0] is not MemoryOrigin.DIRECT_EXPERIENCE:
+            raise MemoryEncoderError(
+                "只有亲历（direct_experience）观察才能登记为更正记忆，不能用传闻/浏览观察自证更正"
+            )
+        if observation.source_event_id == target.source_event_id:
+            raise MemoryEncoderError(
+                "不能用产生原记忆的同一条观察事件去更正该记忆本身"
+            )
+        if observation.observed_at < target.observed_at:
+            raise MemoryEncoderError(
+                "更正观察的时间不能早于被更正原记忆的观察时间"
+            )
         memory_id = derive_memory_id(
             owner,
             observation.source_event_id,
@@ -426,11 +438,17 @@ class MemoryEncoder:
                 return (0, 0, record.encoded_at, record.memory_id)
             return (1, score_memory(record, query), record.encoded_at, record.memory_id)
 
+        referenced_by_corrections = {
+            record.corrects_memory_id
+            for record in mine
+            if record.corrects_memory_id is not None
+        }
         candidates = [
             record
             for record in mine
             if not record.is_pinned_at(now)
             and record.source_event_id != source_event_id
+            and record.memory_id not in referenced_by_corrections
             and (
                 record.memory_class is not MemoryClass.SEMANTIC
                 or record.memory_id in superseded

@@ -1214,7 +1214,9 @@ class SessionState:
             # 少了就当空的，等于一份丢了内容的存档能安静地恢复成"什么都没记住"。
             raise SessionStateError("记忆存档缺少 store")
         try:
-            store = MemoryStore.from_dict(dict(raw_store))
+            store = MemoryStore.from_dict(
+                dict(raw_store), require_dimensions=(version >= 3)
+            )
         except MemoryError as e:
             raise SessionStateError(str(e)) from e
 
@@ -1468,21 +1470,41 @@ class SessionState:
 
 # ── 存档校验辅助 ────────────────────────────────────────────────────────
 def _validate_browse_wake(state: "SessionState") -> None:
-    """校验 Picshare 浏览唤醒的游标与单槽租约不越界、且租约指向待处理到期。"""
-    obs_len = len(state.observations)
+    """校验 Picshare 浏览唤醒的游标与单槽租约不越界、角色一致且租约指向待处理到期。"""
+    all_obs = state.observations.observations()
+    obs_len = len(all_obs)
     for cid, idx in state.consumed_browse_obs_index.items():
         if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx >= obs_len:
             raise SessionStateError(
                 f"consumed_browse_obs_index[{cid!r}]={idx!r} 超出观察日志范围 [0, {obs_len})"
+            )
+        obs = all_obs[idx]
+        if obs.observer_id != cid or obs.perceived.get("type") != EventType.PICSHARE_BROWSED.value:
+            raise SessionStateError(
+                f"consumed_browse_obs_index[{cid!r}]={idx!r} 未指向该角色的 picshare.browsed 观察"
             )
     for cid, (idx, due_id) in state.claimed_browse_wake.items():
         if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx >= obs_len:
             raise SessionStateError(
                 f"claimed_browse_wake[{cid!r}] 下标 {idx!r} 超出观察日志范围 [0, {obs_len})"
             )
+        obs = all_obs[idx]
+        if obs.observer_id != cid or obs.perceived.get("type") != EventType.PICSHARE_BROWSED.value:
+            raise SessionStateError(
+                f"claimed_browse_wake[{cid!r}] 下标 {idx!r} 未指向该角色的 picshare.browsed 观察"
+            )
+        if idx <= state.consumed_browse_obs_index.get(cid, -1):
+            raise SessionStateError(
+                f"claimed_browse_wake[{cid!r}] 下标 {idx!r} 已在 consumed_browse_obs_index 之内"
+            )
         if not state.activation_outbox.has(due_id):
             raise SessionStateError(
                 f"claimed_browse_wake[{cid!r}] 指向了投递箱中不存在的到期记录 {due_id!r}"
+            )
+        due = state.activation_outbox.get(due_id)
+        if due.character_id != cid:
+            raise SessionStateError(
+                f"claimed_browse_wake[{cid!r}] 指向了属于 '{due.character_id}' 的到期记录 {due_id!r}"
             )
         if state.agency.has(due_id):
             raise SessionStateError(
@@ -2069,6 +2091,14 @@ def _validate_memories_against_session(
                 raise SessionStateError(
                     f"更正记忆 '{record.memory_id}' 不能跨角色指向 "
                     f"'{target.owner_id}' 的记忆"
+                )
+            if record.source_event_id == target.source_event_id:
+                raise SessionStateError(
+                    f"更正记忆 '{record.memory_id}' 不能用同一条源事件更正原记忆 '{target.memory_id}'"
+                )
+            if record.observed_at < target.observed_at:
+                raise SessionStateError(
+                    f"更正记忆 '{record.memory_id}' 的观察时间早于原记忆 '{target.memory_id}'"
                 )
 
 

@@ -126,18 +126,20 @@ MAX_PICSHARE_RUMOR_LINES = 2
 class GroundedEvidenceSnapshot:
     """生成前冻结的证据快照，供生成层与 Router 判分直接复用（WORLD-3 S2 §7.3）。
 
-    全部字段仅含公开展示名（display_handle）与已投影的回忆行，
+    全部字段仅含公开展示名（display_handle）、生成前已冻结的近期对话行与已投影的回忆行，
     绝不包含发帖者 actor_id 或内部 source_event_id。
     """
 
     rumor_lines: Tuple[str, ...] = ()
     picshare_target_snapshot: Optional[Mapping] = None
     recalled_memories: Tuple[str, ...] = ()
+    recent_lines: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         set_ = object.__setattr__
         set_(self, "rumor_lines", tuple(str(line) for line in self.rumor_lines))
         set_(self, "recalled_memories", tuple(str(line) for line in self.recalled_memories))
+        set_(self, "recent_lines", tuple(str(line) for line in self.recent_lines))
         if self.picshare_target_snapshot is not None:
             if not isinstance(self.picshare_target_snapshot, Mapping):
                 raise GenerationContextError("picshare_target_snapshot 必须是字典或 None")
@@ -160,6 +162,7 @@ class GroundedEvidenceSnapshot:
                 else None
             ),
             "recalled_memories": list(self.recalled_memories),
+            "recent_lines": list(self.recent_lines),
         }
 
 
@@ -470,10 +473,17 @@ def build_generation_context(
     rumor_lines = extract_picshare_rumor_lines(
         observations_tuple, agency_context.observed_at
     )
+    frozen_recent_lines = tuple(
+        line
+        for obs in observations_tuple
+        for line in (obs.render_line(),)
+        if line is not None
+    )
     grounded = GroundedEvidenceSnapshot(
         rumor_lines=rumor_lines,
         picshare_target_snapshot=target_snapshot,
         recalled_memories=recalled_tuple,
+        recent_lines=frozen_recent_lines,
     )
 
     return GenerationContext(

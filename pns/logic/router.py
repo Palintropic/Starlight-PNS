@@ -305,6 +305,22 @@ def _format_recent_history(history: list | None, limit: int = 8) -> str:
     return json.dumps(compact, ensure_ascii=False)
 
 
+def _format_grounded_evidence(grounded_evidence: dict | None) -> str:
+    if not isinstance(grounded_evidence, dict):
+        return ""
+    lines = []
+    target = grounded_evidence.get("picshare_target_snapshot")
+    if isinstance(target, dict) and target:
+        handle = target.get("display_handle") or target.get("account_id") or "对方"
+        text = target.get("text") or ""
+        lines.append(f"- 互动目标帖子（@{handle}）：「{text}」")
+    for rumor in grounded_evidence.get("rumor_lines") or ():
+        lines.append(f"- 刷到的传闻：{rumor}")
+    if not lines:
+        return ""
+    return "【生成前冻结证据快照】\n" + "\n".join(lines) + "\n\n"
+
+
 def judge(
     client,
     character: str,
@@ -315,6 +331,7 @@ def judge(
     recent_history: list | None = None,
     correction_applied: str | None = None,
     situation_facts: list | None = None,
+    grounded_evidence: dict | None = None,
     registry=None,
 ) -> dict:
     # 判分走判分线路：协议、地址、模型都取它的，跟生成线路可以完全不同。
@@ -350,10 +367,12 @@ def judge(
                 "并在drift_type模糊时优先标记needs_human_review。\n"
             )
 
+    grounded_block = _format_grounded_evidence(grounded_evidence)
     prompt = (
         f"{lore_context}【原始任务/当前直接要求】\n{original_request or '（未提供）'}\n\n"
         f"【当前角色可见情境】\n"
         f"{chr(10).join(str(item) for item in (situation_facts or ())) or '（未提供）'}\n\n"
+        f"{grounded_block}"
         f"【生成前最近对话历史】\n{_format_recent_history(recent_history)}\n\n"
         f"【本轮是否注入过纠正】\n{correction_applied or '（无）'}\n\n"
         f"【待验收输出】\n第{turn}轮，{char_name}说：「{message}」\n\n"

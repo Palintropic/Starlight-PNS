@@ -141,6 +141,7 @@ def _body(
     names: _Names,
     *,
     corrected_ids=(),
+    corrected_source_events=(),
 ) -> str:
     """一条记忆在提示词里的正文。只读内容里被显式点名的那几个键。
 
@@ -151,7 +152,10 @@ def _body(
     if content.get("kind") == "picshare_rumor" or record.origin is MemoryOrigin.REPORTED:
         handle = content.get("display_handle") or content.get("account_id") or "某账号"
         summary = content.get("summary") or "发了一条动态"
-        if record.memory_id in corrected_ids:
+        if (
+            record.memory_id in corrected_ids
+            or record.source_event_id in corrected_source_events
+        ):
             return f"在 Picshare 上看到 @{handle} {summary}（此说法已被后续亲历更正）"
         return f"在 Picshare 上看到 @{handle} {summary}（只是网上看到的，没跟本人确认过）"
     if content.get("kind") == "correction" or record.epistemic_status is EpistemicStatus.CORRECTED:
@@ -217,11 +221,21 @@ def recalled_lines(
         for scored in result.memories
         if scored.record.corrects_memory_id is not None
     )
+    corrected_source_events = frozenset(
+        scored.record.source_event_id
+        for scored in result.memories
+        if scored.record.memory_id in corrected_ids
+    )
     for scored in result.memories:
         record = scored.record
         if record.source_event_id in excluded:
             continue
-        body = _body(record, tables, corrected_ids=corrected_ids)
+        body = _body(
+            record,
+            tables,
+            corrected_ids=corrected_ids,
+            corrected_source_events=corrected_source_events,
+        )
         if not body:
             continue
         tag = _TAGS[record.memory_class]

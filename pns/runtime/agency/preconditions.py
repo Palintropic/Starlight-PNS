@@ -32,7 +32,11 @@ from pns.models.picshare import (
     validate_picshare_post_id,
     validate_social_account_id,
 )
-from pns.models.picshare_pack import PicshareAccountCatalog, load_picshare_accounts
+from pns.models.picshare_pack import (
+    PicshareAccountCatalog,
+    load_picshare_accounts,
+    pseudonymous_reply_forbidden,
+)
 from pns.models.world_state import Availability, WorldState
 
 
@@ -152,7 +156,24 @@ def _actor_may_post_to_account(
     world: WorldState, actor: str, target: Optional[str]
 ) -> bool:
     account_id = _extract_account_id(target)
-    return account_id is not None and world.may_post_to_account(actor, account_id)
+    if account_id is None or not world.may_post_to_account(actor, account_id):
+        return False
+    if isinstance(target, str) and "@" in target:
+        post_id = _extract_post_id(target)
+        parent = world.picshare.posts.get(post_id) if post_id is not None else None
+        if parent is not None:
+            if (
+                pseudonymous_reply_forbidden(
+                    world.social_accounts,
+                    world.social_account_grants,
+                    actor,
+                    account_id,
+                    parent.account_id,
+                )
+                is not None
+            ):
+                return False
+    return True
 
 
 @lru_cache(maxsize=1)

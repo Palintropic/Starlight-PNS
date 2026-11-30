@@ -558,13 +558,13 @@ class TestPicshare48hSnapshotAndIsolation(unittest.TestCase):
         scheduler = PersistentScheduler(state)
         state.publish()
 
-        # 绘名用匿名画画号发帖；瑞希也自发一帖并收到绘名回复
+        # 绘名用匿名画画号发帖；瑞希也自发一帖并收到绘名公开号回复（匿名号隔离：不跨号互动）
         post_ena = _commit_post(state, "ena", "acct_ps_01", "光影练习，还没收尾。", seq=1)
         post_mizuki = _commit_post(state, "mizuki", "acct_mizuki_main", "新缎带到了！", seq=2)
         with state.atomic_commit():
             _commit_picshare_browse(state, "ena")
         reply_ena = _commit_reply(
-            state, "ena", "acct_ps_01", "ps_00000002", "配色还不错。", seq=3
+            state, "ena", "acct_ena_selfie", "ps_00000002", "配色还不错。", seq=3
         )
         # 瑞希刷屏：拿到 seen_posts (ps_00000001) 与 own_updates.new_replies (ps_00000003)
         with state.atomic_commit():
@@ -628,7 +628,7 @@ class TestPicshare48hSnapshotAndIsolation(unittest.TestCase):
             target_id=encode_reply_target("ps_00000003", "acct_mizuki_main"),
         )
         gen_ctx_own = build_generation_context(agency_ctx, reply_own_choice)
-        self.assertEqual(gen_ctx_own.picshare_target_snapshot["display_handle"], "haiiro_note")
+        self.assertEqual(gen_ctx_own.picshare_target_snapshot["display_handle"], "enanan_daily")
         self.assertNotIn(reply_ena.event_id, str(gen_ctx_own.to_dict()))
 
         # 推进严格超过 48h（+1 分钟）：他人帖与 own_updates 回复退出资格，自发帖保留
@@ -856,6 +856,375 @@ class TestArticleV3DMemoryAndFrozenAuditEvidence(unittest.TestCase):
         self.assertTrue(any("haiiro_note" in line for line in audit_ev.rumor_lines))
         self.assertNotIn("晚到台词", str(audit_ev.to_dict()))
         self.assertNotIn("ena", str(audit_ev.to_dict()))
+
+
+class TestPicshareS2ReviewFixes(unittest.TestCase):
+    """针对 S2 独立审查 F1–F9 的逐项回归验证。"""
+
+    def test_f1_eviction_preserves_original_memory_referenced_by_correction(self):
+        from pns.runtime.memory.encoder import MemoryBudget
+        from pns.runtime.persistence.archive import WorldArchive
+
+        state = _open_picshare_session()
+        world = state.world_state
+        scheduler = PersistentScheduler(state)
+        encoder = MemoryEncoder(state, budget=MemoryBudget(max_records_per_owner=3))
+        state.publish()
+
+        _commit_post(state, "ena", "acct_ps_01", "屋顶的风很大。", seq=1)
+        with state.atomic_commit():
+            browse_proj = _commit_picshare_browse(state, "mizuki")
+        encoder.encode_event(browse_proj["event_id"])
+        reported_ep = next(
+            r for r in state.memories.for_owner("mizuki")
+            if r.memory_class is MemoryClass.EPISODIC and r.origin is MemoryOrigin.REPORTED
+        )
+
+        # 亲历观察追加更正
+        scheduler.advance_by(10)
+        loc = world.location_of("mizuki")
+        direct_ev = Event(
+            event_id="evt_f1_direct",
+            type=EventType.DIALOGUE_SPOKEN,
+            occurred_at=world.clock,
+            scope=EventScope.LOCATION,
+            actor_id="mizuki",
+            location_id=loc,
+            participants=tuple(world.characters_at(loc)),
+            payload={"text": "其实今天根本没起风。"},
+        )
+        with state.atomic_commit():
+            commit_session_event(state, direct_ev)
+        direct_obs = state.observations.for_event(direct_ev.event_id)[0]
+        encoder.record_correction(direct_obs, reported_ep.memory_id)
+
+        # 推进 300 分钟并写入多条普通发言触发淘汰，原传闻被更正引用时不得被悬空淘汰
+        scheduler.advance_by(300)
+        for i in range(4):
+            ev = Event(
+                event_id=f"evt_f1_fill_{i}",
+                type=EventType.DIALOGUE_SPOKEN,
+                occurred_at=world.clock,
+                scope=EventScope.LOCATION,
+                actor_id="mizuki",
+                location_id=loc,
+                participants=tuple(world.characters_at(loc)),
+                payload={"text": f"后来又聊了第 {i} 件事。"},
+            )
+            encoder.commit_and_encode(ev)
+        restored = WorldArchive.capture("yoake-mae", state, revision=1).restore_state()
+        self.assertEqual(len(restored.memories), len(state.memories))
+
+    def test_f2_frozen_recent_lines_and_router_judge_receives_grounded_evidence(self):
+        from unittest.mock import patch
+        from pns.interfaces.composition import WorldControlPlane
+        from pns.logic import router as router_mod
+
+        state = _open_picshare_session()
+        world = state.world_state
+        start = world.clock
+        loc = world.location_of("mizuki")
+        captured_reqs = []
+
+        def _scripted(gen_ctx):
+            # 在生成器回调内追加一条晚到观察
+            late_ev = Event(
+                event_id="evt_f2_late_obs",
+                type=EventType.DIALOGUE_SPOKEN,
+                occurred_at=world.clock,
+                scope=EventScope.LOCATION,
+                actor_id="mizuki",
+                location_id=loc,
+                participants=tuple(world.characters_at(loc)),
+                payload={"text": "LATE_IN_CALLBACK_MARKER"},
+            )
+            with state.atomic_commit():
+                commit_session_event(state, late_ev)
+            return "嗯，刚才刷到一条动态。"
+
+        auditor = _RecordingAuditor()
+        policy = AuthoredLinePolicy(
+            ScriptedLineGenerator({"mizuki": _scripted}),
+            chooser=lambda ctx: LegalAction(action_id=ActionId.SPEAK_HERE),
+        )
+        runtime = AutonomousRuntime(state, policy=policy, auditor=auditor)
+        state.publish()
+        runtime.start()
+        _commit_post(state, "ena", "acct_ps_01", "FREEZE_MARKER_POST", seq=1)
+        with state.atomic_commit():
+            _commit_picshare_browse(state, "mizuki")
+        runtime.scheduler.schedule(
+            ScheduledActivation(
+                activation_id="act_f2",
+                character_id="mizuki",
+                due_at=start + timedelta(minutes=2),
+                kind=ActivationKind.CHARACTER_ACTIVATION,
+            )
+        )
+        runtime.advance(2)
+        self.assertEqual(len(auditor.requests), 1)
+        req = auditor.requests[0]
+        # 晚到观察不得进入冻结后的 audit recent_lines
+        self.assertNotIn("LATE_IN_CALLBACK_MARKER", " ".join(req.recent_lines))
+
+        # 生产 Router 接线必须把 grounded_evidence 传给 router.judge()
+        import dataclasses
+        from pns.runtime.reload import BOUNDARY
+
+        class _FakeToken:
+            def reveal(self):
+                return "test-key"
+
+        base_reg = BOUNDARY.active()
+        fake_gen = dataclasses.replace(base_reg.models.generation, token=_FakeToken())
+        fake_judge = dataclasses.replace(base_reg.models.judge, token=_FakeToken())
+        fake_models = dataclasses.replace(
+            base_reg.models,
+            generation=fake_gen,
+            judge=fake_judge,
+        )
+        fake_reg = dataclasses.replace(base_reg, models=fake_models)
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = WorldControlPlane(
+                root=Path(tmp), client_factory=lambda *args, **kwargs: object()
+            )
+            adapters = cp.build_adapters(fake_reg, world_id="w_f2")
+            with patch.object(router_mod, "judge") as mock_judge:
+                mock_judge.return_value = {
+                    "drift_score": 1.0,
+                    "dimensions_complete": True,
+                    "dimensions": {},
+                    "is_ooc": False,
+                    "needs_human_review": False,
+                }
+                adapters.auditor.audit(req)
+                self.assertTrue(mock_judge.called)
+                passed = mock_judge.call_args.kwargs.get("grounded_evidence")
+                self.assertIsNotNone(passed)
+                self.assertIn("FREEZE_MARKER_POST", str(passed))
+
+    def test_f3_reject_browsed_self_correction_and_sync_working_memory_projection(self):
+        from pns.runtime.memory.encoder import MemoryEncoderError
+
+        state = _open_picshare_session()
+        world = state.world_state
+        scheduler = PersistentScheduler(state)
+        encoder = MemoryEncoder(state)
+        recall_svc = MemoryRecall(state)
+        state.publish()
+
+        _commit_post(state, "ena", "acct_ps_01", "画完了。", seq=1)
+        with state.atomic_commit():
+            browse_proj = _commit_picshare_browse(state, "mizuki")
+        encoder.encode_event(browse_proj["event_id"])
+        browse_obs = state.observations.for_event(browse_proj["event_id"])[0]
+        reported_ep = next(
+            r for r in state.memories.for_owner("mizuki")
+            if r.memory_class is MemoryClass.EPISODIC and r.origin is MemoryOrigin.REPORTED
+        )
+        # 同一条 PICSHARE_BROWSED 观察不能登记为亲历更正
+        with self.assertRaises(MemoryEncoderError):
+            encoder.record_correction(browse_obs, reported_ep.memory_id)
+
+        # 用真正晚到的亲历观察更正后，工作记忆与情节记忆投影不得同时出现"没跟本人确认过"
+        scheduler.advance_by(5)
+        loc = world.location_of("mizuki")
+        direct_ev = Event(
+            event_id="evt_f3_direct",
+            type=EventType.DIALOGUE_SPOKEN,
+            occurred_at=world.clock,
+            scope=EventScope.LOCATION,
+            actor_id="mizuki",
+            location_id=loc,
+            participants=tuple(world.characters_at(loc)),
+            payload={"text": "原来还没画完啊。"},
+        )
+        with state.atomic_commit():
+            commit_session_event(state, direct_ev)
+        direct_obs = state.observations.for_event(direct_ev.event_id)[0]
+        encoder.record_correction(direct_obs, reported_ep.memory_id)
+        lines = recalled_lines(recall_svc.recall_for("mizuki"))
+        self.assertTrue(any("已被后续亲历更正" in line for line in lines))
+        self.assertFalse(any("没跟本人确认过" in line for line in lines))
+
+    def test_f4_authority_isolation_nfkc_fullwidth_and_pseudonymous_reply_guard(self):
+        from pns.runtime.event_commit import EventCommitError
+
+        # 1. 全角 ｅｎａ 在静态校验与权威写入均被拒绝
+        fullwidth_acct = SocialAccount(
+            account_id="acct_ps_fw",
+            display_handle="ｅｎａ",
+            identity_link="pseudonymous",
+            visibility="public",
+        )
+        with self.assertRaises(PicsharePackError):
+            validate_pseudonymous_no_leak(fullwidth_acct)
+
+        state = _open_picshare_session()
+        world = state.world_state
+        state.publish()
+
+        # 2. 权威写入拒绝同团瑞希关注绘名匿名号 acct_ps_01
+        bad_follow = Event(
+            event_id="evt_f4_bad_follow",
+            type=EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED,
+            occurred_at=world.clock,
+            scope=EventScope.PUBLIC,
+            actor_id=None,
+            payload=_social_ext_payload(
+                state,
+                operation_id="op_f4_bad_follow",
+                accounts=[],
+                grants={},
+                follows={"mizuki": ["acct_ps_01"]},
+                with_baseline=False,
+            ),
+        )
+        with self.assertRaises(EventCommitError):
+            with state.atomic_commit():
+                commit_authority_event(state, bad_follow)
+
+        # 3. 绘名浏览瑞希公开号后，is_legal 与 commit_session_event 均拒绝用匿名号 acct_ps_01 回复
+        _commit_post(state, "mizuki", "acct_mizuki_main", "今天逛街。", seq=1)
+        with state.atomic_commit():
+            _commit_picshare_browse(state, "ena")
+        bad_target = encode_reply_target("ps_00000001", "acct_ps_01")
+        self.assertFalse(is_legal(world, "ena", ActionId.PICSHARE_REPLY, bad_target))
+        with self.assertRaises(EventCommitError):
+            _commit_reply(state, "ena", "acct_ps_01", "ps_00000001", "好看", seq=2)
+
+    def test_f5_restore_rejects_mismatched_character_browse_lease(self):
+        from pns.models.session import SessionStateError
+
+        state = _open_picshare_session()
+        world = state.world_state
+        scheduler = PersistentScheduler(state)
+        state.publish()
+        _commit_post(state, "ena", "acct_ps_01", "测试租约。", seq=1)
+        with state.atomic_commit():
+            _commit_picshare_browse(state, "mizuki")
+        scheduler.schedule(
+            ScheduledActivation(
+                activation_id="act_f5",
+                character_id="mizuki",
+                due_at=world.clock + timedelta(minutes=1),
+                kind=ActivationKind.CHARACTER_ACTIVATION,
+            )
+        )
+        due = scheduler.advance_by(1).due[0]
+        obs_idx = len(state.observations) - 1
+        self.assertTrue(state.claim_browse_wake("mizuki", obs_idx, due.due_id))
+        raw = state.to_dict()
+        # 把租约键从 mizuki 篡改为 ena，保留 mizuki 的下标与 due_id
+        raw["claimed_browse_wake"] = {"ena": raw["claimed_browse_wake"].pop("mizuki")}
+        with self.assertRaises(SessionStateError):
+            SessionState.from_dict(raw)
+
+    def test_f6_direct_commit_enforces_post_cap_and_group_windows_separated(self):
+        from pns.models.picshare import PicsharePost, PicshareState
+        from pns.runtime.event_commit import EventCommitError
+
+        # 1. commit_session_event 同样强制 K 的月上限
+        state = _open_picshare_session()
+        world = state.world_state
+        scheduler = PersistentScheduler(state)
+        state.publish()
+        _commit_post(state, "kanade", "acct_ps_02", "新曲链接。", seq=1)
+        scheduler.advance_by(180)
+        self.assertFalse(is_legal(world, "kanade", ActionId.PICSHARE_POST, "acct_ps_02"))
+        with self.assertRaises(EventCommitError):
+            _commit_post(state, "kanade", "acct_ps_02", "第二条。", seq=2)
+
+        # 2. 团体号 7 天账号窗与志步 30 天个人窗分别统计
+        catalog = load_picshare_accounts()
+        now = datetime(2026, 11, 29, 12, 0)
+        ps = PicshareState()
+        for i in range(1, 7):
+            pid = f"ps_{i:08d}"
+            ps.posts[pid] = PicsharePost(
+                post_id=pid,
+                post_seq=i,
+                account_id="acct_ln_group",
+                author_character_id="saki",
+                text=f"排练 {i}",
+                created_at=now - timedelta(days=8),
+                source_event_id=f"evt_ln_group_{i}",
+            )
+        # 8 天前咲希发的 6 帖已滑出 7 天账号总窗，志步个人 30 天内为 0 帖 → 允许发帖
+        self.assertFalse(catalog.post_cap_exceeded(ps, "shiho", "acct_ln_group", now))
+
+    def test_f7_browse_then_advance_encodes_rumor_into_memory(self):
+        state = _open_picshare_session()
+        world = state.world_state
+        start = world.clock
+        runtime = AutonomousRuntime(
+            state,
+            policy=AuthoredLinePolicy(
+                ScriptedLineGenerator({"mizuki": "<ABSTAIN>"}),
+                chooser=lambda ctx: LegalAction(action_id=ActionId.SPEAK_HERE),
+            ),
+            auditor=ScriptedAuditor(default_score=1.0),
+        )
+        state.publish()
+        runtime.start()
+        _commit_post(state, "ena", "acct_ps_01", "今天的晚霞。", seq=1)
+        with state.atomic_commit():
+            browse_proj = _commit_picshare_browse(state, "mizuki")
+        runtime.scheduler.schedule(
+            ScheduledActivation(
+                activation_id="act_f7",
+                character_id="mizuki",
+                due_at=start + timedelta(minutes=2),
+                kind=ActivationKind.CHARACTER_ACTIVATION,
+            )
+        )
+        runtime.advance(2)
+        browse_mems = [
+            r for r in state.memories.for_owner("mizuki")
+            if r.source_event_id == browse_proj["event_id"]
+        ]
+        self.assertGreaterEqual(len(browse_mems), 1)
+        self.assertTrue(all(r.origin is MemoryOrigin.REPORTED for r in browse_mems))
+
+    def test_f8_v3_archive_requires_3d_fields_and_correction_transformation(self):
+        from pns.models.session import SessionStateError
+
+        state = _open_picshare_session()
+        world = state.world_state
+        encoder = MemoryEncoder(state)
+        state.publish()
+        loc = world.location_of("mizuki")
+        ev = Event(
+            event_id="evt_f8_mem",
+            type=EventType.DIALOGUE_SPOKEN,
+            occurred_at=world.clock,
+            scope=EventScope.LOCATION,
+            actor_id="mizuki",
+            location_id=loc,
+            participants=tuple(world.characters_at(loc)),
+            payload={"text": "随便说一句。"},
+        )
+        encoder.commit_and_encode(ev)
+        raw_missing = state.to_dict()
+        raw_missing["memory"]["store"]["records"][0].pop("origin")
+        with self.assertRaises(SessionStateError):
+            SessionState.from_dict(raw_missing)
+
+    def test_f9_account_voice_notes_injected_into_picshare_post_prompt(self):
+        state = _open_picshare_session()
+        world = state.world_state
+        state.publish()
+        due_obj = _due("kanade", world.clock, seq=1)
+        agency_ctx = build_agency_context(
+            world, "kanade", due_obj, state.observations.for_character("kanade")
+        )
+        gen_ctx = build_generation_context(
+            agency_ctx,
+            LegalAction(action_id=ActionId.PICSHARE_POST, target_id="acct_ps_02"),
+        )
+        rendered = render_situation(gen_ctx)
+        self.assertIn("@K", rendered)
+        self.assertIn("仅围绕作曲与作品发布", rendered)
 
 
 if __name__ == "__main__":

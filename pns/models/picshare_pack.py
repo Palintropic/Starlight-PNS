@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, Iterable, Mapping, Optional, Set, Tuple
+import unicodedata
 import yaml
 
 from pns.models.picshare import (
@@ -167,10 +168,11 @@ class PicshareAccountCatalog:
         if spec is None:
             return False
         cap = spec.cap_for(character_id)
-        if cap.max_posts == 0:
+        if spec.frequency_cap.max_posts == 0 or cap.max_posts == 0:
             return True
-        cutoff = now - cap.window
-        # 账号总上限与个人上限同时生效：任一达限即拒发。
+        account_cutoff = now - spec.frequency_cap.window
+        char_cutoff = now - cap.window
+        # 账号总上限与个人上限分别按各自滑动窗口统计：任一达限即拒发。
         account_count = 0
         character_count = 0
         for post in picshare.posts.values():
@@ -178,10 +180,11 @@ class PicshareAccountCatalog:
                 continue
             if post.account_id != account_id:
                 continue
-            if post.created_at < cutoff or post.created_at > now:
+            if post.created_at > now:
                 continue
-            account_count += 1
-            if post.author_character_id == character_id:
+            if post.created_at >= account_cutoff:
+                account_count += 1
+            if post.author_character_id == character_id and post.created_at >= char_cutoff:
                 character_count += 1
         if account_count >= spec.frequency_cap.max_posts:
             return True
@@ -190,21 +193,105 @@ class PicshareAccountCatalog:
         return False
 
 
+def _nfkc_lower(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).strip().lower()
+
+
+def pseudonymous_follow_forbidden(
+    accounts: Mapping[str, SocialAccount],
+    grants: Mapping[str, Iterable[str]],
+    follower_id: str,
+    target_account_id: str,
+    *,
+    resident_units: Mapping[str, str] = PJSK_RESIDENT_UNITS,
+) -> Optional[str]:
+    """检查 follower_id 关注 target_account_id 是否违反匿名账号隔离；合法返回 None。"""
+    account = accounts.get(target_account_id)
+    if account is None or account.identity_link != "pseudonymous":
+        return None
+    holders = {
+        cid for cid, granted in grants.items() if target_account_id in granted
+    }
+    if follower_id in holders:
+        return (
+            f"匿名账号隔离违规：持有者 '{follower_id}' 不得关注自己的匿名账号 "
+            f"'{target_account_id}'"
+        )
+    follower_unit = resident_units.get(follower_id)
+    if follower_unit is not None:
+        for holder in sorted(holders):
+            if resident_units.get(holder) == follower_unit:
+                return (
+                    f"匿名账号隔离违规：同团成员 '{follower_id}' 不得关注 "
+                    f"'{holder}' 的匿名账号 '{target_account_id}'"
+                )
+    return None
+
+
+def pseudonymous_reply_forbidden(
+    accounts: Mapping[str, SocialAccount],
+    grants: Mapping[str, Iterable[str]],
+    actor_id: str,
+    replying_account_id: str,
+    target_post_account_id: str,
+    *,
+    resident_units: Mapping[str, str] = PJSK_RESIDENT_UNITS,
+) -> Optional[str]:
+    """检查使用 replying_account_id 公开回复 target_post_account_id 是否违反匿名隔离。"""
+    if replying_account_id == target_post_account_id:
+        return None
+    reply_acct = accounts.get(replying_account_id)
+    target_acct = accounts.get(target_post_account_id)
+    if reply_acct is None or target_acct is None:
+        return None
+    actor_unit = resident_units.get(actor_id)
+    target_holders = {
+        cid for cid, granted in grants.items() if target_post_account_id in granted
+    }
+    if reply_acct.identity_link == "pseudonymous":
+        if actor_id in target_holders:
+            return (
+                f"匿名账号隔离违规：'{actor_id}' 不得用匿名账号 '{replying_account_id}' "
+                f"公开回复自己的另一账号 '{target_post_account_id}'"
+            )
+        if actor_unit is not None:
+            for holder in sorted(target_holders):
+                if resident_units.get(holder) == actor_unit:
+                    return (
+                        f"匿名账号隔离违规：'{actor_id}' 不得用匿名账号 '{replying_account_id}' "
+                        f"公开回复同团成员 '{holder}' 的账号 '{target_post_account_id}'"
+                    )
+    if target_acct.identity_link == "pseudonymous":
+        if actor_id in target_holders:
+            return (
+                f"匿名账号隔离违规：'{actor_id}' 不得用其他账号 '{replying_account_id}' "
+                f"公开回复自己的匿名账号 '{target_post_account_id}'"
+            )
+        if actor_unit is not None:
+            for holder in sorted(target_holders):
+                if resident_units.get(holder) == actor_unit:
+                    return (
+                        f"匿名账号隔离违规：同团成员 '{actor_id}' 不得公开回复 "
+                        f"'{holder}' 的匿名账号 '{target_post_account_id}'"
+                    )
+    return None
+
+
 def validate_pseudonymous_no_leak(
     account: SocialAccount,
     identity_tokens: Mapping[str, Tuple[str, ...]] = PJSK_RESIDENT_IDENTITY_TOKENS,
 ) -> None:
-    """静态校验 pseudonymous 账号的 account_id 与 display_handle 不含任何实名线索。"""
+    """静态校验 pseudonymous 账号的 account_id 与 display_handle 不含任何实名线索（含 NFKC 归一化）。"""
     if account.identity_link != "pseudonymous":
         return
-    if account.display_handle in PSEUDONYMOUS_EXEMPT_HANDLES:
+    if unicodedata.normalize("NFKC", account.display_handle).strip() in PSEUDONYMOUS_EXEMPT_HANDLES:
         handle_check = None
     else:
-        handle_check = account.display_handle.lower()
-    aid_lower = account.account_id.lower()
+        handle_check = _nfkc_lower(account.display_handle)
+    aid_lower = _nfkc_lower(account.account_id)
     for cid, tokens in identity_tokens.items():
         for token in tokens:
-            needle = token.lower()
+            needle = _nfkc_lower(token)
             if not needle:
                 continue
             # 短双字母 token（如 "an"）按完整分词或精确相等检查，避免误伤普通英文词；

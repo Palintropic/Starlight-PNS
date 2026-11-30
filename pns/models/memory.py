@@ -837,17 +837,24 @@ class MemoryRecord:
         return data
 
     @classmethod
-    def from_dict(cls, payload: Dict) -> "MemoryRecord":
+    def from_dict(cls, payload: Dict, *, require_dimensions: bool = False) -> "MemoryRecord":
         if not isinstance(payload, Mapping):
             raise MemoryError("记忆记录必须是字典")
-        for required in (
+        required_fields = (
             "owner_id",
             "memory_class",
             "source_event_id",
             "observed_at",
             "encoded_at",
             "content",
-        ):
+        )
+        if require_dimensions:
+            required_fields = required_fields + (
+                "origin",
+                "transformation",
+                "epistemic_status",
+            )
+        for required in required_fields:
             if required not in payload:
                 raise MemoryError(f"记忆记录缺少必填字段: {required}")
         record = cls(
@@ -954,12 +961,17 @@ def verify_memory_against_observation(
                 f"更正记忆 '{record.memory_id}' 记的感知通道 {reason!r} 与源观察的 "
                 f"'{observation.reason.value}' 不一致"
             )
+        if derived_memory_dimensions(observation)[0] is not MemoryOrigin.DIRECT_EXPERIENCE:
+            raise MemoryMismatch(
+                f"更正记忆 '{record.memory_id}' 的来源观察必须是亲历（direct_experience），不能来自传闻/浏览观察"
+            )
         if (
             record.origin is not MemoryOrigin.DIRECT_EXPERIENCE
+            or record.transformation is not MemoryTransformation.SUMMARIZED
             or record.epistemic_status is not EpistemicStatus.CORRECTED
         ):
             raise MemoryMismatch(
-                f"更正记忆 '{record.memory_id}' 必须是 direct_experience + corrected"
+                f"更正记忆 '{record.memory_id}' 必须是 direct_experience + summarized + corrected"
             )
         actual = thaw_json_value(record.content)
         expected_correction = {
@@ -1130,7 +1142,7 @@ class MemoryStore:
         }
 
     @classmethod
-    def from_dict(cls, payload: Dict) -> "MemoryStore":
+    def from_dict(cls, payload: Dict, *, require_dimensions: bool = False) -> "MemoryStore":
         if not isinstance(payload, Mapping):
             raise MemoryError("记忆存储必须是字典")
         entries = payload.get("records", [])
@@ -1149,7 +1161,9 @@ class MemoryStore:
                 raise MemoryError(
                     f"记忆存储 sequence 不连续：第 {expected} 项收到 {sequence!r}"
                 )
-            store._append(MemoryRecord.from_dict(entry))
+            store._append(
+                MemoryRecord.from_dict(entry, require_dimensions=require_dimensions)
+            )
         return store
 
 

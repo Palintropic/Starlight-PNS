@@ -650,6 +650,16 @@ class WorldControlPlane:
                 ],
                 original_request="\n".join(request.task_instructions),
                 situation_facts=list(request.situation_facts),
+                grounded_evidence=(
+                    {
+                        "picshare_target_snapshot": (
+                            request.grounded_evidence.to_dict()["picshare_target_snapshot"]
+                        ),
+                        "rumor_lines": list(request.grounded_evidence.rumor_lines),
+                    }
+                    if request.grounded_evidence is not None
+                    else None
+                ),
                 registry=registry,
             )
 
