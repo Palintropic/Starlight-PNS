@@ -1226,6 +1226,189 @@ class TestPicshareS2ReviewFixes(unittest.TestCase):
         self.assertIn("@K", rendered)
         self.assertIn("仅围绕作曲与作品发布", rendered)
 
+    def test_r2_f3_same_minute_earlier_observation_rejected_and_truncated_episodic_projection(self):
+        from pns.runtime.memory.encoder import MemoryEncoderError
+        from pns.runtime.memory.recall import RecallBudget
+
+        state = _open_picshare_session()
+        world = state.world_state
+        encoder = MemoryEncoder(state)
+        recall_svc = MemoryRecall(state)
+        state.publish()
+
+        # 同一分钟内先发生亲历发言，后发生发帖+浏览
+        loc = world.location_of("mizuki")
+        earlier_ev = Event(
+            event_id="evt_r2_f3_earlier",
+            type=EventType.DIALOGUE_SPOKEN,
+            occurred_at=world.clock,
+            scope=EventScope.LOCATION,
+            actor_id="mizuki",
+            location_id=loc,
+            participants=tuple(world.characters_at(loc)),
+            payload={"text": "同一分钟里先说的话。"},
+        )
+        with state.atomic_commit():
+            commit_session_event(state, earlier_ev)
+        earlier_obs = state.observations.for_event(earlier_ev.event_id)[0]
+
+        _commit_post(state, "ena", "acct_ps_01", "同一分钟里后发的帖。", seq=1)
+        with state.atomic_commit():
+            browse_proj = _commit_picshare_browse(state, "mizuki")
+        encoder.encode_event(browse_proj["event_id"])
+        reported_ep = next(
+            r for r in state.memories.for_owner("mizuki")
+            if r.memory_class is MemoryClass.EPISODIC and r.origin is MemoryOrigin.REPORTED
+        )
+        # 同一分钟但日志顺序更早的亲历观察，不得更正后发生的浏览传闻
+        with self.assertRaises(MemoryEncoderError):
+            encoder.record_correction(earlier_obs, reported_ep.memory_id)
+
+        # 再用真正晚于浏览的观察更正，然后用每类最多 1 条的召回（截掉原情节记忆，只留工作记忆+更正）
+        later_ev = Event(
+            event_id="evt_r2_f3_later",
+            type=EventType.DIALOGUE_SPOKEN,
+            occurred_at=world.clock,
+            scope=EventScope.LOCATION,
+            actor_id="mizuki",
+            location_id=loc,
+            participants=tuple(world.characters_at(loc)),
+            payload={"text": "同一分钟里后说的话。"},
+        )
+        with state.atomic_commit():
+            commit_session_event(state, later_ev)
+        later_obs = state.observations.for_event(later_ev.event_id)[0]
+        encoder.record_correction(later_obs, reported_ep.memory_id)
+        narrow = recall_svc.recall_for(
+            "mizuki", budget=RecallBudget(max_per_class=1)
+        )
+        lines = recalled_lines(narrow)
+        self.assertFalse(any("没跟本人确认过" in line for line in lines))
+
+    def test_r2_f4_two_step_follow_then_grant_pseudonymous_rejected(self):
+        from pns.runtime.event_commit import EventCommitError
+
+        state = _open_picshare_session()
+        world = state.world_state
+        state.publish()
+
+        # 第一步：创建无授予的匿名号并让瑞希关注
+        step1 = Event(
+            event_id="evt_r2_f4_step1",
+            type=EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED,
+            occurred_at=world.clock,
+            scope=EventScope.PUBLIC,
+            actor_id=None,
+            payload=_social_ext_payload(
+                state,
+                operation_id="op_r2_f4_step1",
+                accounts=[
+                    {
+                        "account_id": "acct_ps_99",
+                        "display_handle": "silver_sketch",
+                        "identity_link": "pseudonymous",
+                        "visibility": "public",
+                        "unit_id": None,
+                    }
+                ],
+                grants={},
+                follows={"mizuki": ["acct_ps_99"]},
+                with_baseline=False,
+            ),
+        )
+        with state.atomic_commit():
+            commit_authority_event(state, step1)
+
+        # 第二步：把该匿名号授予同团绘名 → 必须因已存在违规关注而拒绝
+        step2 = Event(
+            event_id="evt_r2_f4_step2",
+            type=EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED,
+            occurred_at=world.clock,
+            scope=EventScope.PUBLIC,
+            actor_id=None,
+            payload=_social_ext_payload(
+                state,
+                operation_id="op_r2_f4_step2",
+                accounts=[],
+                grants={"ena": ["acct_ps_99"]},
+                follows={},
+                with_baseline=False,
+            ),
+        )
+        with self.assertRaises(EventCommitError):
+            with state.atomic_commit():
+                commit_authority_event(state, step2)
+
+    def test_r2_f6_replay_independent_of_live_pack_caps_and_live_commit_fail_closed(self):
+        from unittest.mock import patch
+        from pns.runtime import event_commit as ec_mod
+        from pns.runtime.event_commit import EventCommitError
+        from pns.runtime.persistence.archive import WorldArchive
+
+        state = _open_picshare_session()
+        state.publish()
+        _commit_post(state, "kanade", "acct_ps_02", "曲目链接。", seq=1)
+        archive = WorldArchive.capture("yoake-mae", state, revision=1)
+
+        # 1. 即使当前内容包加载失败，历史存档仍可确定性重放恢复
+        with patch.object(ec_mod, "load_picshare_accounts", side_effect=RuntimeError("boom")):
+            restored = archive.restore_state()
+            self.assertIn("ps_00000001", restored.world_state.picshare.posts)
+            # 2. 但实时提交入口在内容包加载失败时必须 fail-closed 拒绝发帖
+            with self.assertRaises(EventCommitError):
+                _commit_post(restored, "mizuki", "acct_mizuki_main", "实时发帖", seq=2)
+
+    def test_r2_f7_commit_failure_exhausted_releases_lease_without_consuming_browse(self):
+        from unittest.mock import patch
+        from pns.runtime.autonomy.coordinator import RetryPolicy
+
+        state = _open_picshare_session()
+        world = state.world_state
+        start = world.clock
+        runtime = AutonomousRuntime(
+            state,
+            policy=AuthoredLinePolicy(
+                ScriptedLineGenerator({"mizuki": "<ABSTAIN>"}),
+                chooser=lambda ctx: LegalAction(action_id=ActionId.SPEAK_HERE),
+            ),
+            auditor=ScriptedAuditor(default_score=1.0),
+            retry=RetryPolicy(max_attempts=1),
+        )
+        state.publish()
+        runtime.start()
+        _commit_post(state, "ena", "acct_ps_01", "黄昏的云。", seq=1)
+        with state.atomic_commit():
+            browse_proj = _commit_picshare_browse(state, "mizuki")
+        runtime.scheduler.schedule(
+            ScheduledActivation(
+                activation_id="act_r2_f7",
+                character_id="mizuki",
+                due_at=start + timedelta(minutes=2),
+                kind=ActivationKind.CHARACTER_ACTIVATION,
+            )
+        )
+        # 记忆编码抛错导致重试耗尽：终局回退释放租约，但不推进 consumed_browse_obs_index
+        with patch.object(runtime.memory, "encode", side_effect=RuntimeError("encode down")):
+            runtime.advance(2)
+        self.assertNotIn("mizuki", state.claimed_browse_wake)
+        self.assertNotIn("mizuki", state.consumed_browse_obs_index)
+        # 故障恢复后，下一次到期仍能消费并把该传闻编进记忆
+        runtime.scheduler.schedule(
+            ScheduledActivation(
+                activation_id="act_r2_f7_retry",
+                character_id="mizuki",
+                due_at=world.clock + timedelta(minutes=2),
+                kind=ActivationKind.CHARACTER_ACTIVATION,
+            )
+        )
+        runtime.advance(2)
+        self.assertIn("mizuki", state.consumed_browse_obs_index)
+        browse_mems = [
+            r for r in state.memories.for_owner("mizuki")
+            if r.source_event_id == browse_proj["event_id"]
+        ]
+        self.assertGreaterEqual(len(browse_mems), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

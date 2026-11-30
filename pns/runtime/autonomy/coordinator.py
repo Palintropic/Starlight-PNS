@@ -1613,6 +1613,12 @@ class AutonomousRuntime:
             )
         try:
             with self._state.atomic_commit():
+                if not closed:
+                    # 非免费收尾的终局回退（如记忆编码耗尽重试）：只释放到期租约、
+                    # 不推进 consumed_browse_obs_index，防止未编码的浏览传闻被永久吞掉。
+                    existing = self._state.claimed_browse_wake.get(due.character_id)
+                    if existing is not None and existing[1] == due.due_id:
+                        self._state.claimed_browse_wake.pop(due.character_id, None)
                 record = self._agency.commit(minimal)
         except AgencyEngineError:
             raise

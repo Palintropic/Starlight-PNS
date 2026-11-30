@@ -631,6 +631,13 @@ class SessionState:
         """
         self.require_writable()
         for record in records:
+            if record.corrects_memory_id is not None and not self.memories.has(
+                record.corrects_memory_id
+            ):
+                raise MemoryError(
+                    f"更正记忆 '{record.memory_id}' 指向的原记忆 "
+                    f"'{record.corrects_memory_id}' 已不存在"
+                )
             self.memories._append(record)
 
     def record_turn(
@@ -2099,6 +2106,14 @@ def _validate_memories_against_session(
             if record.observed_at < target.observed_at:
                 raise SessionStateError(
                     f"更正记忆 '{record.memory_id}' 的观察时间早于原记忆 '{target.memory_id}'"
+                )
+            if state.observations.position_of(
+                record.owner_id, record.source_event_id
+            ) <= state.observations.position_of(
+                target.owner_id, target.source_event_id
+            ):
+                raise SessionStateError(
+                    f"更正记忆 '{record.memory_id}' 的源观察顺序不晚于原记忆 '{target.memory_id}'"
                 )
 
 

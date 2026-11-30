@@ -190,7 +190,9 @@ def validate_against_world(
             world, event, check_live_registry=check_live_registry
         )
     if event.type in PICSHARE_EVENT_TYPES:
-        _validate_picshare_event(world, event)
+        _validate_picshare_event(
+            world, event, check_live_registry=check_live_registry
+        )
 
 
 # ── WORLD-2 的三种权威操作 ──────────────────────────────────────────────
@@ -548,6 +550,14 @@ def _social_accounts_extension_of(
     after_follows = {cid: set(aids) for cid, aids in world.picshare.follows.items()}
     for cid, aids in new_follows.items():
         after_follows.setdefault(cid, set()).update(aids)
+    # 双向闭环校验：无论先授予后关注还是先关注后授予，合并后都不得存在违规匿名关注。
+    for follower_id, followed_ids in after_follows.items():
+        for account_id in followed_ids:
+            reason = pseudonymous_follow_forbidden(
+                all_accounts, after_grants, follower_id, account_id
+            )
+            if reason is not None:
+                raise EventCommitError(reason)
     after_fp = social_state_fingerprint(all_accounts, after_grants, after_follows)
 
     expected = {"before": before_fp, "after": after_fp}
@@ -556,7 +566,9 @@ def _social_accounts_extension_of(
     return new_accounts, new_grants, new_follows
 
 
-def _validate_picshare_event(world: WorldState, event: Event) -> None:
+def _validate_picshare_event(
+    world: WorldState, event: Event, *, check_live_registry: bool = True
+) -> None:
     """校验四类 picshare.* 事件对当前世界状态的合法性与确定性。"""
     actor = event.actor_id
     if world.availability_of(actor) is Availability.ASLEEP:
@@ -604,13 +616,19 @@ def _validate_picshare_event(world: WorldState, event: Event) -> None:
         last_post = world.picshare.last_post_at.get(actor)
         if last_post is not None and (event.occurred_at - last_post) < DEFAULT_POST_COOLDOWN:
             raise EventCommitError(f"角色 '{actor}' 发 Picshare 主帖仍在冷却期内")
-        catalog = _default_picshare_catalog()
-        if catalog is not None and catalog.post_cap_exceeded(
-            world.picshare, actor, account_id, event.occurred_at
-        ):
-            raise EventCommitError(
-                f"角色 '{actor}' 在账号 '{account_id}' 的发帖频率已达滑动窗口上限"
-            )
+        if check_live_registry:
+            try:
+                catalog = load_picshare_accounts()
+            except Exception as e:
+                raise EventCommitError(
+                    f"无法加载 Picshare 账号内容包以核验发帖频率上限：{e}"
+                ) from None
+            if catalog.post_cap_exceeded(
+                world.picshare, actor, account_id, event.occurred_at
+            ):
+                raise EventCommitError(
+                    f"角色 '{actor}' 在账号 '{account_id}' 的发帖频率已达滑动窗口上限"
+                )
         return
 
     if event.type is EventType.PICSHARE_REPLIED:

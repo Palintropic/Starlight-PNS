@@ -192,8 +192,11 @@ def _picshare_post_cooldown_elapsed(
         return False
     account_id = _extract_account_id(target)
     if account_id is not None:
-        catalog = _default_picshare_catalog()
-        if catalog is not None and catalog.post_cap_exceeded(
+        try:
+            catalog = load_picshare_accounts()
+        except Exception:
+            return False
+        if catalog.post_cap_exceeded(
             world.picshare, actor, account_id, world.clock
         ):
             return False

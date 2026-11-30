@@ -23,6 +23,7 @@ from pns.models.memory import (
     MemoryClass,
     MemoryOrigin,
     MemoryRecord,
+    derive_memory_id,
 )
 from pns.runtime.memory.recall import RecallResult
 
@@ -152,8 +153,12 @@ def _body(
     if content.get("kind") == "picshare_rumor" or record.origin is MemoryOrigin.REPORTED:
         handle = content.get("display_handle") or content.get("account_id") or "某账号"
         summary = content.get("summary") or "发了一条动态"
+        sibling_episodic_id = derive_memory_id(
+            record.owner_id, record.source_event_id, MemoryClass.EPISODIC
+        )
         if (
             record.memory_id in corrected_ids
+            or sibling_episodic_id in corrected_ids
             or record.source_event_id in corrected_source_events
         ):
             return f"在 Picshare 上看到 @{handle} {summary}（此说法已被后续亲历更正）"

@@ -175,71 +175,80 @@ class MemoryEncoder:
     def record_correction(
         self, observation: Observation, corrects_memory_id: str
     ) -> EncodingDecision:
-        """Article VI 只追加更正：保留原 reported 记忆不动，追加指向它的更正记录。"""
-        self._require_observation(observation)
+        """Article VI 只追加更正：保留原 reported 记忆不动，追加指向它的更正记录。
+
+        全部前置校验与写入都在同一个 atomic_commit() 锁内完成，避免并发淘汰导致悬空引用。
+        """
         if not isinstance(corrects_memory_id, str) or not corrects_memory_id:
             raise MemoryEncoderError("corrects_memory_id 必须是非空字符串")
-        store = self.store
-        if not store.has(corrects_memory_id):
-            raise MemoryEncoderError(f"被更正的原记忆不存在: {corrects_memory_id!r}")
-        target = store.get(corrects_memory_id)
-        owner = observation.observer_id
-        if target.owner_id != owner:
-            raise MemoryEncoderError(
-                f"不能用 '{owner}' 的观察去更正 '{target.owner_id}' 的记忆"
-            )
-        if derived_memory_dimensions(observation)[0] is not MemoryOrigin.DIRECT_EXPERIENCE:
-            raise MemoryEncoderError(
-                "只有亲历（direct_experience）观察才能登记为更正记忆，不能用传闻/浏览观察自证更正"
-            )
-        if observation.source_event_id == target.source_event_id:
-            raise MemoryEncoderError(
-                "不能用产生原记忆的同一条观察事件去更正该记忆本身"
-            )
-        if observation.observed_at < target.observed_at:
-            raise MemoryEncoderError(
-                "更正观察的时间不能早于被更正原记忆的观察时间"
-            )
-        memory_id = derive_memory_id(
-            owner,
-            observation.source_event_id,
-            MemoryClass.EPISODIC,
-            corrects_memory_id=corrects_memory_id,
-        )
-        if store.has(memory_id):
-            return EncodingDecision(
-                observation_id=observation.observation_id,
-                owner_id=owner,
-                outcome=EncodingOutcome.SKIPPED_DUPLICATE,
-                memory_class=MemoryClass.EPISODIC,
-                detail={"memory_id": memory_id},
-            )
-        encoded_at = self.clock
-        salience = derived_salience(observation)
-        record = MemoryRecord(
-            owner_id=owner,
-            memory_class=MemoryClass.EPISODIC,
-            source_event_id=observation.source_event_id,
-            observed_at=observation.observed_at,
-            encoded_at=encoded_at,
-            content={
-                "kind": "correction",
-                "corrects_memory_id": corrects_memory_id,
-                "about": observation.perceived.get("actor_id"),
-                "summary": describe_observation(observation),
-            },
-            salience=salience,
-            origin=MemoryOrigin.DIRECT_EXPERIENCE,
-            transformation=MemoryTransformation.SUMMARIZED,
-            epistemic_status=EpistemicStatus.CORRECTED,
-            corrects_memory_id=corrects_memory_id,
-            provenance={
-                "kind": "observation",
-                "encoder": self._name,
-                "reason": observation.reason.value,
-            },
-        )
         with self._state.atomic_commit():
+            self._require_observation(observation)
+            store = self.store
+            if not store.has(corrects_memory_id):
+                raise MemoryEncoderError(f"被更正的原记忆不存在: {corrects_memory_id!r}")
+            target = store.get(corrects_memory_id)
+            owner = observation.observer_id
+            if target.owner_id != owner:
+                raise MemoryEncoderError(
+                    f"不能用 '{owner}' 的观察去更正 '{target.owner_id}' 的记忆"
+                )
+            if derived_memory_dimensions(observation)[0] is not MemoryOrigin.DIRECT_EXPERIENCE:
+                raise MemoryEncoderError(
+                    "只有亲历（direct_experience）观察才能登记为更正记忆，不能用传闻/浏览观察自证更正"
+                )
+            if observation.source_event_id == target.source_event_id:
+                raise MemoryEncoderError(
+                    "不能用产生原记忆的同一条观察事件去更正该记忆本身"
+                )
+            if observation.observed_at < target.observed_at:
+                raise MemoryEncoderError(
+                    "更正观察的时间不能早于被更正原记忆的观察时间"
+                )
+            if self._source_order(owner, observation.source_event_id) <= self._source_order(
+                owner, target.source_event_id
+            ):
+                raise MemoryEncoderError(
+                    "更正观察在观察日志中的顺序必须严格晚于被更正原记忆的源观察"
+                )
+            memory_id = derive_memory_id(
+                owner,
+                observation.source_event_id,
+                MemoryClass.EPISODIC,
+                corrects_memory_id=corrects_memory_id,
+            )
+            if store.has(memory_id):
+                return EncodingDecision(
+                    observation_id=observation.observation_id,
+                    owner_id=owner,
+                    outcome=EncodingOutcome.SKIPPED_DUPLICATE,
+                    memory_class=MemoryClass.EPISODIC,
+                    detail={"memory_id": memory_id},
+                )
+            encoded_at = self.clock
+            salience = derived_salience(observation)
+            record = MemoryRecord(
+                owner_id=owner,
+                memory_class=MemoryClass.EPISODIC,
+                source_event_id=observation.source_event_id,
+                observed_at=observation.observed_at,
+                encoded_at=encoded_at,
+                content={
+                    "kind": "correction",
+                    "corrects_memory_id": corrects_memory_id,
+                    "about": observation.perceived.get("actor_id"),
+                    "summary": describe_observation(observation),
+                },
+                salience=salience,
+                origin=MemoryOrigin.DIRECT_EXPERIENCE,
+                transformation=MemoryTransformation.SUMMARIZED,
+                epistemic_status=EpistemicStatus.CORRECTED,
+                corrects_memory_id=corrects_memory_id,
+                provenance={
+                    "kind": "observation",
+                    "encoder": self._name,
+                    "reason": observation.reason.value,
+                },
+            )
             try:
                 self._state.record_memories((record,))
             except MemoryError as e:
