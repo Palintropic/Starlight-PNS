@@ -67,6 +67,8 @@ def _audit_for(proposal: ActionProposal, audited_at: datetime) -> GenerationAudi
         threshold=4.0,
         audited_at=audited_at,
         evaluator_model="test-judge",
+        action_id=proposal.action_id.value,
+        target_id=proposal.target_id,
     )
 
 

@@ -127,6 +127,8 @@ def _audit_from(
 ) -> GenerationAudit:
     """构造凭据的唯一一处。形状不合法就是一次判分失败，不是一次通过。"""
     try:
+        action = ActionId(request.action_id)
+        bind_picshare = action in (ActionId.PICSHARE_POST, ActionId.PICSHARE_REPLY)
         return GenerationAudit(
             proposal_id=request.proposal_id,
             character_id=request.character_id,
@@ -146,6 +148,8 @@ def _audit_from(
             dimensions_complete=dimensions_complete,
             # 自主路径没人复核：判分器拿得准、只是顺手标了复核的低分台词按宽松策略接受（JUDGE-1）。
             review_policy=REVIEW_LENIENT_V1,
+            action_id=action.value if bind_picshare else None,
+            target_id=request.target_id if bind_picshare else None,
         )
     except AuthoredTextError as e:
         raise AuditError(f"判分结果不合法: {e}") from e
