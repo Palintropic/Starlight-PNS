@@ -775,18 +775,24 @@ class PendingPostOutbox:
         events: Optional[Sequence],
         final_digest: str,
     ) -> None:
-        """Persist every witnessed prefix digest in (from_seq..to_seq] so rollback rejects intermediate snapshots (F3)."""
+        """Persist every witnessed non-tick prefix digest in (from_seq..to_seq] (with upgrade backfill)."""
         if to_seq <= 0:
             return
         if events is not None and len(events) >= to_seq:
-            start = max(1, from_seq + 1)
+            existing_count = self.db.execute(
+                "SELECT COUNT(*) FROM epoch_prefixes WHERE world_id=? AND timeline_epoch=?",
+                (world_id, epoch),
+            ).fetchone()[0]
+            # Upgrade backfill (F3a): if epoch_prefixes is empty for this epoch (e.g. upgraded DB),
+            # backfill from seq=1 through to_seq even when from_seq == to_seq.
+            start = 1 if existing_count == 0 else max(1, from_seq + 1)
             for seq in range(start, to_seq + 1):
                 ev = events[seq - 1]
                 ev_type = getattr(ev, "type", None)
-                # Always record the checkpoint anchor itself and every intermediate non-tick
-                # state/content event prefix (so deterministic clock ticks after rollback
-                # do not falsely collide with a new epoch's forked timeline).
-                if seq != to_seq and ev_type is EventType.WORLD_TIME_ADVANCED:
+                # F3b: never record a prefix ending at a pure deterministic clock tick
+                # (WORLD_TIME_ADVANCED), so replaying the same clock tick on a forked
+                # timeline after rollback never falsely blocks legitimate new posts.
+                if ev_type is EventType.WORLD_TIME_ADVANCED:
                     continue
                 digest = (
                     final_digest
@@ -822,18 +828,13 @@ class PendingPostOutbox:
         old_epoch = row[0] if row is not None else 0
         old_seq = row[1] if row is not None else 0
         old_digest = row[2] if row is not None else ""
-        if old_seq > 0 and old_digest:
-            self.db.execute(
-                "INSERT OR IGNORE INTO rejected_prefixes(world_id, prefix_seq, prefix_digest) "
-                "VALUES(?, ?, ?)",
-                (world_id, old_seq, old_digest),
-            )
-        # Reject all intermediate prefixes from old_epoch beyond rollback_to_seq (or diverging from new_events).
+        # Reject all non-tick prefixes from old_epoch beyond rollback_to_seq (or diverging from new_events).
         prior_rows = self.db.execute(
             "SELECT prefix_seq, prefix_digest FROM epoch_prefixes "
             "WHERE world_id=? AND timeline_epoch <= ?",
             (world_id, old_epoch),
         ).fetchall()
+        inserted_any = False
         for seq, digest in prior_rows:
             if rollback_to_seq is not None and seq > rollback_to_seq:
                 self.db.execute(
@@ -841,6 +842,7 @@ class PendingPostOutbox:
                     "VALUES(?, ?, ?)",
                     (world_id, seq, digest),
                 )
+                inserted_any = True
             elif (
                 rollback_to_seq is not None
                 and new_events is not None
@@ -853,6 +855,14 @@ class PendingPostOutbox:
                     "VALUES(?, ?, ?)",
                     (world_id, seq, digest),
                 )
+                inserted_any = True
+        # Fallback for legacy DBs where epoch_prefixes had no rows yet before rollback.
+        if not inserted_any and not prior_rows and old_seq > 0 and old_digest:
+            self.db.execute(
+                "INSERT OR IGNORE INTO rejected_prefixes(world_id, prefix_seq, prefix_digest) "
+                "VALUES(?, ?, ?)",
+                (world_id, old_seq, old_digest),
+            )
         new_epoch = old_epoch + 1
         self.db.execute(
             "UPDATE outbox_meta SET active_timeline_epoch=?, outbox_paused='history_diverged' "

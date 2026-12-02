@@ -1054,6 +1054,89 @@ class World3PicshareS3Tests(unittest.TestCase):
                 world.close()
                 world_base.close()
 
+    # ── R4 Regressions: F3a upgraded DB backfill & F3b pure clock-tick anchor doesn't block fork ──
+    def test_r4_upgrade_backfill_and_pure_clock_tick_anchor(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, _, world = _build_real_picshare_world(Path(d) / "w")
+            _, _, world_fork = _build_real_picshare_world(Path(d) / "w_fork")
+            try:
+                h_base = world_fork.durable_snapshot_handle()
+                ev_base = list(world_fork.state.events.events())
+
+                # Step 1: pure clock tick checkpoint at seq=2 (F3b).
+                _advance(world.state, 5, "tick:pure-clock")
+                world.checkpoint("tick-only-2")
+                h_tick2 = world.durable_snapshot_handle()
+                ev_tick2 = list(world.state.events.events())
+
+                # Step 2: post A at seq=4.
+                _commit_picshare_action(
+                    world,
+                    seq=1,
+                    character_id="mizuki",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_mizuki_main",
+                    text="old-branch-post",
+                    minutes=5,
+                )
+                world.checkpoint("post-a-4")
+                h_post_a = world.durable_snapshot_handle()
+                ev_post_a = list(world.state.events.events())
+
+                # Step 3: post B at seq=6.
+                _commit_picshare_action(
+                    world,
+                    seq=2,
+                    character_id="mizuki",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_mizuki_main",
+                    text="old-branch-post-2",
+                    minutes=200,
+                )
+                world.checkpoint("post-b-6")
+                h_post_b = world.durable_snapshot_handle()
+                ev_post_b = list(world.state.events.events())
+
+                outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
+                # Anchor pure clock-tick checkpoint first, then post_b.
+                outbox.sync_durable_handle(h_tick2, events=ev_tick2)
+                outbox.sync_durable_handle(h_post_b, events=ev_post_b)
+
+                # Simulate upgraded DB (F3a): wipe epoch_prefixes, then re-sync same anchor h_post_b.
+                with outbox._write_tx():
+                    outbox.db.execute("DELETE FROM epoch_prefixes")
+                outbox.sync_durable_handle(h_post_b, events=ev_post_b)
+
+                # Rollback to base (1) and resume.
+                with self.assertRaises(DeliveryError):
+                    outbox.sync_durable_handle(h_base, events=ev_base)
+                outbox.resume_after_divergence(
+                    "yoake-mae", resolution="rollback ok", handle=h_base, events=ev_base
+                )
+
+                # F3a: intermediate post_a (from before upgrade backfill) MUST be rejected!
+                with self.assertRaises(DeliveryError):
+                    outbox.sync_durable_handle(h_post_a, events=ev_post_a)
+
+                # F3b: new fork replays the EXACT same pure clock tick (seq=2) and creates a new post!
+                _advance(world_fork.state, 5, "tick:pure-clock")
+                _commit_picshare_action(
+                    world_fork,
+                    seq=1,
+                    character_id="mizuki",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_mizuki_main",
+                    text="brand-new-forked-post",
+                    minutes=5,
+                )
+                world_fork.checkpoint("new-fork-post")
+                slugs = outbox.enqueue_from_durable_world(world_fork)
+                self.assertEqual(len(slugs), 1)
+                outbox.close()
+            finally:
+                world.close()
+                world_fork.close()
+
     # ── F6 + F7 + Acceptance ⑤: Unconditional verifier & concurrent parent veto ──
     def test_unconditional_meta_verifier_and_concurrent_parent_veto(self):
         server = _S3FakeWordPress()
