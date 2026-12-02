@@ -1103,9 +1103,14 @@ class World3PicshareS3Tests(unittest.TestCase):
                 outbox.sync_durable_handle(h_post_b, events=ev_post_b)
 
                 # Simulate upgraded DB (F3a + F3b): inject a stale pure-tick row at seq=2
-                # (as cf01df9 would have written) while removing post_a, then re-sync same anchor h_post_b.
+                # in epoch 0 (as cf01df9 would have written) while prefixes_tracked=0,
+                # then re-sync same anchor h_post_b.
                 with outbox._write_tx():
                     outbox.db.execute("DELETE FROM epoch_prefixes")
+                    outbox.db.execute(
+                        "UPDATE outbox_meta SET prefixes_tracked=0 WHERE world_id=?",
+                        ("yoake-mae",),
+                    )
                     outbox.db.execute(
                         "INSERT INTO epoch_prefixes(world_id, timeline_epoch, prefix_seq, prefix_digest) "
                         "VALUES(?, 0, ?, ?)",

@@ -783,39 +783,61 @@ class PendingPostOutbox:
         events: Optional[Sequence],
         final_digest: str,
     ) -> None:
-        """Persist every witnessed non-tick prefix digest in [1..to_seq], scrubbing stale pure-tick rows."""
+        """Persist non-tick prefix digests in O(N) using a single streaming SHA-256 hasher.
+
+        Full 1..to_seq backfill + cross-epoch stale-tick scrub runs once when prefixes_tracked=0;
+        subsequent syncs are strictly incremental (from_seq+1..to_seq).
+        """
+        row = self.db.execute(
+            "SELECT prefixes_tracked FROM outbox_meta WHERE world_id=?",
+            (world_id,),
+        ).fetchone()
+        already_tracked = bool(row[0]) if row is not None else False
         if to_seq <= 0:
-            self.db.execute(
-                "UPDATE outbox_meta SET prefixes_tracked=1 WHERE world_id=?",
-                (world_id,),
-            )
+            if not already_tracked:
+                self.db.execute(
+                    "UPDATE outbox_meta SET prefixes_tracked=1 WHERE world_id=?",
+                    (world_id,),
+                )
             return
         if events is not None and len(events) >= to_seq:
-            for seq in range(1, to_seq + 1):
-                ev = events[seq - 1]
+            # Fast path: already tracked and no new events to record.
+            if already_tracked and from_seq >= to_seq:
+                return
+            start = 1 if not already_tracked else max(1, from_seq + 1)
+            hasher = hashlib.sha256()
+            for idx in range(to_seq):
+                ev = events[idx]
+                raw = ev.to_dict() if hasattr(ev, "to_dict") else ev
+                line = json.dumps(
+                    raw, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                )
+                hasher.update(line.encode("utf-8"))
+                hasher.update(b"\n")
+                seq = idx + 1
+                if seq < start:
+                    continue
                 ev_type = getattr(ev, "type", None)
-                # F3b: never retain a prefix ending at a pure deterministic clock tick
-                # (WORLD_TIME_ADVANCED), scrubbing any stale tick rows from upgraded DBs.
+                digest = final_digest if seq == to_seq else hasher.hexdigest()
                 if ev_type is EventType.WORLD_TIME_ADVANCED:
+                    # F3b: scrub any stale pure-tick row with this exact (seq, digest)
+                    # across current and prior epochs from upgraded DBs.
                     self.db.execute(
-                        "DELETE FROM epoch_prefixes WHERE world_id=? AND timeline_epoch=? AND prefix_seq=?",
-                        (world_id, epoch, seq),
+                        "DELETE FROM epoch_prefixes "
+                        "WHERE world_id=? AND timeline_epoch <= ? AND prefix_seq=? AND prefix_digest=?",
+                        (world_id, epoch, seq, digest),
                     )
                     continue
-                digest = (
-                    final_digest
-                    if seq == to_seq
-                    else compute_event_prefix_digest(events, seq)
-                )
                 self.db.execute(
                     "INSERT OR REPLACE INTO epoch_prefixes(world_id, timeline_epoch, prefix_seq, prefix_digest) "
                     "VALUES(?, ?, ?, ?)",
                     (world_id, epoch, seq, digest),
                 )
-            self.db.execute(
-                "UPDATE outbox_meta SET prefixes_tracked=1 WHERE world_id=?",
-                (world_id,),
-            )
+            if not already_tracked:
+                self.db.execute(
+                    "UPDATE outbox_meta SET prefixes_tracked=1 WHERE world_id=?",
+                    (world_id,),
+                )
         elif final_digest:
             self.db.execute(
                 "INSERT OR REPLACE INTO epoch_prefixes(world_id, timeline_epoch, prefix_seq, prefix_digest) "
