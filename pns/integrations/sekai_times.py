@@ -25,6 +25,7 @@ from pns.models.durable_snapshot import (
     compute_event_prefix_digest,
 )
 from pns.models.event import EventType
+from pns.models.picshare import SocialAccount
 
 # Sent on every request. Cloudflare in front of the site rejects urllib's default
 # agent (error 1010); this one names the client honestly and does not pose as a browser.
@@ -123,12 +124,13 @@ def _extract_raw_wp_field(value) -> Optional[str]:
     return None
 
 
-def _normalize_optional_meta(value) -> str:
+def _normalize_optional_meta(value, *, error_cls=DeliveryError) -> str:
+    """Normalize unset/empty WP meta to ''; reject non-string types (WORLD-3 S3 F7)."""
     if value is None:
         return ""
     if isinstance(value, str):
         return value
-    return str(value)
+    raise error_cls(f"Sekai Times 可选元数据必须是字符串或空值，收到 {type(value).__name__}")
 
 
 def _atomic_idempotency_verified_by_ops() -> bool:
@@ -375,14 +377,14 @@ def _verify_wp_post_matches(
         or len(categories) != 1
     ):
         raise error_cls("Sekai Times 投稿分类集合不匹配")
-    # Unconditional normalized comparison (WORLD-3 S3 F7): reject unexpected non-empty values.
-    if _normalize_optional_meta(meta.get("pns_account_handle")) != _normalize_optional_meta(
-        post.account_handle
-    ):
+    # Unconditional normalized comparison (WORLD-3 S3 F7): reject non-strings & unexpected non-empty values.
+    if _normalize_optional_meta(
+        meta.get("pns_account_handle"), error_cls=error_cls
+    ) != _normalize_optional_meta(post.account_handle, error_cls=error_cls):
         raise error_cls("Sekai Times 投稿 pns_account_handle 不匹配")
-    if _normalize_optional_meta(meta.get("pns_in_reply_to")) != _normalize_optional_meta(
-        post.in_reply_to
-    ):
+    if _normalize_optional_meta(
+        meta.get("pns_in_reply_to"), error_cls=error_cls
+    ) != _normalize_optional_meta(post.in_reply_to, error_cls=error_cls):
         raise error_cls("Sekai Times 投稿 pns_in_reply_to 不匹配")
     raw_title = _extract_raw_wp_field(wp_item.get("title"))
     raw_content = _extract_raw_wp_field(wp_item.get("content"))
@@ -607,7 +609,8 @@ class PendingPostOutbox:
                 "world_id TEXT, timeline_epoch INTEGER NOT NULL DEFAULT 0, "
                 "post_id TEXT, source_id TEXT, parent_slug TEXT, "
                 "epoch_status TEXT NOT NULL DEFAULT 'active', "
-                "lease_id TEXT, lease_expires_at REAL)"
+                "lease_id TEXT, lease_expires_at REAL, "
+                "attempt_version INTEGER NOT NULL DEFAULT 0)"
             )
             columns = {
                 row[1] for row in self.db.execute("PRAGMA table_info(pending_posts)")
@@ -631,6 +634,10 @@ class PendingPostOutbox:
                     "lease_expires_at",
                     "ALTER TABLE pending_posts ADD COLUMN lease_expires_at REAL",
                 ),
+                (
+                    "attempt_version",
+                    "ALTER TABLE pending_posts ADD COLUMN attempt_version INTEGER NOT NULL DEFAULT 0",
+                ),
             ]
             for col_name, ddl in migrations:
                 if col_name not in columns:
@@ -643,6 +650,13 @@ class PendingPostOutbox:
                 "prefix_digest TEXT NOT NULL DEFAULT '', "
                 "outbox_paused TEXT, "
                 "restoring INTEGER NOT NULL DEFAULT 0)"
+            )
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS rejected_prefixes ("
+                "world_id TEXT NOT NULL, "
+                "prefix_seq INTEGER NOT NULL, "
+                "prefix_digest TEXT NOT NULL, "
+                "PRIMARY KEY (world_id, prefix_seq, prefix_digest))"
             )
             self.db.execute(
                 "CREATE TABLE IF NOT EXISTS delivery_audit_log ("
@@ -747,12 +761,20 @@ class PendingPostOutbox:
     def _trigger_divergence_locked(
         self, world_id: str, reason: str, *, now: Optional[float] = None
     ) -> int:
-        """Increment active_timeline_epoch, pause outbox, and supersede old-epoch rows."""
+        """Increment active_timeline_epoch, pause outbox, record rejected prefix, and supersede old rows."""
         row = self.db.execute(
-            "SELECT active_timeline_epoch FROM outbox_meta WHERE world_id=?",
+            "SELECT active_timeline_epoch, prefix_seq, prefix_digest FROM outbox_meta WHERE world_id=?",
             (world_id,),
         ).fetchone()
         old_epoch = row[0] if row is not None else 0
+        old_seq = row[1] if row is not None else 0
+        old_digest = row[2] if row is not None else ""
+        if old_seq > 0 and old_digest:
+            self.db.execute(
+                "INSERT OR IGNORE INTO rejected_prefixes(world_id, prefix_seq, prefix_digest) "
+                "VALUES(?, ?, ?)",
+                (world_id, old_seq, old_digest),
+            )
         new_epoch = old_epoch + 1
         self.db.execute(
             "UPDATE outbox_meta SET active_timeline_epoch=?, outbox_paused='history_diverged' "
@@ -760,12 +782,14 @@ class PendingPostOutbox:
             (new_epoch, world_id),
         )
         self.db.execute(
-            "UPDATE pending_posts SET epoch_status='superseded_by_rollback' "
+            "UPDATE pending_posts SET epoch_status='superseded_by_rollback', "
+            "attempt_version = attempt_version + 1 "
             "WHERE world_id=? AND timeline_epoch <= ?",
             (world_id, old_epoch),
         )
         self.db.execute(
-            "UPDATE pending_posts SET state='superseded_by_rollback', lease_id=NULL, lease_expires_at=NULL "
+            "UPDATE pending_posts SET state='superseded_by_rollback', lease_id=NULL, lease_expires_at=NULL, "
+            "attempt_version = attempt_version + 1 "
             "WHERE world_id=? AND timeline_epoch <= ? "
             "AND state NOT IN ('sent', 'vetoed_in_wp', 'blocked_parent_vetoed')",
             (world_id, old_epoch),
@@ -779,6 +803,24 @@ class PendingPostOutbox:
             now=now,
         )
         return new_epoch
+
+    def _reject_if_superseded_prefix_locked(
+        self, world_id: str, handle: DurableSnapshotHandle, events: Optional[Sequence]
+    ) -> None:
+        """Reject any snapshot whose history matches a previously rolled-back/superseded prefix (F3)."""
+        rejected = self.db.execute(
+            "SELECT prefix_seq, prefix_digest FROM rejected_prefixes WHERE world_id=?",
+            (world_id,),
+        ).fetchall()
+        for rej_seq, rej_digest in rejected:
+            if handle.event_count < rej_seq:
+                continue
+            if handle.event_count == rej_seq:
+                if handle.prefix_digest == rej_digest:
+                    raise DeliveryError("检测到已被回滚废弃的旧时间线快照，禁止重新入队或投递")
+            elif events is not None and len(events) >= rej_seq:
+                if compute_event_prefix_digest(events, rej_seq) == rej_digest:
+                    raise DeliveryError("检测到包含已被回滚废弃前缀的旧时间线，禁止重新入队或投递")
 
     def begin_restore(self, world_id: str) -> None:
         """Mark world as restoring under BEGIN IMMEDIATE (blocks concurrent dispatch/retry)."""
@@ -860,6 +902,7 @@ class PendingPostOutbox:
             raise DeliveryError("世界正在恢复中，禁止出站")
         if outbox_paused:
             raise DeliveryError(f"出站队列已暂停（{outbox_paused}），需维护者审阅后显式解冻")
+        self._reject_if_superseded_prefix_locked(world_id, handle, events)
         if handle.event_count < prefix_seq:
             self._trigger_divergence_locked(
                 world_id,
@@ -935,6 +978,7 @@ class PendingPostOutbox:
                 raise DeliveryError("世界正在恢复中，无法解冻")
             if not outbox_paused:
                 raise SubmissionError("出站队列当前未处于暂停状态")
+            self._reject_if_superseded_prefix_locked(world_id, handle, events)
             self.db.execute(
                 "UPDATE outbox_meta SET outbox_paused=NULL, prefix_seq=?, prefix_digest=? "
                 "WHERE world_id=?",
@@ -1041,7 +1085,15 @@ class PendingPostOutbox:
             if rec.outcome is AgencyOutcome.ACTED and rec.event_id is not None:
                 acted_by_event_id[rec.event_id] = rec
 
-        accounts = state.world_state.social_accounts
+        # Derive authoritative social_accounts strictly by replaying durable
+        # WORLD_SOCIAL_ACCOUNTS_EXTENDED events in [0..handle.event_count) (WORLD-3 S3 F2):
+        # never trust mutable in-memory state.world_state.social_accounts.
+        accounts: Dict[str, SocialAccount] = {}
+        for event in durable_events:
+            if event.type is EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED:
+                for raw_acct in event.payload.get("accounts") or ():
+                    acct = SocialAccount.from_dict(raw_acct)
+                    accounts[acct.account_id] = acct
         paused_reason = None
         enqueued: List[str] = []
 
@@ -1164,6 +1216,8 @@ class PendingPostOutbox:
             if "title" in audit_payload and audit_payload["title"] != post.title:
                 raise SubmissionError("Router 审核凭据标题与投稿标题不匹配")
         else:
+            if audit.action_id is not None or audit.target_id is not None:
+                raise SubmissionError("旧博客入口禁止复用带动作/目标绑定的 Picshare 审核凭据")
             if audit_payload != {"text": post.content, "title": post.title}:
                 raise SubmissionError("Router 审核凭据与投稿来源或正文不匹配")
 
@@ -1300,17 +1354,37 @@ class PendingPostOutbox:
             p_slug, p_wp_id, p_epoch = parent_remote_check
             remote_parent_status = client.get_post_status(p_wp_id)
             if remote_parent_status == "trash":
+                late_parent_veto = False
                 with self._write_tx():
-                    self.db.execute(
-                        "UPDATE pending_posts SET state='vetoed_in_wp' "
-                        "WHERE slug=? AND timeline_epoch=?",
-                        (p_slug, p_epoch),
+                    commit_ts = float(now_fn())
+                    gate_ok = self._gate_still_active_locked(
+                        target_world_id, row_epoch, requires_gate
                     )
-                    self.db.execute(
-                        "UPDATE pending_posts SET state='blocked_parent_vetoed' "
-                        "WHERE slug=? AND state='queued' AND timeline_epoch=?",
-                        (slug, row_epoch),
-                    )
+                    p_updated = 0
+                    if gate_ok:
+                        p_updated = self.db.execute(
+                            "UPDATE pending_posts SET state='vetoed_in_wp', attempt_version=attempt_version+1 "
+                            "WHERE slug=? AND state='sent' AND wp_post_id=? AND timeline_epoch=? AND epoch_status='active'",
+                            (p_slug, p_wp_id, p_epoch),
+                        ).rowcount
+                    if not gate_ok or p_updated == 0:
+                        self._log_audit_locked(
+                            p_slug,
+                            p_epoch,
+                            None,
+                            "late_parent_veto_ignored",
+                            f"child={slug} wp_post_id={p_wp_id} gate_ok={gate_ok}",
+                            now=commit_ts,
+                        )
+                        late_parent_veto = True
+                    else:
+                        self.db.execute(
+                            "UPDATE pending_posts SET state='blocked_parent_vetoed', attempt_version=attempt_version+1 "
+                            "WHERE slug=? AND state='queued' AND timeline_epoch=? AND epoch_status='active'",
+                            (slug, row_epoch),
+                        )
+                if late_parent_veto:
+                    raise DeliveryError("父帖纪元或状态已变更，晚到的父帖否决回执仅落审计表")
                 raise DeliveryError(
                     "父帖在 WordPress 已被移入回收站，子回复永久拦截（blocked_parent_vetoed）"
                 )
@@ -1464,7 +1538,8 @@ class PendingPostOutbox:
                     wait_parent = True
             if gate_err is None and not wait_parent:
                 claimed = self.db.execute(
-                    "UPDATE pending_posts SET state='in_flight', lease_id=?, lease_expires_at=? "
+                    "UPDATE pending_posts SET state='in_flight', lease_id=?, lease_expires_at=?, "
+                    "attempt_version=attempt_version+1 "
                     "WHERE slug=? AND state='queued' AND timeline_epoch=? AND epoch_status='active'",
                     (new_lease_id, new_lease_expires, slug, row_epoch),
                 ).rowcount
@@ -1551,7 +1626,8 @@ class PendingPostOutbox:
             with self._write_tx():
                 commit_ts = float(now_fn())
                 updated = self.db.execute(
-                    "UPDATE pending_posts SET state='uncertain', lease_id=NULL, lease_expires_at=NULL "
+                    "UPDATE pending_posts SET state='uncertain', lease_id=NULL, lease_expires_at=NULL, "
+                    "attempt_version=attempt_version+1 "
                     "WHERE slug=? AND lease_id=? AND state='in_flight' AND timeline_epoch=? "
                     "AND epoch_status='active'",
                     (slug, new_lease_id, row_epoch),
@@ -1619,10 +1695,12 @@ class PendingPostOutbox:
         client: WordPressPendingPosts,
         *,
         resolution: str,
+        handle: Optional[DurableSnapshotHandle] = None,
+        events: Optional[Sequence] = None,
         now: Optional[float] = None,
         clock: Optional[Callable[[], float]] = None,
     ) -> Optional[int]:
-        """Requeue an unresolved write only after lease expiry, gate check, reconcile, and F10 dual gate."""
+        """Requeue an unresolved write only after lease expiry, durable gate check, reconcile, F10 dual gate, and attempt_version CAS."""
         if not isinstance(resolution, str) or not resolution.strip():
             raise SubmissionError("人工重试必须记录非空 resolution")
         if clock is not None:
@@ -1633,10 +1711,12 @@ class PendingPostOutbox:
         else:
             now_fn = time.time
         ts = float(now_fn())
+        paused_reason = None
 
         with self._write_tx():
             row = self.db.execute(
-                "SELECT envelope, state, world_id, timeline_epoch, epoch_status, lease_id, lease_expires_at "
+                "SELECT envelope, state, world_id, timeline_epoch, epoch_status, "
+                "lease_id, lease_expires_at, attempt_version "
                 "FROM pending_posts WHERE slug=?",
                 (slug,),
             ).fetchone()
@@ -1650,46 +1730,55 @@ class PendingPostOutbox:
                 epoch_status,
                 lease_id,
                 lease_expires_at,
+                row_attempt_version,
             ) = row
             decoded = json.loads(envelope)
             post = PendingPost(**decoded["post"])
             target_world_id = world_id or post.world_id
 
-            # F3: check restoring / paused / epoch under BEGIN IMMEDIATE before releasing.
             meta = self.db.execute(
                 "SELECT active_timeline_epoch, outbox_paused, restoring "
                 "FROM outbox_meta WHERE world_id=?",
                 (target_world_id,),
             ).fetchone()
-            if meta is not None:
-                active_epoch, outbox_paused, restoring = meta
-                if restoring:
-                    raise DeliveryError("世界正在恢复中，禁止人工解除重试")
-                if outbox_paused:
-                    raise DeliveryError(f"出站队列已暂停（{outbox_paused}），禁止人工解除重试")
-                if row_epoch != active_epoch:
+            requires_gate = post.is_picshare or meta is not None or handle is not None
+            if requires_gate:
+                if handle is None:
+                    raise DeliveryError("受纪元门控保护的世界/Picshare 解除重试必须提供 DurableSnapshotHandle")
+                if handle.world_id != target_world_id:
+                    raise DeliveryError("耐久句柄 world_id 与投稿不匹配")
+                active_epoch, paused_reason = self._verify_and_sync_prefix_locked(
+                    handle, events=events, allow_advance=False
+                )
+                if not paused_reason and row_epoch != active_epoch:
                     raise SubmissionError("已被回滚取代的旧纪元投稿禁止解除重试")
 
-            if epoch_status == "superseded_by_rollback" or state == "superseded_by_rollback":
-                raise SubmissionError("已被回滚取代的旧纪元投稿禁止解除重试")
-            if state == "in_flight":
-                if lease_expires_at is not None and lease_expires_at > ts:
-                    raise DeliveryUncertain("租约仍有效，禁止提前解除重试")
-                self.db.execute(
-                    "UPDATE pending_posts SET state='uncertain', lease_id=NULL, lease_expires_at=NULL "
-                    "WHERE slug=? AND lease_id=? AND state='in_flight' AND timeline_epoch=?",
-                    (slug, lease_id, row_epoch),
-                )
-                state = "uncertain"
-            if state not in ("blocked", "uncertain"):
-                raise SubmissionError("只有 blocked 或 uncertain 投稿能人工解除")
+            if not paused_reason:
+                if epoch_status == "superseded_by_rollback" or state == "superseded_by_rollback":
+                    raise SubmissionError("已被回滚取代的旧纪元投稿禁止解除重试")
+                if state == "in_flight":
+                    if lease_expires_at is not None and lease_expires_at > ts:
+                        raise DeliveryUncertain("租约仍有效，禁止提前解除重试")
+                    self.db.execute(
+                        "UPDATE pending_posts SET state='uncertain', lease_id=NULL, lease_expires_at=NULL, "
+                        "attempt_version=attempt_version+1 "
+                        "WHERE slug=? AND lease_id=? AND state='in_flight' AND timeline_epoch=? AND attempt_version=?",
+                        (slug, lease_id, row_epoch, row_attempt_version),
+                    )
+                    state = "uncertain"
+                    row_attempt_version += 1
+                if state not in ("blocked", "uncertain"):
+                    raise SubmissionError("只有 blocked 或 uncertain 投稿能人工解除")
+
+        if paused_reason:
+            raise DeliveryError(f"世界事件历史发生回滚分叉，出站已自动暂停（{paused_reason}）")
 
         found = client.reconcile_status(post)
         outcome_err = None
         with self._write_tx():
             commit_ts = float(now_fn())
             gate_ok = self._gate_still_active_locked(
-                target_world_id, row_epoch, post.is_picshare
+                target_world_id, row_epoch, requires_gate
             )
             if found is not None:
                 if not gate_ok:
@@ -1704,9 +1793,17 @@ class PendingPostOutbox:
                     outcome_err = "投稿纪元或恢复状态已变更，晚到对账回执仅落审计表"
                 elif found.status == "trash":
                     updated = self.db.execute(
-                        "UPDATE pending_posts SET state='vetoed_in_wp', wp_post_id=?, resolution=? "
-                        "WHERE slug=? AND state=? AND timeline_epoch=? AND epoch_status='active'",
-                        (found.wp_post_id, resolution.strip(), slug, state, row_epoch),
+                        "UPDATE pending_posts SET state='vetoed_in_wp', wp_post_id=?, resolution=?, "
+                        "attempt_version=attempt_version+1 "
+                        "WHERE slug=? AND state=? AND timeline_epoch=? AND epoch_status='active' AND attempt_version=?",
+                        (
+                            found.wp_post_id,
+                            resolution.strip(),
+                            slug,
+                            state,
+                            row_epoch,
+                            row_attempt_version,
+                        ),
                     ).rowcount
                     if updated == 0:
                         self._log_audit_locked(
@@ -1714,15 +1811,23 @@ class PendingPostOutbox:
                             row_epoch,
                             None,
                             "late_reconcile_ignored",
-                            f"release_for_retry trash wp_post_id={found.wp_post_id}",
+                            f"release_for_retry trash wp_post_id={found.wp_post_id} attempt_version={row_attempt_version}",
                             now=commit_ts,
                         )
                     outcome_err = "投稿在 WordPress 已被移入回收站（vetoed_in_wp）"
                 else:
                     updated = self.db.execute(
-                        "UPDATE pending_posts SET state='sent', wp_post_id=?, resolution=? "
-                        "WHERE slug=? AND state=? AND timeline_epoch=? AND epoch_status='active'",
-                        (found.wp_post_id, resolution.strip(), slug, state, row_epoch),
+                        "UPDATE pending_posts SET state='sent', wp_post_id=?, resolution=?, "
+                        "attempt_version=attempt_version+1 "
+                        "WHERE slug=? AND state=? AND timeline_epoch=? AND epoch_status='active' AND attempt_version=?",
+                        (
+                            found.wp_post_id,
+                            resolution.strip(),
+                            slug,
+                            state,
+                            row_epoch,
+                            row_attempt_version,
+                        ),
                     ).rowcount
                     if updated == 0:
                         self._log_audit_locked(
@@ -1730,10 +1835,10 @@ class PendingPostOutbox:
                             row_epoch,
                             None,
                             "late_reconcile_ignored",
-                            f"release_for_retry sent wp_post_id={found.wp_post_id}",
+                            f"release_for_retry sent wp_post_id={found.wp_post_id} attempt_version={row_attempt_version}",
                             now=commit_ts,
                         )
-                        outcome_err = "投稿纪元或状态已变更，晚到对账回执仅落审计表"
+                        outcome_err = "投稿纪元、状态或尝试版本已变更，晚到对账回执仅落审计表"
                     else:
                         return found.wp_post_id
         if outcome_err is not None:
@@ -1750,16 +1855,33 @@ class PendingPostOutbox:
                     f"且运维开关 {ATOMIC_IDEMPOTENCY_VERIFIED_ENV}=true"
                 )
 
+        release_err = None
         with self._write_tx():
-            if not self._gate_still_active_locked(
-                target_world_id, row_epoch, post.is_picshare
-            ):
-                raise DeliveryError("投稿纪元或恢复状态已变更，禁止解除重试")
-            updated = self.db.execute(
-                "UPDATE pending_posts SET state='queued', resolution=? "
-                "WHERE slug=? AND state=? AND timeline_epoch=? AND epoch_status='active'",
-                (resolution.strip(), slug, state, row_epoch),
-            ).rowcount
-            if updated != 1:
-                raise DeliveryError("投稿状态或纪元已变化，未能解除重试")
+            commit_ts = float(now_fn())
+            if requires_gate:
+                active_epoch2, paused_p2 = self._verify_and_sync_prefix_locked(
+                    handle, events=events, allow_advance=False
+                )
+                if paused_p2:
+                    release_err = f"世界事件历史发生回滚分叉，出站已自动暂停（{paused_p2}）"
+                elif row_epoch != active_epoch2:
+                    release_err = "投稿纪元已变更，禁止解除重试"
+            if release_err is None:
+                updated = self.db.execute(
+                    "UPDATE pending_posts SET state='queued', resolution=?, attempt_version=attempt_version+1 "
+                    "WHERE slug=? AND state=? AND timeline_epoch=? AND epoch_status='active' AND attempt_version=?",
+                    (resolution.strip(), slug, state, row_epoch, row_attempt_version),
+                ).rowcount
+                if updated != 1:
+                    self._log_audit_locked(
+                        slug,
+                        row_epoch,
+                        None,
+                        "late_release_ignored",
+                        f"ABA/stale attempt_version={row_attempt_version}",
+                        now=commit_ts,
+                    )
+                    release_err = "投稿尝试版本或状态已变化（检测到并发新尝试），晚到解除重试仅落审计表"
+        if release_err is not None:
+            raise DeliveryError(release_err)
         return None

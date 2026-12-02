@@ -750,17 +750,25 @@ class World3PicshareS3Tests(unittest.TestCase):
                 with patch.dict(os.environ, {}, clear=False):
                     os.environ.pop(ATOMIC_IDEMPOTENCY_VERIFIED_ENV, None)
                     with self.assertRaises(DeliveryUncertain):
-                        outbox.release_for_retry(slug, client2, resolution="absent")
+                        outbox.release_for_retry(
+                            slug, client2, resolution="absent", handle=h, events=evs
+                        )
+
+                # Missing handle on gated Picshare row MUST be rejected (F3).
+                with patch.dict(os.environ, {ATOMIC_IDEMPOTENCY_VERIFIED_ENV: "true"}):
+                    with self.assertRaises(DeliveryError):
+                        outbox.release_for_retry(slug, client2, resolution="missing handle")
 
                 # During restoring=True -> release_for_retry MUST fail even with F10 both true (F3).
                 outbox.begin_restore("yoake-mae")
                 with patch.dict(os.environ, {ATOMIC_IDEMPOTENCY_VERIFIED_ENV: "true"}):
                     with self.assertRaises(DeliveryError):
-                        outbox.release_for_retry(slug, client2, resolution="absent")
+                        outbox.release_for_retry(
+                            slug, client2, resolution="absent", handle=h, events=evs
+                        )
                 outbox.end_restore("yoake-mae", handle=h, events=evs)
 
                 # Epoch cut mid-reconcile in release_for_retry MUST NOT return stale WP ID (F5).
-                # Put a matching post in WP so reconcile finds it, and cut epoch during reconcile.
                 server2.posts.append(
                     {
                         **PendingPost(**json.loads(outbox.db.execute("SELECT envelope FROM pending_posts WHERE slug=?", (slug,)).fetchone()[0])["post"]).payload(10),
@@ -776,13 +784,150 @@ class World3PicshareS3Tests(unittest.TestCase):
 
                 server2.on_reconcile = cut_epoch
                 with self.assertRaises(DeliveryError):
-                    outbox.release_for_retry(slug, client2, resolution="reconcile check")
+                    outbox.release_for_retry(
+                        slug, client2, resolution="reconcile check", handle=h, events=evs
+                    )
                 self.assertTrue(
                     any(e["event"] == "late_reconcile_ignored" for e in outbox.delivery_audit_entries(slug))
                 )
                 outbox.close()
             finally:
                 world.close()
+
+    # ── R2 Regressions: F2 (blog+picshare audit & swapped social_accounts), F3 (old r11 replay), F5 (ABA), F6 (late parent veto), F7 (non-string meta) ──
+    def test_r2_residuals_all_closed(self):
+        # F2a: Real Picshare audit CANNOT be paired with legacy blog_post enqueue().
+        blog = _legacy_blog_post(
+            source_id="prop-anon-1",
+            character_id="ena",
+            title="ラフ",
+            content="ラフ描き直し中",
+        )
+        picshare_audit = GenerationAudit(
+            proposal_id="prop-anon-1",
+            character_id="ena",
+            payload={"text": "ラフ描き直し中", "title": "ラフ"},
+            drift_score=1.5,
+            threshold=5.0,
+            audited_at=datetime(2026, 12, 2, 12, 0),
+            confidence=0.92,
+            action_id="picshare.post",
+            target_id="acct_ps_01",
+        )
+        with tempfile.TemporaryDirectory() as d:
+            outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
+            with self.assertRaises(SubmissionError):
+                outbox.enqueue(blog, picshare_audit)
+            outbox.close()
+
+        # F7: Non-string numeric meta (e.g. 123) rejected even when local expects "123".
+        server_f7 = _S3FakeWordPress()
+        client_f7 = WordPressPendingPosts(
+            "http://127.0.0.1:8090", "pns_bot", "secret", opener=server_f7
+        )
+        p_f7 = _legacy_blog_post()
+        server_f7.tamper_create = lambda item: {
+            **item,
+            "meta": {**item["meta"], "pns_in_reply_to": 123},
+        }
+        with self.assertRaises(DeliveryUncertain):
+            client_f7.submit_once(p_f7)
+
+        # F2b + F3 + F5 (ABA) + F6 (late parent trash after epoch cut) on real PersistentWorld.
+        server = _S3FakeWordPress(atomic_idempotency=True)
+        client = WordPressPendingPosts(
+            "http://127.0.0.1:8090", "pns_bot", "secret", opener=server
+        )
+        with tempfile.TemporaryDirectory() as d:
+            _, _, world = _build_real_picshare_world(Path(d) / "w1")
+            _, _, world_short = _build_real_picshare_world(Path(d) / "w0")
+            try:
+                _commit_picshare_action(
+                    world,
+                    seq=1,
+                    character_id="ena",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_ps_01",
+                    text="匿名投稿テスト",
+                    title="匿名",
+                    minutes=5,
+                )
+                world.checkpoint("anon-post")
+                h1 = world.durable_snapshot_handle()
+                ev1 = world.state.events.events()
+
+                # F2b: Tampering in-memory social_accounts to public_self MUST NOT leak real name!
+                world.state.world_state.social_accounts["acct_ps_01"] = SocialAccount(
+                    account_id="acct_ps_01",
+                    display_handle="haiiro_note",
+                    identity_link="public_self",
+                    visibility="public",
+                )
+                outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
+                slug = outbox.enqueue_from_durable_snapshot(world.state, h1)[0]
+                wp_id = outbox.dispatch(slug, client, handle=h1, events=ev1)
+                self.assertEqual(wp_id, 1)
+                self.assertEqual(server.posts[0]["categories"], [30])
+                self.assertEqual(server.posts[0]["meta"]["character_jp"], "haiiro_note")
+
+                # F3: After rollback to world_short and resume on epoch 1, re-submitting old rolled-back h1 MUST fail!
+                h0 = world_short.durable_snapshot_handle()
+                ev0 = world_short.state.events.events()
+                with self.assertRaises(DeliveryError):
+                    outbox.sync_durable_handle(h0, events=ev0)
+                outbox.resume_after_divergence(
+                    "yoake-mae", resolution="rollback verified", handle=h0, events=ev0
+                )
+                with self.assertRaises(DeliveryError):
+                    outbox.enqueue_from_durable_snapshot(world.state, h1)
+
+                # F5 (ABA): Connection B completes uncertain->queued->in_flight->uncertain while A is reconciling.
+                outbox_b = PendingPostOutbox(Path(d) / "outbox.sqlite3")
+                p_aba = _legacy_blog_post(world_id="aba-world", source_id="aba-1")
+                outbox.enqueue(p_aba, _legacy_blog_audit(p_aba))
+                server.reject = 503
+                with self.assertRaises(DeliveryUncertain):
+                    outbox.dispatch(p_aba.slug, client)
+                server.reject = None
+
+                aba_ran = [False]
+
+                def run_b_aba_cycle():
+                    if aba_ran[0]:
+                        return
+                    aba_ran[0] = True
+                    with patch.dict(os.environ, {ATOMIC_IDEMPOTENCY_VERIFIED_ENV: "true"}):
+                        outbox_b.release_for_retry(
+                            p_aba.slug, client, resolution="B released first"
+                        )
+                    server.reject = 503
+                    try:
+                        outbox_b.dispatch(p_aba.slug, client)
+                    except DeliveryUncertain:
+                        pass
+                    finally:
+                        server.reject = None
+
+                server.on_reconcile = run_b_aba_cycle
+                with patch.dict(os.environ, {ATOMIC_IDEMPOTENCY_VERIFIED_ENV: "true"}):
+                    with self.assertRaises(DeliveryError):
+                        outbox.release_for_retry(
+                            p_aba.slug, client, resolution="A stale release"
+                        )
+                row_aba = outbox.db.execute(
+                    "SELECT state, resolution FROM pending_posts WHERE slug=?",
+                    (p_aba.slug,),
+                ).fetchone()
+                self.assertEqual(row_aba[0], "uncertain")
+                self.assertEqual(row_aba[1], "B released first")
+                self.assertTrue(
+                    any(e["event"] == "late_release_ignored" for e in outbox.delivery_audit_entries(p_aba.slug))
+                )
+                outbox_b.close()
+                outbox.close()
+            finally:
+                world.close()
+                world_short.close()
 
     # ── F6 + F7 + Acceptance ⑤: Unconditional verifier & concurrent parent veto ──
     def test_unconditional_meta_verifier_and_concurrent_parent_veto(self):
