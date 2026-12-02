@@ -945,6 +945,14 @@ class PendingPostOutbox:
         for rej_seq, rej_digest in rejected:
             if handle.event_count < rej_seq:
                 continue
+            # Never let a legacy/pre-migration pure clock-tick entry block a valid fork.
+            if (
+                events is not None
+                and len(events) >= rej_seq
+                and getattr(events[rej_seq - 1], "type", None)
+                is EventType.WORLD_TIME_ADVANCED
+            ):
+                continue
             if handle.event_count == rej_seq:
                 if handle.prefix_digest == rej_digest:
                     raise DeliveryError("检测到已被回滚废弃的旧时间线快照，禁止重新入队或投递")
