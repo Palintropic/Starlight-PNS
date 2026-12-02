@@ -929,6 +929,131 @@ class World3PicshareS3Tests(unittest.TestCase):
                 world.close()
                 world_short.close()
 
+    # ── R3 Regressions: intermediate rolled-back prefix rejected, resume requires events, same-epoch advance doesn't false-diverge ──
+    def test_r3_intermediate_rollback_prefix_and_same_epoch_release(self):
+        server = _S3FakeWordPress(atomic_idempotency=True)
+        client = WordPressPendingPosts(
+            "http://127.0.0.1:8090", "pns_bot", "secret", opener=server
+        )
+        with tempfile.TemporaryDirectory() as d:
+            _, _, world = _build_real_picshare_world(Path(d) / "w")
+            _, _, world_base = _build_real_picshare_world(Path(d) / "w_base")
+            try:
+                # Checkpoint 1 (base), then 3 (post 1), then 5 (post 2).
+                h_base = world_base.durable_snapshot_handle()
+                ev_base = world_base.state.events.events()
+
+                _commit_picshare_action(
+                    world,
+                    seq=1,
+                    character_id="mizuki",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_mizuki_main",
+                    text="mid-post-1",
+                    minutes=5,
+                )
+                world.checkpoint("mid-3")
+                h_mid = world.durable_snapshot_handle()
+                ev_mid = list(world.state.events.events())
+
+                _commit_picshare_action(
+                    world,
+                    seq=2,
+                    character_id="mizuki",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_mizuki_main",
+                    text="end-post-2",
+                    minutes=200,
+                )
+                world.checkpoint("end-5")
+                h_end = world.durable_snapshot_handle()
+                ev_end = list(world.state.events.events())
+
+                outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
+                outbox.sync_durable_handle(h_end, events=ev_end)
+
+                # Roll back from 5 to base (1).
+                with self.assertRaises(DeliveryError):
+                    outbox.sync_durable_handle(h_base, events=ev_base)
+
+                # resume_after_divergence without events MUST fail (F3).
+                with self.assertRaises(DeliveryError):
+                    outbox.resume_after_divergence(
+                        "yoake-mae", resolution="missing events", handle=h_end
+                    )
+
+                # Resume properly at h_base with ev_base.
+                outbox.resume_after_divergence(
+                    "yoake-mae",
+                    resolution="resumed at base",
+                    handle=h_base,
+                    events=ev_base,
+                )
+                # Intermediate rolled-back snapshot h_mid MUST be rejected!
+                with self.assertRaises(DeliveryError):
+                    outbox.sync_durable_handle(h_mid, events=ev_mid)
+
+                # Same-epoch advance during release_for_retry MUST NOT falsely trigger history_diverged (F5).
+                _commit_picshare_action(
+                    world_base,
+                    seq=1,
+                    character_id="mizuki",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_mizuki_main",
+                    text="epoch1-post-1",
+                    minutes=5,
+                )
+                world_base.checkpoint("e1-p1")
+                h_e1_1 = world_base.durable_snapshot_handle()
+                ev_e1_1 = list(world_base.state.events.events())
+                slug_e1 = outbox.enqueue_from_durable_world(world_base)[0]
+
+                server.reject = 503
+                with self.assertRaises(DeliveryUncertain):
+                    outbox.dispatch(slug_e1, client, handle=h_e1_1, events=ev_e1_1)
+                server.reject = None
+
+                # While A is reconciling in release_for_retry with h_e1_1, B appends a new event in same epoch 1!
+                advanced = [False]
+
+                def advance_same_epoch():
+                    if advanced[0]:
+                        return
+                    advanced[0] = True
+                    _commit_picshare_action(
+                        world_base,
+                        seq=2,
+                        character_id="mizuki",
+                        action_id=ActionId.PICSHARE_POST,
+                        target_id="acct_mizuki_main",
+                        text="epoch1-post-2",
+                        minutes=200,
+                    )
+                    world_base.checkpoint("e1-p2")
+                    outbox.sync_durable_handle(
+                        world_base.durable_snapshot_handle(),
+                        events=world_base.state.events.events(),
+                    )
+
+                server.on_reconcile = advance_same_epoch
+                with patch.dict(os.environ, {ATOMIC_IDEMPOTENCY_VERIFIED_ENV: "true"}):
+                    self.assertIsNone(
+                        outbox.release_for_retry(
+                            slug_e1,
+                            client,
+                            resolution="same-epoch advance ok",
+                            handle=h_e1_1,
+                            events=ev_e1_1,
+                        )
+                    )
+                meta = outbox.get_world_meta("yoake-mae")
+                self.assertEqual(meta["active_timeline_epoch"], 1)
+                self.assertIsNone(meta["outbox_paused"])
+                outbox.close()
+            finally:
+                world.close()
+                world_base.close()
+
     # ── F6 + F7 + Acceptance ⑤: Unconditional verifier & concurrent parent veto ──
     def test_unconditional_meta_verifier_and_concurrent_parent_veto(self):
         server = _S3FakeWordPress()

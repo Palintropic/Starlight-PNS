@@ -659,6 +659,14 @@ class PendingPostOutbox:
                 "PRIMARY KEY (world_id, prefix_seq, prefix_digest))"
             )
             self.db.execute(
+                "CREATE TABLE IF NOT EXISTS epoch_prefixes ("
+                "world_id TEXT NOT NULL, "
+                "timeline_epoch INTEGER NOT NULL, "
+                "prefix_seq INTEGER NOT NULL, "
+                "prefix_digest TEXT NOT NULL, "
+                "PRIMARY KEY (world_id, timeline_epoch, prefix_seq))"
+            )
+            self.db.execute(
                 "CREATE TABLE IF NOT EXISTS delivery_audit_log ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, "
                 "recorded_at REAL NOT NULL, "
@@ -758,10 +766,55 @@ class PendingPostOutbox:
         ):
             raise DeliveryError("快照未满足 durable=True 且 directory_synced=True，禁止出站")
 
+    def _record_epoch_prefixes_locked(
+        self,
+        world_id: str,
+        epoch: int,
+        from_seq: int,
+        to_seq: int,
+        events: Optional[Sequence],
+        final_digest: str,
+    ) -> None:
+        """Persist every witnessed prefix digest in (from_seq..to_seq] so rollback rejects intermediate snapshots (F3)."""
+        if to_seq <= 0:
+            return
+        if events is not None and len(events) >= to_seq:
+            start = max(1, from_seq + 1)
+            for seq in range(start, to_seq + 1):
+                ev = events[seq - 1]
+                ev_type = getattr(ev, "type", None)
+                # Always record the checkpoint anchor itself and every intermediate non-tick
+                # state/content event prefix (so deterministic clock ticks after rollback
+                # do not falsely collide with a new epoch's forked timeline).
+                if seq != to_seq and ev_type is EventType.WORLD_TIME_ADVANCED:
+                    continue
+                digest = (
+                    final_digest
+                    if seq == to_seq
+                    else compute_event_prefix_digest(events, seq)
+                )
+                self.db.execute(
+                    "INSERT OR REPLACE INTO epoch_prefixes(world_id, timeline_epoch, prefix_seq, prefix_digest) "
+                    "VALUES(?, ?, ?, ?)",
+                    (world_id, epoch, seq, digest),
+                )
+        elif final_digest:
+            self.db.execute(
+                "INSERT OR REPLACE INTO epoch_prefixes(world_id, timeline_epoch, prefix_seq, prefix_digest) "
+                "VALUES(?, ?, ?, ?)",
+                (world_id, epoch, to_seq, final_digest),
+            )
+
     def _trigger_divergence_locked(
-        self, world_id: str, reason: str, *, now: Optional[float] = None
+        self,
+        world_id: str,
+        reason: str,
+        *,
+        now: Optional[float] = None,
+        rollback_to_seq: Optional[int] = None,
+        new_events: Optional[Sequence] = None,
     ) -> int:
-        """Increment active_timeline_epoch, pause outbox, record rejected prefix, and supersede old rows."""
+        """Increment active_timeline_epoch, pause outbox, record rejected prefixes, and supersede old rows."""
         row = self.db.execute(
             "SELECT active_timeline_epoch, prefix_seq, prefix_digest FROM outbox_meta WHERE world_id=?",
             (world_id,),
@@ -775,6 +828,31 @@ class PendingPostOutbox:
                 "VALUES(?, ?, ?)",
                 (world_id, old_seq, old_digest),
             )
+        # Reject all intermediate prefixes from old_epoch beyond rollback_to_seq (or diverging from new_events).
+        prior_rows = self.db.execute(
+            "SELECT prefix_seq, prefix_digest FROM epoch_prefixes "
+            "WHERE world_id=? AND timeline_epoch <= ?",
+            (world_id, old_epoch),
+        ).fetchall()
+        for seq, digest in prior_rows:
+            if rollback_to_seq is not None and seq > rollback_to_seq:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO rejected_prefixes(world_id, prefix_seq, prefix_digest) "
+                    "VALUES(?, ?, ?)",
+                    (world_id, seq, digest),
+                )
+            elif (
+                rollback_to_seq is not None
+                and new_events is not None
+                and seq <= rollback_to_seq
+                and len(new_events) >= seq
+                and compute_event_prefix_digest(new_events, seq) != digest
+            ):
+                self.db.execute(
+                    "INSERT OR IGNORE INTO rejected_prefixes(world_id, prefix_seq, prefix_digest) "
+                    "VALUES(?, ?, ?)",
+                    (world_id, seq, digest),
+                )
         new_epoch = old_epoch + 1
         self.db.execute(
             "UPDATE outbox_meta SET active_timeline_epoch=?, outbox_paused='history_diverged' "
@@ -896,6 +974,9 @@ class PendingPostOutbox:
                 ") VALUES(?, 0, ?, ?, NULL, 0)",
                 (world_id, handle.event_count, handle.prefix_digest),
             )
+            self._record_epoch_prefixes_locked(
+                world_id, 0, 0, handle.event_count, events, handle.prefix_digest
+            )
             return 0, None
         active_epoch, prefix_seq, prefix_digest, outbox_paused, restoring = row
         if restoring:
@@ -907,6 +988,8 @@ class PendingPostOutbox:
             self._trigger_divergence_locked(
                 world_id,
                 f"event_count regressed ({handle.event_count} < {prefix_seq})",
+                rollback_to_seq=handle.event_count,
+                new_events=events,
             )
             return active_epoch, "history_diverged"
         if prefix_seq > 0 and prefix_digest:
@@ -915,6 +998,8 @@ class PendingPostOutbox:
                     self._trigger_divergence_locked(
                         world_id,
                         f"prefix_digest mismatch at seq={prefix_seq}",
+                        rollback_to_seq=handle.event_count,
+                        new_events=events,
                     )
                     return active_epoch, "history_diverged"
             else:
@@ -923,12 +1008,22 @@ class PendingPostOutbox:
                     self._trigger_divergence_locked(
                         world_id,
                         f"prefix_digest diverged at seq={prefix_seq}",
+                        rollback_to_seq=handle.event_count,
+                        new_events=events,
                     )
                     return active_epoch, "history_diverged"
         if allow_advance and handle.event_count >= prefix_seq:
             self.db.execute(
                 "UPDATE outbox_meta SET prefix_seq=?, prefix_digest=? WHERE world_id=?",
                 (handle.event_count, handle.prefix_digest, world_id),
+            )
+            self._record_epoch_prefixes_locked(
+                world_id,
+                active_epoch,
+                prefix_seq,
+                handle.event_count,
+                events,
+                handle.prefix_digest,
             )
         return active_epoch, None
 
@@ -959,12 +1054,18 @@ class PendingPostOutbox:
         self._require_durable_handle(handle)
         if handle.world_id != world_id:
             raise SubmissionError("耐久句柄 world_id 不匹配")
-        if events is not None:
+        # F3: always require full event sequence for non-empty handle to reject superseded prefixes.
+        if handle.event_count > 0:
+            if events is None:
+                raise DeliveryError("解冻分叉暂停必须提供完整事件序列以核验未包含废弃前缀")
             if len(events) < handle.event_count or (
                 compute_event_prefix_digest(events, handle.event_count)
                 != handle.prefix_digest
             ):
                 raise DeliveryError("解冻耐久句柄 prefix_digest 与事件序列不匹配")
+        elif events is not None:
+            if compute_event_prefix_digest(events, 0) != handle.prefix_digest:
+                raise DeliveryError("解冻空前缀耐久句柄 prefix_digest 不匹配")
         with self._write_tx():
             row = self.db.execute(
                 "SELECT active_timeline_epoch, outbox_paused, restoring "
@@ -979,10 +1080,35 @@ class PendingPostOutbox:
             if not outbox_paused:
                 raise SubmissionError("出站队列当前未处于暂停状态")
             self._reject_if_superseded_prefix_locked(world_id, handle, events)
+            # Also reject any prior-epoch witnessed prefixes beyond this resume anchor or diverging from it.
+            prior_rows = self.db.execute(
+                "SELECT prefix_seq, prefix_digest FROM epoch_prefixes "
+                "WHERE world_id=? AND timeline_epoch < ?",
+                (world_id, active_epoch),
+            ).fetchall()
+            for seq, digest in prior_rows:
+                if seq > handle.event_count or (
+                    events is not None
+                    and len(events) >= seq
+                    and compute_event_prefix_digest(events, seq) != digest
+                ):
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO rejected_prefixes(world_id, prefix_seq, prefix_digest) "
+                        "VALUES(?, ?, ?)",
+                        (world_id, seq, digest),
+                    )
             self.db.execute(
                 "UPDATE outbox_meta SET outbox_paused=NULL, prefix_seq=?, prefix_digest=? "
                 "WHERE world_id=?",
                 (handle.event_count, handle.prefix_digest, world_id),
+            )
+            self._record_epoch_prefixes_locked(
+                world_id,
+                active_epoch,
+                0,
+                handle.event_count,
+                events,
+                handle.prefix_digest,
             )
             self._log_audit_locked(
                 f"world:{world_id}",
@@ -1814,7 +1940,9 @@ class PendingPostOutbox:
                             f"release_for_retry trash wp_post_id={found.wp_post_id} attempt_version={row_attempt_version}",
                             now=commit_ts,
                         )
-                    outcome_err = "投稿在 WordPress 已被移入回收站（vetoed_in_wp）"
+                        outcome_err = "投稿纪元、状态或尝试版本已变更，晚到回收站对账回执仅落审计表"
+                    else:
+                        outcome_err = "投稿在 WordPress 已被移入回收站（vetoed_in_wp）"
                 else:
                     updated = self.db.execute(
                         "UPDATE pending_posts SET state='sent', wp_post_id=?, resolution=?, "
@@ -1858,14 +1986,21 @@ class PendingPostOutbox:
         release_err = None
         with self._write_tx():
             commit_ts = float(now_fn())
-            if requires_gate:
-                active_epoch2, paused_p2 = self._verify_and_sync_prefix_locked(
-                    handle, events=events, allow_advance=False
+            # F5: check that the gate/epoch is still active (do NOT re-run prefix regression
+            # against A's pre-I/O handle, since another worker may legitimately advance prefix_seq
+            # within the same epoch while A was reconciling!).
+            if not self._gate_still_active_locked(
+                target_world_id, row_epoch, requires_gate
+            ):
+                self._log_audit_locked(
+                    slug,
+                    row_epoch,
+                    None,
+                    "late_release_ignored",
+                    f"gate inactive attempt_version={row_attempt_version}",
+                    now=commit_ts,
                 )
-                if paused_p2:
-                    release_err = f"世界事件历史发生回滚分叉，出站已自动暂停（{paused_p2}）"
-                elif row_epoch != active_epoch2:
-                    release_err = "投稿纪元已变更，禁止解除重试"
+                release_err = "投稿纪元或恢复状态已变更，晚到解除重试仅落审计表"
             if release_err is None:
                 updated = self.db.execute(
                     "UPDATE pending_posts SET state='queued', resolution=?, attempt_version=attempt_version+1 "
