@@ -1102,9 +1102,15 @@ class World3PicshareS3Tests(unittest.TestCase):
                 outbox.sync_durable_handle(h_tick2, events=ev_tick2)
                 outbox.sync_durable_handle(h_post_b, events=ev_post_b)
 
-                # Simulate upgraded DB (F3a): wipe epoch_prefixes, then re-sync same anchor h_post_b.
+                # Simulate upgraded DB (F3a + F3b): inject a stale pure-tick row at seq=2
+                # (as cf01df9 would have written) while removing post_a, then re-sync same anchor h_post_b.
                 with outbox._write_tx():
                     outbox.db.execute("DELETE FROM epoch_prefixes")
+                    outbox.db.execute(
+                        "INSERT INTO epoch_prefixes(world_id, timeline_epoch, prefix_seq, prefix_digest) "
+                        "VALUES(?, 0, ?, ?)",
+                        ("yoake-mae", h_tick2.event_count, h_tick2.prefix_digest),
+                    )
                 outbox.sync_durable_handle(h_post_b, events=ev_post_b)
 
                 # Rollback to base (1) and resume.
@@ -1132,6 +1138,40 @@ class World3PicshareS3Tests(unittest.TestCase):
                 world_fork.checkpoint("new-fork-post")
                 slugs = outbox.enqueue_from_durable_world(world_fork)
                 self.assertEqual(len(slugs), 1)
+
+                # F3b fallback: 0 -> 1(tick) -> 0 -> resume -> 1(tick) MUST succeed!
+                tick_ev = Event(
+                    event_id="tick:only:1",
+                    type=EventType.WORLD_TIME_ADVANCED,
+                    occurred_at=datetime(2026, 12, 2, 12, 5),
+                    actor_id=None,
+                    scope=EventScope.PUBLIC,
+                    payload={"minutes": 5},
+                )
+                h0 = DurableSnapshotHandle(
+                    world_id="tick-world",
+                    session_id="s-tick",
+                    revision=1,
+                    event_count=0,
+                    prefix_digest=compute_event_prefix_digest([], 0),
+                    saved_at="2026-12-02T12:00:00",
+                )
+                h1_tick = DurableSnapshotHandle(
+                    world_id="tick-world",
+                    session_id="s-tick",
+                    revision=2,
+                    event_count=1,
+                    prefix_digest=compute_event_prefix_digest([tick_ev], 1),
+                    saved_at="2026-12-02T12:05:00",
+                )
+                outbox.sync_durable_handle(h0, events=[])
+                outbox.sync_durable_handle(h1_tick, events=[tick_ev])
+                with self.assertRaises(DeliveryError):
+                    outbox.sync_durable_handle(h0, events=[])
+                outbox.resume_after_divergence(
+                    "tick-world", resolution="tick rollback ok", handle=h0, events=[]
+                )
+                outbox.sync_durable_handle(h1_tick, events=[tick_ev])
                 outbox.close()
             finally:
                 world.close()

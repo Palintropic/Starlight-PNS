@@ -649,8 +649,16 @@ class PendingPostOutbox:
                 "prefix_seq INTEGER NOT NULL DEFAULT 0, "
                 "prefix_digest TEXT NOT NULL DEFAULT '', "
                 "outbox_paused TEXT, "
-                "restoring INTEGER NOT NULL DEFAULT 0)"
+                "restoring INTEGER NOT NULL DEFAULT 0, "
+                "prefixes_tracked INTEGER NOT NULL DEFAULT 0)"
             )
+            meta_columns = {
+                row[1] for row in self.db.execute("PRAGMA table_info(outbox_meta)")
+            }
+            if "prefixes_tracked" not in meta_columns:
+                self.db.execute(
+                    "ALTER TABLE outbox_meta ADD COLUMN prefixes_tracked INTEGER NOT NULL DEFAULT 0"
+                )
             self.db.execute(
                 "CREATE TABLE IF NOT EXISTS rejected_prefixes ("
                 "world_id TEXT NOT NULL, "
@@ -775,24 +783,24 @@ class PendingPostOutbox:
         events: Optional[Sequence],
         final_digest: str,
     ) -> None:
-        """Persist every witnessed non-tick prefix digest in (from_seq..to_seq] (with upgrade backfill)."""
+        """Persist every witnessed non-tick prefix digest in [1..to_seq], scrubbing stale pure-tick rows."""
         if to_seq <= 0:
+            self.db.execute(
+                "UPDATE outbox_meta SET prefixes_tracked=1 WHERE world_id=?",
+                (world_id,),
+            )
             return
         if events is not None and len(events) >= to_seq:
-            existing_count = self.db.execute(
-                "SELECT COUNT(*) FROM epoch_prefixes WHERE world_id=? AND timeline_epoch=?",
-                (world_id, epoch),
-            ).fetchone()[0]
-            # Upgrade backfill (F3a): if epoch_prefixes is empty for this epoch (e.g. upgraded DB),
-            # backfill from seq=1 through to_seq even when from_seq == to_seq.
-            start = 1 if existing_count == 0 else max(1, from_seq + 1)
-            for seq in range(start, to_seq + 1):
+            for seq in range(1, to_seq + 1):
                 ev = events[seq - 1]
                 ev_type = getattr(ev, "type", None)
-                # F3b: never record a prefix ending at a pure deterministic clock tick
-                # (WORLD_TIME_ADVANCED), so replaying the same clock tick on a forked
-                # timeline after rollback never falsely blocks legitimate new posts.
+                # F3b: never retain a prefix ending at a pure deterministic clock tick
+                # (WORLD_TIME_ADVANCED), scrubbing any stale tick rows from upgraded DBs.
                 if ev_type is EventType.WORLD_TIME_ADVANCED:
+                    self.db.execute(
+                        "DELETE FROM epoch_prefixes WHERE world_id=? AND timeline_epoch=? AND prefix_seq=?",
+                        (world_id, epoch, seq),
+                    )
                     continue
                 digest = (
                     final_digest
@@ -804,6 +812,10 @@ class PendingPostOutbox:
                     "VALUES(?, ?, ?, ?)",
                     (world_id, epoch, seq, digest),
                 )
+            self.db.execute(
+                "UPDATE outbox_meta SET prefixes_tracked=1 WHERE world_id=?",
+                (world_id,),
+            )
         elif final_digest:
             self.db.execute(
                 "INSERT OR REPLACE INTO epoch_prefixes(world_id, timeline_epoch, prefix_seq, prefix_digest) "
@@ -822,12 +834,14 @@ class PendingPostOutbox:
     ) -> int:
         """Increment active_timeline_epoch, pause outbox, record rejected prefixes, and supersede old rows."""
         row = self.db.execute(
-            "SELECT active_timeline_epoch, prefix_seq, prefix_digest FROM outbox_meta WHERE world_id=?",
+            "SELECT active_timeline_epoch, prefix_seq, prefix_digest, prefixes_tracked "
+            "FROM outbox_meta WHERE world_id=?",
             (world_id,),
         ).fetchone()
         old_epoch = row[0] if row is not None else 0
         old_seq = row[1] if row is not None else 0
         old_digest = row[2] if row is not None else ""
+        prefixes_tracked = bool(row[3]) if row is not None else False
         # Reject all non-tick prefixes from old_epoch beyond rollback_to_seq (or diverging from new_events).
         prior_rows = self.db.execute(
             "SELECT prefix_seq, prefix_digest FROM epoch_prefixes "
@@ -856,8 +870,8 @@ class PendingPostOutbox:
                     (world_id, seq, digest),
                 )
                 inserted_any = True
-        # Fallback for legacy DBs where epoch_prefixes had no rows yet before rollback.
-        if not inserted_any and not prior_rows and old_seq > 0 and old_digest:
+        # Fallback ONLY for legacy DBs where prefixes were never tracked (prefixes_tracked == 0).
+        if not inserted_any and not prior_rows and not prefixes_tracked and old_seq > 0 and old_digest:
             self.db.execute(
                 "INSERT OR IGNORE INTO rejected_prefixes(world_id, prefix_seq, prefix_digest) "
                 "VALUES(?, ?, ?)",
