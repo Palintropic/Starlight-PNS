@@ -675,6 +675,10 @@ class PendingPostOutbox:
                 "PRIMARY KEY (world_id, timeline_epoch, prefix_seq))"
             )
             self.db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_epoch_prefixes_lookup "
+                "ON epoch_prefixes(world_id, prefix_seq, prefix_digest, timeline_epoch)"
+            )
+            self.db.execute(
                 "CREATE TABLE IF NOT EXISTS delivery_audit_log ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, "
                 "recorded_at REAL NOT NULL, "
@@ -792,16 +796,17 @@ class PendingPostOutbox:
             "SELECT prefixes_tracked FROM outbox_meta WHERE world_id=?",
             (world_id,),
         ).fetchone()
-        already_tracked = bool(row[0]) if row is not None else False
+        # Version 2 marks cross-epoch stale-tick scrub complete (upgrades from v0 and v1).
+        already_tracked = (row[0] >= 2) if row is not None else False
         if to_seq <= 0:
             if not already_tracked:
                 self.db.execute(
-                    "UPDATE outbox_meta SET prefixes_tracked=1 WHERE world_id=?",
+                    "UPDATE outbox_meta SET prefixes_tracked=2 WHERE world_id=?",
                     (world_id,),
                 )
             return
         if events is not None and len(events) >= to_seq:
-            # Fast path: already tracked and no new events to record.
+            # Fast path: already tracked (v2) and no new events to record.
             if already_tracked and from_seq >= to_seq:
                 return
             start = 1 if not already_tracked else max(1, from_seq + 1)
@@ -820,13 +825,14 @@ class PendingPostOutbox:
                 ev_type = getattr(ev, "type", None)
                 digest = final_digest if seq == to_seq else hasher.hexdigest()
                 if ev_type is EventType.WORLD_TIME_ADVANCED:
-                    # F3b: scrub any stale pure-tick row with this exact (seq, digest)
-                    # across current and prior epochs from upgraded DBs.
-                    self.db.execute(
-                        "DELETE FROM epoch_prefixes "
-                        "WHERE world_id=? AND timeline_epoch <= ? AND prefix_seq=? AND prefix_digest=?",
-                        (world_id, epoch, seq, digest),
-                    )
+                    # F3b: during one-time v2 backfill/migration, scrub stale pure-tick rows
+                    # across current and prior epochs using idx_epoch_prefixes_lookup.
+                    if not already_tracked:
+                        self.db.execute(
+                            "DELETE FROM epoch_prefixes "
+                            "WHERE world_id=? AND prefix_seq=? AND prefix_digest=? AND timeline_epoch <= ?",
+                            (world_id, seq, digest, epoch),
+                        )
                     continue
                 self.db.execute(
                     "INSERT OR REPLACE INTO epoch_prefixes(world_id, timeline_epoch, prefix_seq, prefix_digest) "
@@ -835,7 +841,7 @@ class PendingPostOutbox:
                 )
             if not already_tracked:
                 self.db.execute(
-                    "UPDATE outbox_meta SET prefixes_tracked=1 WHERE world_id=?",
+                    "UPDATE outbox_meta SET prefixes_tracked=2 WHERE world_id=?",
                     (world_id,),
                 )
         elif final_digest:
