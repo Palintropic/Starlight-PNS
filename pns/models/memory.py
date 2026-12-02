@@ -33,7 +33,34 @@ from pns.models.observation import DEPARTED_PERCEIVED_TYPE, Observation
 #   1 → 2  摘要不再原样保留短台词（改为"结构描述 + 有上限的片段"），并且
 #          恢复时要重判类别资格与显著度。版本 1 只在本分支存在过、从未发布，
 #          没有需要迁移的真实存档，所以它直接被拒绝而不是就地升级。
-MEMORY_ARCHIVE_VERSION = 2
+#   2 → 3  WORLD-3 S2：显式存储 Article V 三维度（origin / transformation /
+#          epistemic_status）与只追加更正指针 corrects_memory_id，并支持
+#          picshare.browsed 传闻记忆；旧 v2 存档向下兼容，缺省按亲历/摘要/已核实解释。
+MEMORY_ARCHIVE_VERSION = 3
+READABLE_MEMORY_ARCHIVE_VERSIONS = frozenset({2, 3})
+
+
+class MemoryOrigin(str, Enum):
+    """Article V 记忆来源维度：亲身经历 vs 传闻/转述。"""
+
+    DIRECT_EXPERIENCE = "direct_experience"
+    REPORTED = "reported"
+
+
+class MemoryTransformation(str, Enum):
+    """Article V 记忆转换维度：观察节选 vs 结构化摘要。"""
+
+    OBSERVED_EXCERPT = "observed_excerpt"
+    SUMMARIZED = "summarized"
+
+
+class EpistemicStatus(str, Enum):
+    """Article V 认知地位维度：未经证实 / 已印证 / 已更正 / 已被取代。"""
+
+    UNVERIFIED = "unverified"
+    CORROBORATED = "corroborated"
+    CORRECTED = "corrected"
+    SUPERSEDED = "superseded"
 
 # 字面片段的硬上限。它们是**模型层常量**而不是预算字段：存档恢复时要用同一
 # 条规则重新推导内容来核对，两处用不同的上限就会把一份好存档判成损坏的。
@@ -188,6 +215,55 @@ def _where(perceived: Mapping) -> Dict:
     return where
 
 
+def _picshare_primary_rumor(perceived: Mapping) -> Optional[Dict[str, str]]:
+    """从 picshare.browsed 观察里提取第一条可记录的公开传闻项（零 actor_id、零实名）。"""
+    if perceived.get("type") != "picshare.browsed":
+        return None
+    for post in perceived.get("seen_posts") or ():
+        if isinstance(post, Mapping):
+            return {
+                "post_id": str(post.get("post_id") or ""),
+                "account_id": str(post.get("account_id") or ""),
+                "display_handle": str(
+                    post.get("display_handle") or post.get("account_id") or "某账号"
+                ),
+                "text": str(post.get("text") or ""),
+            }
+    for upd in perceived.get("own_updates") or ():
+        if not isinstance(upd, Mapping):
+            continue
+        for reply in upd.get("new_replies") or ():
+            if isinstance(reply, Mapping):
+                return {
+                    "post_id": str(reply.get("post_id") or ""),
+                    "account_id": str(reply.get("account_id") or ""),
+                    "display_handle": str(
+                        reply.get("display_handle") or reply.get("account_id") or "某账号"
+                    ),
+                    "text": str(reply.get("text") or ""),
+                }
+    return None
+
+
+def derived_memory_dimensions(
+    observation: Observation,
+) -> Tuple[MemoryOrigin, MemoryTransformation, EpistemicStatus]:
+    """从观察确定性推导 Article V 三维度（构造与恢复校验共用）。"""
+    if not isinstance(observation, Observation):
+        raise MemoryError("推导记忆三维度需要一条 Observation")
+    if observation.perceived.get("type") == "picshare.browsed":
+        return (
+            MemoryOrigin.REPORTED,
+            MemoryTransformation.OBSERVED_EXCERPT,
+            EpistemicStatus.UNVERIFIED,
+        )
+    return (
+        MemoryOrigin.DIRECT_EXPERIENCE,
+        MemoryTransformation.SUMMARIZED,
+        EpistemicStatus.CORROBORATED,
+    )
+
+
 def describe_observation(observation: Observation) -> str:
     """一条观察在记忆里的摘要。确定性，不调用任何模型。
 
@@ -201,6 +277,14 @@ def describe_observation(observation: Observation) -> str:
     location = perceived.get("location_id")
     if kind in _UTTERANCE_TYPES:
         return _said_phrase(perceived.get("text"))
+    if kind == "picshare.browsed":
+        rumor = _picshare_primary_rumor(perceived)
+        if rumor is not None:
+            frag = memory_fragment(rumor["text"])
+            if frag:
+                return f"发了动态：「{frag}」"
+            return "发了一条动态"
+        return "刷了 Picshare"
     if kind == "presence.joined_channel":
         return f"进入了频道 {channel}" if channel else "上线了"
     if kind == "presence.left_channel":
@@ -254,6 +338,22 @@ def memory_content(memory_class, observation: Observation) -> Dict:
     is_self = observation.reason is ExposureReason.SELF_ACTION
     summary = describe_observation(observation)
     where = _where(perceived)
+
+    if perceived.get("type") == "picshare.browsed":
+        rumor = _picshare_primary_rumor(perceived)
+        if rumor is None:
+            raise MemoryError("这条 picshare.browsed 观察没有可编码的动态内容")
+        if memory_class in (MemoryClass.WORKING, MemoryClass.EPISODIC):
+            # 匿名隔离：只记录公开 display_handle / account_id / post_id / 摘要，
+            # 绝不反查 actor_id 或 social_account_grants 还原真名。
+            return {
+                "kind": "picshare_rumor",
+                "display_handle": rumor["display_handle"],
+                "account_id": rumor["account_id"],
+                "post_id": rumor["post_id"],
+                "summary": summary,
+            }
+        raise MemoryError(f"picshare.browsed 不支持编码为 {memory_class.value}")
 
     if memory_class is MemoryClass.WORKING:
         content = {"kind": "trace", "about": actor, "summary": summary}
@@ -412,6 +512,7 @@ ENCODABLE_TYPES = (
     "presence.left_channel",
     "character.location_changed",
     DEPARTED_PERCEIVED_TYPE,
+    "picshare.browsed",
 )
 
 
@@ -443,6 +544,15 @@ def read_signals(observation: Observation) -> EncodingSignals:
     text = perceived.get("text")
     participants = tuple(perceived.get("participants") or ())
     is_utterance = kind in _UTTERANCE_TYPES
+    if kind == "picshare.browsed":
+        return EncodingSignals(
+            actor_id=None,
+            is_self=False,
+            is_utterance=False,
+            addressed=False,
+            has_commitment=False,
+            encodable=_picshare_primary_rumor(perceived) is not None,
+        )
     addressed = bool(
         actor
         and actor != owner
@@ -469,6 +579,8 @@ def derived_salience(observation: Observation) -> int:
     用整数是为了排序完全确定；从观察推导（而不是让编码器随便给一个数）是为了
     恢复时能重算 —— 否则把显著度改成 100 就能让一条无关的痕迹压过所有记忆。
     """
+    if observation.perceived.get("type") == "picshare.browsed":
+        return EPISODIC_THRESHOLD if _picshare_primary_rumor(observation.perceived) is not None else 0
     signals = read_signals(observation)
     score = 0
     if signals.is_self:
@@ -546,15 +658,24 @@ def eligible_classes(observation: Observation) -> Tuple[MemoryClass, ...]:
     return tuple(eligible)
 
 
-def derive_memory_id(owner_id: str, source_event_id: str, memory_class) -> str:
-    """记忆的身份：由 (拥有者, 源观察, 类别) 推导，不随机生成。
+def derive_memory_id(
+    owner_id: str,
+    source_event_id: str,
+    memory_class,
+    *,
+    corrects_memory_id: Optional[str] = None,
+) -> str:
+    """记忆的身份：由 (拥有者, 源观察, 类别[, 更正目标]) 推导，不随机生成。
 
     重复编码因此天然幂等 —— 同一条观察再编码一次算出的是同一个 ID，存储的
     唯一性约束会挡住它。存档往返之后它也还是同一个 ID（跟 ActivationDue.due_id
     同样的理由）。
     """
     memory_class = MemoryClass(memory_class)
-    return f"{owner_id}@{source_event_id}#{memory_class.value}"
+    base = f"{owner_id}@{source_event_id}#{memory_class.value}"
+    if corrects_memory_id is not None:
+        return f"{base}~corrects:{corrects_memory_id}"
+    return base
 
 
 @dataclass(frozen=True)
@@ -573,6 +694,12 @@ class MemoryRecord:
     content: Mapping
     salience: int = 0
     provenance: Mapping = field(default_factory=dict)
+    # Article V 三维度（WORLD-3 S2 §7.3）；旧 v2 存档缺省按亲历/摘要/已核实解释。
+    origin: MemoryOrigin = MemoryOrigin.DIRECT_EXPERIENCE
+    transformation: MemoryTransformation = MemoryTransformation.SUMMARIZED
+    epistemic_status: EpistemicStatus = EpistemicStatus.CORROBORATED
+    # Article VI 只追加更正：指向被更正的原 reported 记忆 ID；原记录保留不动。
+    corrects_memory_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         set_ = object.__setattr__
@@ -619,6 +746,26 @@ class MemoryRecord:
             "provenance",
             freeze_json_value(self.provenance, path="provenance", error=MemoryError),
         )
+        try:
+            set_(self, "origin", MemoryOrigin(self.origin))
+        except ValueError:
+            raise MemoryError(f"未知的记忆来源 origin: {self.origin!r}") from None
+        try:
+            set_(self, "transformation", MemoryTransformation(self.transformation))
+        except ValueError:
+            raise MemoryError(
+                f"未知的记忆转换维度 transformation: {self.transformation!r}"
+            ) from None
+        try:
+            set_(self, "epistemic_status", EpistemicStatus(self.epistemic_status))
+        except ValueError:
+            raise MemoryError(
+                f"未知的认知地位 epistemic_status: {self.epistemic_status!r}"
+            ) from None
+        if self.corrects_memory_id is not None and (
+            not isinstance(self.corrects_memory_id, str) or not self.corrects_memory_id
+        ):
+            raise MemoryError("corrects_memory_id 必须是非空字符串或 None")
 
     def __hash__(self) -> int:
         return hash(self.memory_id)
@@ -630,7 +777,12 @@ class MemoryRecord:
 
     @property
     def memory_id(self) -> str:
-        return derive_memory_id(self.owner_id, self.source_event_id, self.memory_class)
+        return derive_memory_id(
+            self.owner_id,
+            self.source_event_id,
+            self.memory_class,
+            corrects_memory_id=self.corrects_memory_id,
+        )
 
     @property
     def pinned(self) -> bool:
@@ -665,7 +817,7 @@ class MemoryRecord:
         return (now - self.encoded_at).total_seconds() > window * 60
 
     def to_dict(self) -> Dict:
-        return {
+        data = {
             "memory_id": self.memory_id,
             "source_observation_id": self.source_observation_id,
             "owner_id": self.owner_id,
@@ -674,22 +826,35 @@ class MemoryRecord:
             "observed_at": self.observed_at.isoformat(),
             "encoded_at": self.encoded_at.isoformat(),
             "salience": self.salience,
+            "origin": self.origin.value,
+            "transformation": self.transformation.value,
+            "epistemic_status": self.epistemic_status.value,
             "content": thaw_json_value(self.content),
             "provenance": thaw_json_value(self.provenance),
         }
+        if self.corrects_memory_id is not None:
+            data["corrects_memory_id"] = self.corrects_memory_id
+        return data
 
     @classmethod
-    def from_dict(cls, payload: Dict) -> "MemoryRecord":
+    def from_dict(cls, payload: Dict, *, require_dimensions: bool = False) -> "MemoryRecord":
         if not isinstance(payload, Mapping):
             raise MemoryError("记忆记录必须是字典")
-        for required in (
+        required_fields = (
             "owner_id",
             "memory_class",
             "source_event_id",
             "observed_at",
             "encoded_at",
             "content",
-        ):
+        )
+        if require_dimensions:
+            required_fields = required_fields + (
+                "origin",
+                "transformation",
+                "epistemic_status",
+            )
+        for required in required_fields:
             if required not in payload:
                 raise MemoryError(f"记忆记录缺少必填字段: {required}")
         record = cls(
@@ -701,6 +866,10 @@ class MemoryRecord:
             content=payload["content"],
             salience=payload.get("salience", 0),
             provenance=payload.get("provenance", {}),
+            origin=payload.get("origin", MemoryOrigin.DIRECT_EXPERIENCE),
+            transformation=payload.get("transformation", MemoryTransformation.SUMMARIZED),
+            epistemic_status=payload.get("epistemic_status", EpistemicStatus.CORROBORATED),
+            corrects_memory_id=payload.get("corrects_memory_id"),
         )
         # 存档里回显的派生身份必须跟字段推导出来的一致：对不上说明有人改了
         # 字段却留着旧 ID（或者反过来）。
@@ -771,6 +940,52 @@ def verify_memory_against_observation(
             f"{record.observed_at.isoformat()} 与源观察的 "
             f"{observation.observed_at.isoformat()} 不一致"
         )
+    if record.corrects_memory_id is not None:
+        if record.memory_class is not MemoryClass.EPISODIC:
+            raise MemoryMismatch(
+                f"更正记忆 '{record.memory_id}' 的类别必须是 episodic"
+            )
+        if not read_signals(observation).encodable:
+            raise MemoryMismatch(
+                f"更正记忆 '{record.memory_id}' 的来源观察不可编码"
+            )
+        expected_salience = derived_salience(observation)
+        if record.salience != expected_salience:
+            raise MemoryMismatch(
+                f"更正记忆 '{record.memory_id}' 的显著度 {record.salience} 与从源观察"
+                f"推导出的 {expected_salience} 不一致"
+            )
+        reason = record.provenance.get("reason")
+        if reason != observation.reason.value:
+            raise MemoryMismatch(
+                f"更正记忆 '{record.memory_id}' 记的感知通道 {reason!r} 与源观察的 "
+                f"'{observation.reason.value}' 不一致"
+            )
+        if derived_memory_dimensions(observation)[0] is not MemoryOrigin.DIRECT_EXPERIENCE:
+            raise MemoryMismatch(
+                f"更正记忆 '{record.memory_id}' 的来源观察必须是亲历（direct_experience），不能来自传闻/浏览观察"
+            )
+        if (
+            record.origin is not MemoryOrigin.DIRECT_EXPERIENCE
+            or record.transformation is not MemoryTransformation.SUMMARIZED
+            or record.epistemic_status is not EpistemicStatus.CORRECTED
+        ):
+            raise MemoryMismatch(
+                f"更正记忆 '{record.memory_id}' 必须是 direct_experience + summarized + corrected"
+            )
+        actual = thaw_json_value(record.content)
+        expected_correction = {
+            "kind": "correction",
+            "corrects_memory_id": record.corrects_memory_id,
+            "about": observation.perceived.get("actor_id"),
+            "summary": describe_observation(observation),
+        }
+        if actual != expected_correction:
+            raise MemoryMismatch(
+                f"更正记忆 '{record.memory_id}' 的内容与源观察对不上：期望 "
+                f"{expected_correction!r}，存档里是 {actual!r}"
+            )
+        return
     eligible = eligible_classes(observation)
     if record.memory_class not in eligible:
         raise MemoryMismatch(
@@ -790,6 +1005,13 @@ def verify_memory_against_observation(
         raise MemoryMismatch(
             f"记忆 '{record.memory_id}' 记的感知通道 {reason!r} 与源观察的 "
             f"'{observation.reason.value}' 不一致"
+        )
+    expected_dims = derived_memory_dimensions(observation)
+    actual_dims = (record.origin, record.transformation, record.epistemic_status)
+    if actual_dims != expected_dims:
+        raise MemoryMismatch(
+            f"记忆 '{record.memory_id}' 的三维度 {actual_dims!r} 与源观察推导出的 "
+            f"{expected_dims!r} 不一致"
         )
     try:
         expected = memory_content(record.memory_class, observation)
@@ -920,7 +1142,7 @@ class MemoryStore:
         }
 
     @classmethod
-    def from_dict(cls, payload: Dict) -> "MemoryStore":
+    def from_dict(cls, payload: Dict, *, require_dimensions: bool = False) -> "MemoryStore":
         if not isinstance(payload, Mapping):
             raise MemoryError("记忆存储必须是字典")
         entries = payload.get("records", [])
@@ -939,7 +1161,9 @@ class MemoryStore:
                 raise MemoryError(
                     f"记忆存储 sequence 不连续：第 {expected} 项收到 {sequence!r}"
                 )
-            store._append(MemoryRecord.from_dict(entry))
+            store._append(
+                MemoryRecord.from_dict(entry, require_dimensions=require_dimensions)
+            )
         return store
 
 
@@ -950,16 +1174,21 @@ __all__ = [
     "EPISODIC_THRESHOLD",
     "FRAGMENT_CHARS",
     "MEMORY_ARCHIVE_VERSION",
+    "READABLE_MEMORY_ARCHIVE_VERSIONS",
     "MIN_FRAGMENT",
     "ClassBehavior",
     "EncodingSignals",
+    "EpistemicStatus",
     "MemoryClass",
     "MemoryError",
     "MemoryMismatch",
+    "MemoryOrigin",
     "MemoryRecord",
     "MemoryStore",
+    "MemoryTransformation",
     "collapse",
     "derive_memory_id",
+    "derived_memory_dimensions",
     "derived_salience",
     "describe_observation",
     "eligible_classes",

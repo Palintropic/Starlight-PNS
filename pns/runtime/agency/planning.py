@@ -45,6 +45,7 @@ class PlanningReason(str, Enum):
     ASLEEP = "asleep"
     COMPANY = "company"
     NEW_OBSERVATION = "new_observation"
+    PICSHARE_BROWSED = "picshare_browsed"
     FIRST_COGNITION = "first_cognition"
     COOLDOWN = "cooldown"
     COOLDOWN_ELAPSED = "cooldown_elapsed"
@@ -70,6 +71,8 @@ class PlanningContext:
     # 上一次计费认知的游标之后，这个角色新感知到的、能渲染成对话行的外部观察。
     new_external_observations: int
     last_charged_at: Optional[datetime]
+    # 是否已通过单槽原子租约领取了一条未消费的非空 Picshare 浏览观察（WORLD-3 S2 §7.1）。
+    picshare_browse_wake: bool = False
 
     def to_dict(self) -> Dict:
         return {
@@ -86,6 +89,7 @@ class PlanningContext:
                 if self.last_charged_at is not None
                 else None
             ),
+            "picshare_browse_wake": self.picshare_browse_wake,
         }
 
 
@@ -96,6 +100,7 @@ def build_planning_context(
     observation_cursor: int,
     observations_since_charged: Sequence[Observation],
     last_charged_at: Optional[datetime],
+    picshare_browse_wake: bool = False,
 ) -> PlanningContext:
     """把角色作用域的 AgencyContext 转写成规划上下文。
 
@@ -132,6 +137,7 @@ def build_planning_context(
         observation_cursor=observation_cursor,
         new_external_observations=new_external,
         last_charged_at=last_charged_at,
+        picshare_browse_wake=bool(picshare_browse_wake),
     )
 
 
@@ -186,6 +192,8 @@ def plan_activation(
         return result(PlanningReason.COMPANY)
     if context.new_external_observations:
         return result(PlanningReason.NEW_OBSERVATION)
+    if context.picshare_browse_wake:
+        return result(PlanningReason.PICSHARE_BROWSED)
     if context.last_charged_at is None:
         return result(PlanningReason.FIRST_COGNITION)
     if context.at - context.last_charged_at < cooldown:

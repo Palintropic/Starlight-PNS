@@ -27,12 +27,18 @@ from typing import Dict, Optional, Sequence, Tuple
 
 from pns.models.event import AUTHORITY_EVENT_TYPES, Event
 from pns.models.memory import (
+    EpistemicStatus,
     MemoryClass,
     MemoryError,
+    MemoryOrigin,
     MemoryRecord,
     MemoryStore,
+    MemoryTransformation,
     current_fact_ids,
     derive_memory_id,
+    derived_memory_dimensions,
+    derived_salience,
+    describe_observation,
     fact_already_known,
 )
 from pns.models.observation import Observation
@@ -166,6 +172,96 @@ class MemoryEncoder:
             decisions = self.encode(state.observations.for_event(event.event_id))
         return projection, decisions
 
+    def record_correction(
+        self, observation: Observation, corrects_memory_id: str
+    ) -> EncodingDecision:
+        """Article VI 只追加更正：保留原 reported 记忆不动，追加指向它的更正记录。
+
+        全部前置校验与写入都在同一个 atomic_commit() 锁内完成，避免并发淘汰导致悬空引用。
+        """
+        if not isinstance(corrects_memory_id, str) or not corrects_memory_id:
+            raise MemoryEncoderError("corrects_memory_id 必须是非空字符串")
+        with self._state.atomic_commit():
+            self._require_observation(observation)
+            store = self.store
+            if not store.has(corrects_memory_id):
+                raise MemoryEncoderError(f"被更正的原记忆不存在: {corrects_memory_id!r}")
+            target = store.get(corrects_memory_id)
+            owner = observation.observer_id
+            if target.owner_id != owner:
+                raise MemoryEncoderError(
+                    f"不能用 '{owner}' 的观察去更正 '{target.owner_id}' 的记忆"
+                )
+            if derived_memory_dimensions(observation)[0] is not MemoryOrigin.DIRECT_EXPERIENCE:
+                raise MemoryEncoderError(
+                    "只有亲历（direct_experience）观察才能登记为更正记忆，不能用传闻/浏览观察自证更正"
+                )
+            if observation.source_event_id == target.source_event_id:
+                raise MemoryEncoderError(
+                    "不能用产生原记忆的同一条观察事件去更正该记忆本身"
+                )
+            if observation.observed_at < target.observed_at:
+                raise MemoryEncoderError(
+                    "更正观察的时间不能早于被更正原记忆的观察时间"
+                )
+            if self._source_order(owner, observation.source_event_id) <= self._source_order(
+                owner, target.source_event_id
+            ):
+                raise MemoryEncoderError(
+                    "更正观察在观察日志中的顺序必须严格晚于被更正原记忆的源观察"
+                )
+            memory_id = derive_memory_id(
+                owner,
+                observation.source_event_id,
+                MemoryClass.EPISODIC,
+                corrects_memory_id=corrects_memory_id,
+            )
+            if store.has(memory_id):
+                return EncodingDecision(
+                    observation_id=observation.observation_id,
+                    owner_id=owner,
+                    outcome=EncodingOutcome.SKIPPED_DUPLICATE,
+                    memory_class=MemoryClass.EPISODIC,
+                    detail={"memory_id": memory_id},
+                )
+            encoded_at = self.clock
+            salience = derived_salience(observation)
+            record = MemoryRecord(
+                owner_id=owner,
+                memory_class=MemoryClass.EPISODIC,
+                source_event_id=observation.source_event_id,
+                observed_at=observation.observed_at,
+                encoded_at=encoded_at,
+                content={
+                    "kind": "correction",
+                    "corrects_memory_id": corrects_memory_id,
+                    "about": observation.perceived.get("actor_id"),
+                    "summary": describe_observation(observation),
+                },
+                salience=salience,
+                origin=MemoryOrigin.DIRECT_EXPERIENCE,
+                transformation=MemoryTransformation.SUMMARIZED,
+                epistemic_status=EpistemicStatus.CORRECTED,
+                corrects_memory_id=corrects_memory_id,
+                provenance={
+                    "kind": "observation",
+                    "encoder": self._name,
+                    "reason": observation.reason.value,
+                },
+            )
+            try:
+                self._state.record_memories((record,))
+            except MemoryError as e:
+                raise MemoryEncoderError(str(e)) from e
+        return EncodingDecision(
+            observation_id=observation.observation_id,
+            owner_id=owner,
+            outcome=EncodingOutcome.ENCODED,
+            memory_class=MemoryClass.EPISODIC,
+            memory_id=memory_id,
+            detail={"salience": salience, "corrects_memory_id": corrects_memory_id},
+        )
+
     # ── 单条观察 ────────────────────────────────────────────────────────
     def _encode_one(
         self, observation: Observation, encoded_at: datetime
@@ -276,6 +372,7 @@ class MemoryEncoder:
                     },
                 )
 
+        origin, transformation, epistemic_status = derived_memory_dimensions(observation)
         record = MemoryRecord(
             owner_id=owner,
             memory_class=draft.memory_class,
@@ -284,6 +381,9 @@ class MemoryEncoder:
             encoded_at=encoded_at,
             content=draft.content,
             salience=draft.salience,
+            origin=origin,
+            transformation=transformation,
+            epistemic_status=epistemic_status,
             provenance={
                 "kind": "observation",
                 "encoder": self._name,
@@ -347,11 +447,17 @@ class MemoryEncoder:
                 return (0, 0, record.encoded_at, record.memory_id)
             return (1, score_memory(record, query), record.encoded_at, record.memory_id)
 
+        referenced_by_corrections = {
+            record.corrects_memory_id
+            for record in mine
+            if record.corrects_memory_id is not None
+        }
         candidates = [
             record
             for record in mine
             if not record.is_pinned_at(now)
             and record.source_event_id != source_event_id
+            and record.memory_id not in referenced_by_corrections
             and (
                 record.memory_class is not MemoryClass.SEMANTIC
                 or record.memory_id in superseded

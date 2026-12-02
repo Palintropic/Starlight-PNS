@@ -1386,13 +1386,16 @@ class AutonomousRuntime:
     # ── 各步骤的结局构造 ────────────────────────────────────────────────
     def _audit_request(self, plan: ProposalPlan) -> AuditRequest:
         proposal = plan.proposal
-        recent_lines = []
-        for observation in self._state.observations.for_character(
-            proposal.character_id
-        ):
-            line = observation.render_line()
-            if line is not None:
-                recent_lines.append(line)
+        if plan.grounded_evidence is not None:
+            recent_lines = list(plan.grounded_evidence.recent_lines)
+        else:
+            recent_lines = []
+            for observation in self._state.observations.for_character(
+                proposal.character_id
+            ):
+                line = observation.render_line()
+                if line is not None:
+                    recent_lines.append(line)
         actor = proposal.character_id
         location_id = self.world.location_of(actor)
         channels = tuple(self.world.channels_for(actor))
@@ -1432,6 +1435,7 @@ class AutonomousRuntime:
             recent_lines=tuple(recent_lines[-_AUDIT_RECENT_LINES:]),
             task_instructions=DIALOGUE_OUTPUT_RULES,
             situation_facts=situation_facts,
+            grounded_evidence=plan.grounded_evidence,
         )
 
     @staticmethod
@@ -1528,13 +1532,30 @@ class AutonomousRuntime:
         state = self._state
         try:
             with state.atomic_commit():
+                claimed_browse = state.claimed_browse_wake.get(due.character_id)
+                prev_consumed = state.consumed_browse_obs_index.get(due.character_id, -1)
+                browse_to_encode = ()
+                if claimed_browse is not None and claimed_browse[1] == due.due_id:
+                    claimed_idx = claimed_browse[0]
+                    all_obs = state.observations.observations()
+                    browse_to_encode = tuple(
+                        all_obs[i]
+                        for i in range(prev_consumed + 1, claimed_idx + 1)
+                        if all_obs[i].observer_id == due.character_id
+                        and all_obs[i].perceived.get("type") == "picshare.browsed"
+                    )
                 record = self._agency.commit(plan)
                 encoded = 0
+                if browse_to_encode:
+                    browse_decisions = self._memory.encode(browse_to_encode)
+                    encoded += sum(
+                        1 for decision in browse_decisions if decision.outcome.encoded
+                    )
                 if record.outcome.acted and record.event_id is not None:
                     decisions = self._memory.encode(
                         state.observations.for_event(record.event_id)
                     )
-                    encoded = sum(
+                    encoded += sum(
                         1 for decision in decisions if decision.outcome.encoded
                     )
         except AgencyEngineError:
@@ -1592,6 +1613,12 @@ class AutonomousRuntime:
             )
         try:
             with self._state.atomic_commit():
+                if not closed:
+                    # 非免费收尾的终局回退（如记忆编码耗尽重试）：只释放到期租约、
+                    # 不推进 consumed_browse_obs_index，防止未编码的浏览传闻被永久吞掉。
+                    existing = self._state.claimed_browse_wake.get(due.character_id)
+                    if existing is not None and existing[1] == due.due_id:
+                        self._state.claimed_browse_wake.pop(due.character_id, None)
                 record = self._agency.commit(minimal)
         except AgencyEngineError:
             raise

@@ -17,7 +17,14 @@
 import re
 from typing import Dict, List, Mapping, Optional, Tuple
 
-from pns.models.memory import FACT_STANCE_AWAY, MemoryClass, MemoryRecord
+from pns.models.memory import (
+    FACT_STANCE_AWAY,
+    EpistemicStatus,
+    MemoryClass,
+    MemoryOrigin,
+    MemoryRecord,
+    derive_memory_id,
+)
 from pns.runtime.memory.recall import RecallResult
 
 PROMPT_TITLE = "【想起来的事】"
@@ -130,13 +137,41 @@ def _said_display(summary: str) -> str:
     return f"说了{scale}，开头是「{fragment}」"
 
 
-def _body(record: MemoryRecord, names: _Names) -> str:
+def _body(
+    record: MemoryRecord,
+    names: _Names,
+    *,
+    corrected_ids=(),
+    corrected_source_events=(),
+) -> str:
     """一条记忆在提示词里的正文。只读内容里被显式点名的那几个键。
 
     摘要本身不带行动者（谁做的在 about / by 里），在这里拼回去。这样同一条
     观察在不同类别下的正文完全一致，渲染时能合并成一行。
     """
     content = record.content
+    if content.get("kind") == "picshare_rumor" or record.origin is MemoryOrigin.REPORTED:
+        handle = content.get("display_handle") or content.get("account_id") or "某账号"
+        summary = content.get("summary") or "发了一条动态"
+        sibling_episodic_id = derive_memory_id(
+            record.owner_id, record.source_event_id, MemoryClass.EPISODIC
+        )
+        if (
+            record.memory_id in corrected_ids
+            or sibling_episodic_id in corrected_ids
+            or record.source_event_id in corrected_source_events
+        ):
+            return f"在 Picshare 上看到 @{handle} {summary}（此说法已被后续亲历更正）"
+        return f"在 Picshare 上看到 @{handle} {summary}（只是网上看到的，没跟本人确认过）"
+    if content.get("kind") == "correction" or record.epistemic_status is EpistemicStatus.CORRECTED:
+        summary = content.get("summary") or ""
+        actor = content.get("about")
+        who = (
+            "我"
+            if actor == record.owner_id
+            else (_name(names.characters, actor) if actor else "对方")
+        )
+        return f"后来亲眼确认并更正了之前在 Picshare 上看到的说法：{who} {_said_display(_place_summary(summary, content, names))}"
     if record.memory_class is MemoryClass.SEMANTIC:
         return _fact_body(content, record.owner_id, names)
     summary = content.get("summary") or ""
@@ -186,11 +221,26 @@ def recalled_lines(
     now = result.query.now
     order: List[str] = []
     grouped: Dict[str, Dict] = {}
+    corrected_ids = frozenset(
+        scored.record.corrects_memory_id
+        for scored in result.memories
+        if scored.record.corrects_memory_id is not None
+    )
+    corrected_source_events = frozenset(
+        scored.record.source_event_id
+        for scored in result.memories
+        if scored.record.memory_id in corrected_ids
+    )
     for scored in result.memories:
         record = scored.record
         if record.source_event_id in excluded:
             continue
-        body = _body(record, tables)
+        body = _body(
+            record,
+            tables,
+            corrected_ids=corrected_ids,
+            corrected_source_events=corrected_source_events,
+        )
         if not body:
             continue
         tag = _TAGS[record.memory_class]

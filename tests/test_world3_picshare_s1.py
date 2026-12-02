@@ -135,14 +135,14 @@ def _default_accounts_spec():
         {
             "account_id": "acct_ps_01",
             "display_handle": "palette_night",
-            "identity_link": "pseudonymous",
+            "identity_link": "public_self",
             "visibility": "public",
             "unit_id": None,
         },
         {
             "account_id": "acct_ps_02",
             "display_handle": "K",
-            "identity_link": "pseudonymous",
+            "identity_link": "public_self",
             "visibility": "public",
             "unit_id": None,
         },

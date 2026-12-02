@@ -13,8 +13,10 @@
 # 另一条边界同样重要：只有被接受的结果才走到这里。生成失败、判分失败、
 # 漂移记录写盘失败的候选输出留在审计/错误历史里，永远不进世界历史。
 from dataclasses import replace
+from functools import lru_cache
 from itertools import permutations
 from typing import Dict, Optional, Set, Tuple
+import unicodedata
 
 from pns.models.channel import ChannelKind
 from pns.models.content_ledger import content_fingerprint
@@ -43,6 +45,20 @@ from pns.models.picshare import (
     format_picshare_post_id,
     strict_json_equal,
 )
+from pns.models.picshare_pack import (
+    PicshareAccountCatalog,
+    load_picshare_accounts,
+    pseudonymous_follow_forbidden,
+    pseudonymous_reply_forbidden,
+)
+
+
+@lru_cache(maxsize=1)
+def _default_picshare_catalog() -> Optional[PicshareAccountCatalog]:
+    try:
+        return load_picshare_accounts()
+    except Exception:
+        return None
 from pns.models.session import SessionState, Turn
 from pns.models.world_state import ActivityKind, Availability, WorldState
 from pns.runtime.exposure import evaluate_event_exposure, observations_for
@@ -174,7 +190,9 @@ def validate_against_world(
             world, event, check_live_registry=check_live_registry
         )
     if event.type in PICSHARE_EVENT_TYPES:
-        _validate_picshare_event(world, event)
+        _validate_picshare_event(
+            world, event, check_live_registry=check_live_registry
+        )
 
 
 # ── WORLD-2 的三种权威操作 ──────────────────────────────────────────────
@@ -390,7 +408,11 @@ def _forbidden_pseudonymous_tokens(
     历史重放期（check_live_registry=False）只用世界内不可变的 character_id，避免未来
     内容包新增别名破坏既有合法存档的确定性重放。
     """
-    tokens: Set[str] = {cid.lower() for cid in known_characters if cid}
+    tokens: Set[str] = {
+        unicodedata.normalize("NFKC", cid).strip().lower()
+        for cid in known_characters
+        if cid
+    }
     if check_live_registry:
         try:
             from pns.runtime.reload import BOUNDARY
@@ -411,12 +433,12 @@ def _forbidden_pseudonymous_tokens(
             for key in ("name", "name_jp"):
                 val = meta.get(key)
                 if isinstance(val, str) and val.strip():
-                    tokens.add(val.strip().lower())
+                    tokens.add(unicodedata.normalize("NFKC", val).strip().lower())
             aliases = meta.get("aliases") or ()
             if isinstance(aliases, (list, tuple, set)):
                 for alias in aliases:
                     if isinstance(alias, str) and alias.strip():
-                        tokens.add(alias.strip().lower())
+                        tokens.add(unicodedata.normalize("NFKC", alias).strip().lower())
     tokens.discard("k")
     return tokens
 
@@ -453,8 +475,8 @@ def _social_accounts_extension_of(
                 forbidden_tokens = _forbidden_pseudonymous_tokens(
                     known, check_live_registry=check_live_registry
                 )
-            aid_lower = account.account_id.lower()
-            handle_lower = account.display_handle.strip().lower()
+            aid_lower = unicodedata.normalize("NFKC", account.account_id).strip().lower()
+            handle_lower = unicodedata.normalize("NFKC", account.display_handle).strip().lower()
             for token in sorted(forbidden_tokens):
                 if token in aid_lower or (
                     handle_lower != "k" and token in handle_lower
@@ -488,6 +510,10 @@ def _social_accounts_extension_of(
         if added:
             new_grants[character_id] = added
 
+    after_grants = {cid: set(aids) for cid, aids in world.social_account_grants.items()}
+    for cid, aids in new_grants.items():
+        after_grants.setdefault(cid, set()).update(aids)
+
     new_follows: Dict[str, Set[str]] = {}
     for character_id in sorted(raw_follows):
         if character_id not in known:
@@ -506,6 +532,11 @@ def _social_accounts_extension_of(
                 raise EventCommitError(
                     f"'{character_id}' 已关注（或重复写了）账号 '{account_id}'：只增不改"
                 )
+            reason = pseudonymous_follow_forbidden(
+                all_accounts, after_grants, character_id, account_id
+            )
+            if reason is not None:
+                raise EventCommitError(reason)
             added_f.add(account_id)
         if added_f:
             new_follows[character_id] = added_f
@@ -516,12 +547,17 @@ def _social_accounts_extension_of(
     before_fp = social_state_fingerprint(
         world.social_accounts, world.social_account_grants, world.picshare.follows
     )
-    after_grants = {cid: set(aids) for cid, aids in world.social_account_grants.items()}
-    for cid, aids in new_grants.items():
-        after_grants.setdefault(cid, set()).update(aids)
     after_follows = {cid: set(aids) for cid, aids in world.picshare.follows.items()}
     for cid, aids in new_follows.items():
         after_follows.setdefault(cid, set()).update(aids)
+    # 双向闭环校验：无论先授予后关注还是先关注后授予，合并后都不得存在违规匿名关注。
+    for follower_id, followed_ids in after_follows.items():
+        for account_id in followed_ids:
+            reason = pseudonymous_follow_forbidden(
+                all_accounts, after_grants, follower_id, account_id
+            )
+            if reason is not None:
+                raise EventCommitError(reason)
     after_fp = social_state_fingerprint(all_accounts, after_grants, after_follows)
 
     expected = {"before": before_fp, "after": after_fp}
@@ -530,7 +566,9 @@ def _social_accounts_extension_of(
     return new_accounts, new_grants, new_follows
 
 
-def _validate_picshare_event(world: WorldState, event: Event) -> None:
+def _validate_picshare_event(
+    world: WorldState, event: Event, *, check_live_registry: bool = True
+) -> None:
     """校验四类 picshare.* 事件对当前世界状态的合法性与确定性。"""
     actor = event.actor_id
     if world.availability_of(actor) is Availability.ASLEEP:
@@ -578,6 +616,19 @@ def _validate_picshare_event(world: WorldState, event: Event) -> None:
         last_post = world.picshare.last_post_at.get(actor)
         if last_post is not None and (event.occurred_at - last_post) < DEFAULT_POST_COOLDOWN:
             raise EventCommitError(f"角色 '{actor}' 发 Picshare 主帖仍在冷却期内")
+        if check_live_registry:
+            try:
+                catalog = load_picshare_accounts()
+            except Exception as e:
+                raise EventCommitError(
+                    f"无法加载 Picshare 账号内容包以核验发帖频率上限：{e}"
+                ) from None
+            if catalog.post_cap_exceeded(
+                world.picshare, actor, account_id, event.occurred_at
+            ):
+                raise EventCommitError(
+                    f"角色 '{actor}' 在账号 '{account_id}' 的发帖频率已达滑动窗口上限"
+                )
         return
 
     if event.type is EventType.PICSHARE_REPLIED:
@@ -595,6 +646,16 @@ def _validate_picshare_event(world: WorldState, event: Event) -> None:
         reply_to = event.payload["reply_to_post_id"]
         if reply_to not in world.picshare.posts:
             raise EventCommitError(f"picshare.replied 引用了不存在的父帖: {reply_to!r}")
+        parent_post = world.picshare.posts[reply_to]
+        isolation_reason = pseudonymous_reply_forbidden(
+            world.social_accounts,
+            world.social_account_grants,
+            actor,
+            account_id,
+            parent_post.account_id,
+        )
+        if isolation_reason is not None:
+            raise EventCommitError(isolation_reason)
         if reply_to not in world.picshare.interactable_post_ids(actor, event.occurred_at):
             raise EventCommitError(
                 f"角色 '{actor}' 尚未看过帖子 '{reply_to}'（或已过期），不能回复"

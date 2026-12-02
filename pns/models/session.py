@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence
+from typing import Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from pns.models.activation import ActivationError
 from pns.models.activation_outbox import ActivationOutbox, ActivationOutboxError
@@ -31,6 +31,7 @@ from pns.models.event_store import EventStore
 from pns.models.exposure import ExposureDecision, ExposureLog, ExposureReason
 from pns.models.memory import (
     MEMORY_ARCHIVE_VERSION,
+    READABLE_MEMORY_ARCHIVE_VERSIONS,
     MemoryError,
     MemoryMismatch,
     MemoryRecord,
@@ -260,6 +261,10 @@ class SessionState:
     # 安静的分钟记不记成世界事件（WORLD-1 存档增长设计 §3）。None 等于从没拨过
     # （record）。运维记录，不进任何角色的上下文。
     time_events: Optional[TimeEventPolicy] = None
+    # WORLD-3 S2 §7.1：Picshare 浏览唤醒的已消费全局观察下标与每角色单槽在途租约。
+    # 持久化进存档，确保并发与重启下同一浏览仅唤醒一次、且新观察不覆盖在途槽位。
+    consumed_browse_obs_index: Dict[str, int] = field(default_factory=dict)
+    claimed_browse_wake: Dict[str, Tuple[int, str]] = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     status: str = "created"  # created / active / completed / paused / cancelled
     last_error: Optional[str] = None
@@ -342,6 +347,7 @@ class SessionState:
         _validate_memories_against_session(self, self.memories, clock)
         _validate_cognition(self)
         _validate_time_gaps(self)
+        _validate_browse_wake(self)
         verify_arrangements(self)
         if self.content is not None:
             try:
@@ -625,6 +631,13 @@ class SessionState:
         """
         self.require_writable()
         for record in records:
+            if record.corrects_memory_id is not None and not self.memories.has(
+                record.corrects_memory_id
+            ):
+                raise MemoryError(
+                    f"更正记忆 '{record.memory_id}' 指向的原记忆 "
+                    f"'{record.corrects_memory_id}' 已不存在"
+                )
             self.memories._append(record)
 
     def record_turn(
@@ -804,6 +817,8 @@ class SessionState:
         catch_up_target = self.catch_up_target
         catch_up_operations = self.catch_up_operations
         time_events = self.time_events
+        consumed_browse = dict(self.consumed_browse_obs_index)
+        claimed_browse = dict(self.claimed_browse_wake)
         try:
             yield self
         except BaseException:
@@ -812,6 +827,8 @@ class SessionState:
             self.catch_up_target = catch_up_target
             self.catch_up_operations = catch_up_operations
             self.time_events = time_events
+            self.consumed_browse_obs_index = consumed_browse
+            self.claimed_browse_wake = claimed_browse
             self.cognition = cognition
             self.rhythm_dispositions = dispositions
             self.anchor = anchor
@@ -951,6 +968,43 @@ class SessionState:
         if not all(isinstance(key, str) and key for key in keys):
             raise SessionStateError("作息处置的键必须是非空字符串")
         self.rhythm_dispositions = self.rhythm_dispositions | keys
+
+    # ── Picshare 浏览唤醒单槽原子租约（WORLD-3 S2 §7.1） ────────────────
+    def claim_browse_wake(
+        self, character_id: str, obs_index: int, due_id: str
+    ) -> bool:
+        """原子领取某角色的 Picshare 浏览唤醒单槽。
+
+        每角色至多一个在途租约：
+          - 已被同一 due_id 持有 → 返回 True，绝不覆盖原 obs_index；
+          - 已被另一 due_id 持有 → 返回 False，绝不覆盖或抢占；
+          - 当前空闲 → 原子写入 (obs_index, due_id) 并返回 True。
+        """
+        if not isinstance(character_id, str) or not character_id:
+            raise SessionStateError("character_id 必须是非空字符串")
+        if isinstance(obs_index, bool) or not isinstance(obs_index, int) or obs_index < 0:
+            raise SessionStateError(f"obs_index 必须是非负整数，收到 {obs_index!r}")
+        if not isinstance(due_id, str) or not due_id:
+            raise SessionStateError("due_id 必须是非空字符串")
+        with self._commit_gate:
+            self.require_writable()
+            existing = self.claimed_browse_wake.get(character_id)
+            if existing is not None:
+                return existing[1] == due_id
+            self.claimed_browse_wake[character_id] = (obs_index, due_id)
+            return True
+
+    def settle_browse_wake(self, character_id: str, due_id: str) -> None:
+        """在终局提交事务内推进已消费浏览下标并释放该 due_id 持有的租约。"""
+        self.require_writable()
+        if not self.transaction_is_mine:
+            raise SessionStateError("浏览唤醒结算必须在本线程的提交事务里执行")
+        existing = self.claimed_browse_wake.get(character_id)
+        if existing is None or existing[1] != due_id:
+            return
+        claimed_index, _ = self.claimed_browse_wake.pop(character_id)
+        previous = self.consumed_browse_obs_index.get(character_id, -1)
+        self.consumed_browse_obs_index[character_id] = max(previous, claimed_index)
 
     def advance_character(self) -> None:
         self.require_writable()
@@ -1147,12 +1201,12 @@ class SessionState:
                 f"'{self.session_id}'"
             )
         version = payload.get("version")
-        if version != MEMORY_ARCHIVE_VERSION:
+        if version not in READABLE_MEMORY_ARCHIVE_VERSIONS:
             # 不认识的版本宁可响亮失败：旧版本的记忆内容可能是按另一套规则
             # 推导出来的，静默放行等于把校验关掉。
             raise SessionStateError(
                 f"记忆存档版本 {version!r} 不受支持，本运行时只认 "
-                f"{MEMORY_ARCHIVE_VERSION}"
+                f"{sorted(READABLE_MEMORY_ARCHIVE_VERSIONS)}"
             )
 
         clock = _parse_clock(payload.get("clock"), "记忆存档的 clock")
@@ -1167,7 +1221,9 @@ class SessionState:
             # 少了就当空的，等于一份丢了内容的存档能安静地恢复成"什么都没记住"。
             raise SessionStateError("记忆存档缺少 store")
         try:
-            store = MemoryStore.from_dict(dict(raw_store))
+            store = MemoryStore.from_dict(
+                dict(raw_store), require_dimensions=(version >= 3)
+            )
         except MemoryError as e:
             raise SessionStateError(str(e)) from e
 
@@ -1339,6 +1395,36 @@ class SessionState:
             raise SessionStateError("rhythm_dispositions 必须是非空字符串数组")
         state.rhythm_dispositions = frozenset(dispositions)
 
+        raw_consumed = payload.get("consumed_browse_obs_index", {})
+        if not isinstance(raw_consumed, Mapping):
+            raise SessionStateError("consumed_browse_obs_index 必须是字典")
+        consumed_map: Dict[str, int] = {}
+        for cid, idx in raw_consumed.items():
+            if not isinstance(cid, str) or not cid:
+                raise SessionStateError("consumed_browse_obs_index 的键必须是非空字符串")
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                raise SessionStateError(f"consumed_browse_obs_index[{cid!r}] 必须是非负整数")
+            consumed_map[cid] = idx
+        state.consumed_browse_obs_index = consumed_map
+
+        raw_claimed = payload.get("claimed_browse_wake", {})
+        if not isinstance(raw_claimed, Mapping):
+            raise SessionStateError("claimed_browse_wake 必须是字典")
+        claimed_map: Dict[str, Tuple[int, str]] = {}
+        for cid, entry in raw_claimed.items():
+            if not isinstance(cid, str) or not cid:
+                raise SessionStateError("claimed_browse_wake 的键必须是非空字符串")
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise SessionStateError(f"claimed_browse_wake[{cid!r}] 必须是 [obs_index, due_id]")
+            idx, due_id = entry
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                raise SessionStateError(f"claimed_browse_wake[{cid!r}][0] 必须是非负整数")
+            if not isinstance(due_id, str) or not due_id:
+                raise SessionStateError(f"claimed_browse_wake[{cid!r}][1] 必须是非空字符串")
+            claimed_map[cid] = (idx, due_id)
+        state.claimed_browse_wake = claimed_map
+        _validate_browse_wake(state)
+
         created_at = payload.get("created_at")
         if created_at is not None:
             state.created_at = created_at
@@ -1377,6 +1463,11 @@ class SessionState:
             "anchor": self.anchor.to_dict() if self.anchor else None,
             "content": self.content.to_dict() if self.content else None,
             "time_events": self.time_events.to_dict() if self.time_events else None,
+            "consumed_browse_obs_index": dict(self.consumed_browse_obs_index),
+            "claimed_browse_wake": {
+                cid: [idx, due_id]
+                for cid, (idx, due_id) in sorted(self.claimed_browse_wake.items())
+            },
             "created_at": self.created_at,
             "status": self.status,
             "last_error": self.last_error,
@@ -1385,6 +1476,49 @@ class SessionState:
 
 
 # ── 存档校验辅助 ────────────────────────────────────────────────────────
+def _validate_browse_wake(state: "SessionState") -> None:
+    """校验 Picshare 浏览唤醒的游标与单槽租约不越界、角色一致且租约指向待处理到期。"""
+    all_obs = state.observations.observations()
+    obs_len = len(all_obs)
+    for cid, idx in state.consumed_browse_obs_index.items():
+        if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx >= obs_len:
+            raise SessionStateError(
+                f"consumed_browse_obs_index[{cid!r}]={idx!r} 超出观察日志范围 [0, {obs_len})"
+            )
+        obs = all_obs[idx]
+        if obs.observer_id != cid or obs.perceived.get("type") != EventType.PICSHARE_BROWSED.value:
+            raise SessionStateError(
+                f"consumed_browse_obs_index[{cid!r}]={idx!r} 未指向该角色的 picshare.browsed 观察"
+            )
+    for cid, (idx, due_id) in state.claimed_browse_wake.items():
+        if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx >= obs_len:
+            raise SessionStateError(
+                f"claimed_browse_wake[{cid!r}] 下标 {idx!r} 超出观察日志范围 [0, {obs_len})"
+            )
+        obs = all_obs[idx]
+        if obs.observer_id != cid or obs.perceived.get("type") != EventType.PICSHARE_BROWSED.value:
+            raise SessionStateError(
+                f"claimed_browse_wake[{cid!r}] 下标 {idx!r} 未指向该角色的 picshare.browsed 观察"
+            )
+        if idx <= state.consumed_browse_obs_index.get(cid, -1):
+            raise SessionStateError(
+                f"claimed_browse_wake[{cid!r}] 下标 {idx!r} 已在 consumed_browse_obs_index 之内"
+            )
+        if not state.activation_outbox.has(due_id):
+            raise SessionStateError(
+                f"claimed_browse_wake[{cid!r}] 指向了投递箱中不存在的到期记录 {due_id!r}"
+            )
+        due = state.activation_outbox.get(due_id)
+        if due.character_id != cid:
+            raise SessionStateError(
+                f"claimed_browse_wake[{cid!r}] 指向了属于 '{due.character_id}' 的到期记录 {due_id!r}"
+            )
+        if state.agency.has(due_id):
+            raise SessionStateError(
+                f"claimed_browse_wake[{cid!r}] 指向了已终局的到期记录 {due_id!r}"
+            )
+
+
 def _validate_time_gaps(state: "SessionState") -> None:
     """时间事件之间的每一段空档，都必须整个落在 skip 生效的范围里。
 
@@ -1953,6 +2087,34 @@ def _validate_memories_against_session(
             verify_memory_against_observation(record, observation)
         except MemoryMismatch as e:
             raise SessionStateError(str(e)) from e
+        if record.corrects_memory_id is not None:
+            if not store.has(record.corrects_memory_id):
+                raise SessionStateError(
+                    f"更正记忆 '{record.memory_id}' 指向的原记忆 "
+                    f"'{record.corrects_memory_id}' 不存在于记忆存储中"
+                )
+            target = store.get(record.corrects_memory_id)
+            if target.owner_id != record.owner_id:
+                raise SessionStateError(
+                    f"更正记忆 '{record.memory_id}' 不能跨角色指向 "
+                    f"'{target.owner_id}' 的记忆"
+                )
+            if record.source_event_id == target.source_event_id:
+                raise SessionStateError(
+                    f"更正记忆 '{record.memory_id}' 不能用同一条源事件更正原记忆 '{target.memory_id}'"
+                )
+            if record.observed_at < target.observed_at:
+                raise SessionStateError(
+                    f"更正记忆 '{record.memory_id}' 的观察时间早于原记忆 '{target.memory_id}'"
+                )
+            if state.observations.position_of(
+                record.owner_id, record.source_event_id
+            ) <= state.observations.position_of(
+                target.owner_id, target.source_event_id
+            ):
+                raise SessionStateError(
+                    f"更正记忆 '{record.memory_id}' 的源观察顺序不晚于原记忆 '{target.memory_id}'"
+                )
 
 
 def _validate_observation_order(state: "SessionState") -> None:
@@ -2006,6 +2168,26 @@ def _validate_observation_against_event(observation, event) -> None:
             raise SessionStateError(
                 f"观察 '{observation.observation_id}' 记的离开地点与事件的出发地不一致"
             )
+    if perceived.get("type", "").startswith("picshare."):
+        # WORLD-3 §4.2：Picshare 观察绝不携带 actor_id，改为核对 payload 关键字段一致。
+        if "actor_id" in perceived:
+            raise SessionStateError(
+                f"Picshare 观察 '{observation.observation_id}' 不得携带 actor_id"
+            )
+        if event.type is EventType.PICSHARE_BROWSED:
+            if perceived.get("seen_posts") != event.payload.get("seen_posts"):
+                raise SessionStateError(
+                    f"观察 '{observation.observation_id}' 的 seen_posts 与事件不一致"
+                )
+            if perceived.get("own_updates") != event.payload.get("own_updates"):
+                raise SessionStateError(
+                    f"观察 '{observation.observation_id}' 的 own_updates 与事件不一致"
+                )
+        elif "text" in perceived and perceived.get("text") != event.payload.get("text"):
+            raise SessionStateError(
+                f"观察 '{observation.observation_id}' 记的台词与事件里的原文不一致"
+            )
+        return
     if perceived.get("actor_id") != event.actor_id:
         raise SessionStateError(
             f"观察 '{observation.observation_id}' 记的行动者 "

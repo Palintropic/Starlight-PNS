@@ -30,10 +30,13 @@
 #      出去。原始异常留在 __cause__ 里，谁在服务器侧调试谁自己去看。
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
 from typing import Callable, List, Mapping, Optional, Sequence, Tuple
 
 from pns.models.action import ActionId
 from pns.models.observation import DEPARTED_PERCEIVED_TYPE
+from pns.models.picshare import PicshareError, decode_reply_target
+from pns.models.picshare_pack import PicshareAccountCatalog, load_picshare_accounts
 from pns.runtime.autonomy.context import DIALOGUE_OUTPUT_RULES, GenerationContext
 from pns.runtime.autonomy.generation import (
     GenerationError, LineGenerator, _FailureReason, _LocalGenerationError,
@@ -202,6 +205,26 @@ def _display(registry, entity_id: str) -> str:
     return _Displays(registry).get(entity_id).display
 
 
+@lru_cache(maxsize=1)
+def _default_picshare_catalog() -> Optional[PicshareAccountCatalog]:
+    try:
+        return load_picshare_accounts()
+    except Exception:
+        return None
+
+
+def _picshare_account_voice_hint(account_id: Optional[str]) -> str:
+    if not account_id:
+        return ""
+    catalog = _default_picshare_catalog()
+    if catalog is None:
+        return ""
+    spec = catalog.specs.get(account_id)
+    if spec is None or not spec.voice_notes:
+        return ""
+    return f"当前账号（@{spec.account.display_handle}）风格与发布约束：{spec.voice_notes}"
+
+
 def _action_line(context: GenerationContext, channels) -> str:
     """这一刻要做的那个动作，说成角色听得懂的一句话。
 
@@ -211,6 +234,33 @@ def _action_line(context: GenerationContext, channels) -> str:
         return f"你现在要在「{_display(channels, context.target_id)}」里发一条消息。"
     if context.action_id is ActionId.SPEAK_HERE:
         return "你现在要在你所在的地方开口说一句话。"
+    if context.action_id is ActionId.PICSHARE_POST:
+        hint = _picshare_account_voice_hint(context.target_id)
+        base = (
+            "你现在要在 Picshare 上发一条纯文字动态。"
+            "不需要硬凑长句、情绪总结或话题标签堆叠；如果没有自然想发的，直接输出 <ABSTAIN>。"
+        )
+        return f"{base}\n{hint}" if hint else base
+    if context.action_id is ActionId.PICSHARE_REPLY:
+        snap = context.picshare_target_snapshot
+        account_id = None
+        if isinstance(context.target_id, str) and "@" in context.target_id:
+            try:
+                _, account_id = decode_reply_target(context.target_id)
+            except PicshareError:
+                account_id = None
+        hint = _picshare_account_voice_hint(account_id)
+        if snap is not None:
+            handle = snap.get("display_handle") or snap.get("account_id") or "对方"
+            base = (
+                f"你现在要在 Picshare 上回复 @{handle} 的这条动态。"
+                "保持你平时的回复习惯，没有想回的就输出 <ABSTAIN>。"
+            )
+        else:
+            base = "你现在要在 Picshare 上回复一条动态。"
+        return f"{base}\n{hint}" if hint else base
+    if context.action_id is ActionId.PICSHARE_LIKE:
+        return "你现在要给一条 Picshare 动态点赞。"
     # 目录以后会长出别的需要台词的动作。到那时这里要补一条它自己的说法，
     # 而不是让它悄悄套用上面某一条。
     return f"你现在要做的事：{context.action_id.value}。"
@@ -342,6 +392,26 @@ def render_situation(
                 for line in recalled
             )
         )
+
+    # WORLD-3 S2（口吻单 §3.2）：Picshare 刷到的动态作为独立传闻段落呈现，
+    # 绝不与亲眼所见的感知段落混排，且不出现 unverified 等系统标签。
+    rumor_lines = (
+        context.grounded_evidence.rumor_lines
+        if context.grounded_evidence is not None
+        else ()
+    )
+    if rumor_lines:
+        parts.append(
+            "【最近刷手机看到的】\n"
+            + "\n".join(f"- {line}" for line in rumor_lines)
+            + "\n（这些只是网上看到的，提到时要带着「网上看到说……」「好像……？」之类的限定；当事人在场时直接问本人，不要当成亲眼见过的事实。）"
+        )
+
+    if context.picshare_target_snapshot is not None:
+        snap = context.picshare_target_snapshot
+        handle = snap.get("display_handle") or snap.get("account_id") or "某账号"
+        text = snap.get("text") or ""
+        parts.append(f"【你要回复的 Picshare 动态】\n- @{handle}：「{text}」")
 
     for arrangement in context.arrangement_cues:
         parts.append(f"【安排·推定计划】{arrangement['cue']}")

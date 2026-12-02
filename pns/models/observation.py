@@ -192,6 +192,23 @@ class ObservationLog:
             o for o in self._observations[position:] if o.observer_id == character_id
         )
 
+    def latest_nonempty_picshare_browse_index(
+        self, character_id: str, after_index: int = -1
+    ) -> Optional[int]:
+        """返回全局下标严格大于 after_index 的最新非空 picshare.browsed 观察下标。"""
+        if isinstance(after_index, bool) or not isinstance(after_index, int) or after_index < -1:
+            raise ObservationError(f"after_index 必须是 >= -1 的整数，收到 {after_index!r}")
+        for idx in range(len(self._observations) - 1, after_index, -1):
+            obs = self._observations[idx]
+            if obs.observer_id != character_id:
+                continue
+            perceived = obs.perceived
+            if perceived.get("type") != "picshare.browsed":
+                continue
+            if perceived.get("seen_posts") or perceived.get("own_updates"):
+                return idx
+        return None
+
     def position_of(self, observer_id: str, source_event_id: str) -> int:
         """这条观察在日志里的位置。
 

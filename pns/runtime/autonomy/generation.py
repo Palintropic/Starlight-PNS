@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Callable, Mapping, Optional, Tuple
 
-from pns.models.action import ActionError, ActionProposal, LegalAction
+from pns.models.action import ActionError, ActionId, ActionProposal, LegalAction
 from pns.runtime.agency.context import AgencyContext
 from pns.runtime.agency.policy import (
     AgencyPolicy,
@@ -350,13 +350,26 @@ class AuthoredLinePolicy(AgencyPolicy):
             return PolicyDecision(rationale="model chose silence")
 
         payload = {"text": text}
-        char_name = self._names.get(context.character_id)
-        if char_name:
-            payload["char_name"] = char_name
-        return self._proposal(context, choice, proposal_id, payload=payload)
+        if choice.action_id not in (ActionId.PICSHARE_POST, ActionId.PICSHARE_REPLY):
+            char_name = self._names.get(context.character_id)
+            if char_name:
+                payload["char_name"] = char_name
+        return self._proposal(
+            context,
+            choice,
+            proposal_id,
+            payload=payload,
+            grounded_evidence=generation_context.grounded_evidence,
+        )
 
     def _proposal(
-        self, context: AgencyContext, choice: LegalAction, proposal_id: str, *, payload
+        self,
+        context: AgencyContext,
+        choice: LegalAction,
+        proposal_id: str,
+        *,
+        payload,
+        grounded_evidence=None,
     ) -> PolicyDecision:
         try:
             proposal = ActionProposal(
@@ -368,7 +381,11 @@ class AuthoredLinePolicy(AgencyPolicy):
             )
         except ActionError as e:
             raise AgencyPolicyError(f"提案形状不合法: {e}") from e
-        return PolicyDecision(proposals=(proposal,), rationale="authored line")
+        return PolicyDecision(
+            proposals=(proposal,),
+            rationale="authored line",
+            grounded_evidence=grounded_evidence,
+        )
 
     def _generation_context(
         self, context: AgencyContext, choice: LegalAction
