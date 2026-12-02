@@ -56,7 +56,7 @@
 import hashlib
 import json
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Callable, Dict, Optional, Sequence, Tuple
 
@@ -455,6 +455,10 @@ class PersistentWorld:
         # 因为文件此刻读得出来就把过去一次未经目录同步的保存重新说成耐久。
         self._durable = durable
         self._directory_synced = directory_synced
+        # Track whether all currently referenced sealed history segments have verified
+        # directory sync (WORLD-3 S3 F4). Empty segments start True; non-empty restored
+        # segments start False until verified via seal().
+        self._history_synced: bool = (not segments) if directory_synced is None else bool(directory_synced)
         # WORLD-3 S3 §8.1：严格耐久快照句柄。仅在 durable=True 且 directory_synced=True
         # （含 history_synced=True）的 checkpoint 后签发；恢复初态、未同步或关闭后均为 None。
         self._durable_handle: Optional[DurableSnapshotHandle] = None
@@ -602,6 +606,8 @@ class PersistentWorld:
                 segments=self._segments,
                 known_event_types=known_event_types,
             )
+            if self._segments and not self._history_synced:
+                archive = replace(archive, history_synced=False)
             # 先封存已满的整段（分卷先耐久），再写 world.json 让清单生效。
             archive = self._store.seal(archive)
             result = self._store.save(archive)
@@ -728,6 +734,7 @@ class PersistentWorld:
         self._directory_synced = synced
         self._segments = archive.segments
         hist_ok = archive.history_synced if history_synced is None else history_synced
+        self._history_synced = bool(hist_ok) if self._segments else True
         if (
             durable is True
             and synced is True

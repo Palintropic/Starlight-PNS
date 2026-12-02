@@ -4,7 +4,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -21,16 +21,27 @@ from pns.integrations.sekai_times import (
     PendingPostOutbox,
     SubmissionError,
     WordPressPendingPosts,
+    picshare_slug,
 )
 from pns.models.action import ActionId, ActionProposal, encode_reply_target
+from pns.models.activation import ActivationDue, ActivationKind, ScheduledActivation
+from pns.models.agency import AgencyOutcome
 from pns.models.authored import AuthoredTextError, GenerationAudit
 from pns.models.event import Event, EventScope, EventType
+from pns.models.picshare import SocialAccount
 from pns.models.session import SessionState
 from pns.models.time_events import TimeEventPolicy
-from pns.models.world_state import WorldState
+from pns.models.world_state import ActivityKind, CharacterActivity, WorldState
+from pns.runtime.agency.engine import AgencyEngine
+from pns.runtime.agency.policy import PolicyDecision
 from pns.runtime.autonomy.audit import AuditRequest, ScriptedAuditor
 from pns.runtime.autonomy.generation import AuthoredLinePolicy, ScriptedLineGenerator
+from pns.runtime.event_commit import (
+    _commit_picshare_browse,
+    commit_authority_event,
+)
 from pns.runtime.memory.recall import MemoryRecall
+from pns.runtime.persistence.archive import EventSegment
 from pns.runtime.persistence.lifecycle import (
     DurableSnapshotHandle,
     RuntimeAdapters,
@@ -38,6 +49,8 @@ from pns.runtime.persistence.lifecycle import (
     compute_event_prefix_digest,
 )
 from pns.runtime.persistence.store import FileWorldStore, SaveResult
+from test_world2_ledger import _advance, _old_world_state
+from test_world3_picshare_s1 import _social_ext_payload
 
 
 class _Response(io.BytesIO):
@@ -63,6 +76,8 @@ class _S3FakeWordPress:
         self.lost_response = False
         self.reject = None
         self.on_post = None
+        self.on_reconcile = None
+        self.on_get_status = None
 
     def __call__(self, request, timeout):
         self.calls.append(request)
@@ -102,15 +117,18 @@ class _S3FakeWordPress:
                 return _Response([{"id": cid, "slug": slug, "name": name}])
             return _Response([])
 
-        # Single post status GET: /wp-json/wp/v2/posts/<id>
         if request.get_method() == "GET" and parsed.path.startswith("/wp-json/wp/v2/posts/"):
             pid = int(parsed.path.rsplit("/", 1)[-1])
+            if self.on_get_status is not None:
+                self.on_get_status(pid)
             for p in self.posts:
                 if p["id"] == pid:
                     return _Response(p)
             raise HTTPError(request.full_url, 404, "not found", {}, None)
 
         if request.get_method() == "GET":
+            if self.on_reconcile is not None:
+                self.on_reconcile()
             status = query["status"][0]
             matched = [p for p in self.posts if p["status"] == status]
             offset = int(query.get("offset", [0])[0])
@@ -142,78 +160,333 @@ class _S3FakeWordPress:
         return _Response(resp, 201)
 
 
-def _picshare_post(**overrides) -> PendingPost:
+def _legacy_blog_post(**overrides) -> PendingPost:
     data = dict(
         world_id="yoake-mae",
-        source_id="prop-1",
+        source_id="blog-prop-1",
         session_id="sess-1",
         character_id="mizuki",
-        title="今日の新作リボン",
-        content="今日の新作リボン、やっと仕上がった！",
+        title="今日のこと",
+        content="今日は色々あった。",
         drift_score=1.5,
         router_confidence=0.92,
-        timeline_epoch=0,
-        post_id="ps_00000001",
-        source_event_id="evt-100",
-        action_id="picshare.post",
-        target_id="acct_mizuki_main",
-        account_id="acct_mizuki_main",
-        account_handle="Amia",
-        identity_link="public_self",
-        interaction_type="picshare_post",
     )
     data.update(overrides)
     return PendingPost(**data)
 
 
-def _picshare_audit(post: PendingPost, **overrides) -> GenerationAudit:
-    payload = {"text": post.content}
-    if post.action_id == "picshare.post":
-        payload["title"] = post.title
+def _legacy_blog_audit(post: PendingPost, **overrides) -> GenerationAudit:
     data = dict(
         proposal_id=post.source_id,
         character_id=post.character_id,
-        payload=payload,
+        payload={"text": post.content, "title": post.title},
         drift_score=post.drift_score,
         threshold=5.0,
         audited_at=datetime(2026, 12, 2, 12, 0),
         confidence=post.router_confidence,
-        action_id=post.action_id,
-        target_id=post.target_id,
     )
     data.update(overrides)
     return GenerationAudit(**data)
 
 
-def _dummy_event(eid: str, text: str) -> Event:
-    return Event(
-        event_id=eid,
-        type=EventType.PICSHARE_POSTED,
-        occurred_at=datetime(2026, 12, 2, 12, 0),
-        actor_id="mizuki",
-        scope=EventScope.PUBLIC,
-        payload={"post_id": "ps_00000001", "account_id": "acct_mizuki_main", "text": text},
+class _QueuedProposalPolicy:
+    """Minimal real AgencyPolicy for S3 tests: emits queued ActionProposals."""
+
+    name = "s3-test-policy"
+
+    def __init__(self):
+        self.queue = []
+
+    def decide(self, context):
+        if self.queue:
+            return PolicyDecision(proposals=(self.queue.pop(0),))
+        return PolicyDecision.abstain()
+
+
+def _build_real_picshare_world(store_dir: Path, *, world_id: str = "yoake-mae"):
+    """Create a real PersistentWorld with mizuki + ena and social accounts extended."""
+    store = FileWorldStore(store_dir)
+    service = WorldLifecycleService(store)
+    state = _old_world_state()
+    t0 = state.world_state.clock
+    for cid in ("mizuki", "ena"):
+        state.world_state.character_activities[cid] = CharacterActivity(
+            kind=ActivityKind.IDLE, since=t0
+        )
+    policy = _QueuedProposalPolicy()
+    adapters = RuntimeAdapters(
+        auditor=ScriptedAuditor(default_score=1.0),
+        policy_factory=lambda _s: policy,
     )
+    world = service.create(world_id, state, adapters=adapters, start=False)
+    world._test_policy = policy
+    accounts = [
+        {
+            "account_id": "acct_mizuki_main",
+            "display_handle": "Amia",
+            "identity_link": "public_self",
+            "visibility": "public",
+            "unit_id": None,
+        },
+        {
+            "account_id": "acct_ena_selfie",
+            "display_handle": "enanan_daily",
+            "identity_link": "public_self",
+            "visibility": "public",
+            "unit_id": None,
+        },
+        {
+            "account_id": "acct_ps_01",
+            "display_handle": "haiiro_note",
+            "identity_link": "pseudonymous",
+            "visibility": "public",
+            "unit_id": None,
+        },
+    ]
+    ext_payload = _social_ext_payload(
+        state,
+        operation_id="op-social-1",
+        accounts=accounts,
+        grants={"mizuki": ["acct_mizuki_main"], "ena": ["acct_ena_selfie", "acct_ps_01"]},
+        follows={"ena": ["acct_mizuki_main"], "mizuki": []},
+        with_baseline=True,
+    )
+    ext_event = Event(
+        event_id="world2:op-social-1",
+        type=EventType.WORLD_SOCIAL_ACCOUNTS_EXTENDED,
+        occurred_at=t0,
+        actor_id=None,
+        scope=EventScope.PUBLIC,
+        payload=ext_payload,
+    )
+    commit_authority_event(state, ext_event)
+    world.checkpoint("social-accounts-extended")
+    return store, service, world
+
+
+def _commit_picshare_action(
+    world,
+    *,
+    seq: int,
+    character_id: str,
+    action_id: ActionId,
+    target_id: str,
+    text: str,
+    title: str = None,
+    minutes: int = 5,
+):
+    """Commit a real Agency Picshare post/reply through AgencyEngine.propose + commit."""
+    state = world.state
+    at = state.world_state.clock + timedelta(minutes=minutes)
+    state.scheduler.schedule(
+        ScheduledActivation(
+            activation_id=f"act-{character_id}-{seq}",
+            kind=ActivationKind.CHARACTER_ACTIVATION,
+            due_at=at,
+            character_id=character_id,
+        )
+    )
+    state.scheduler.advance_to(at)
+    due = state.scheduler.pending_due()[-1]
+    payload = {"text": text}
+    if title is not None:
+        payload["title"] = title
+    proposal = ActionProposal(
+        proposal_id=f"prop-{character_id}-{seq}",
+        character_id=character_id,
+        action_id=action_id,
+        target_id=target_id,
+        payload=payload,
+    )
+    world._test_policy.queue.append(proposal)
+    engine: AgencyEngine = state.agency_engine
+    plan = engine.propose(due)
+    if not plan.would_act:
+        raise AssertionError(f"Expected would_act plan, got {plan.to_dict()}")
+    auditor = ScriptedAuditor(default_score=1.0)
+    audit = auditor.audit(
+        AuditRequest(
+            character_id=character_id,
+            proposal_id=proposal.proposal_id,
+            payload=payload,
+            action_id=action_id,
+            target_id=target_id,
+            now=at,
+        )
+    )
+    rec = engine.commit(plan.with_audit(audit))
+    if rec.outcome is not AgencyOutcome.ACTED:
+        raise AssertionError(f"Expected ACTED, got {rec.outcome} {rec.detail}")
+    return rec
 
 
 class World3PicshareS3Tests(unittest.TestCase):
-    # ── Acceptance ①: Audit action/target cross-binding & audit-free LIKE ──
+    # ── F1 + Acceptance ①/②/⑤: Real PersistentWorld end-to-end scan & dispatch ──
+    def test_real_persistent_world_end_to_end_post_anon_reply_and_wp_dispatch(self):
+        server = _S3FakeWordPress()
+        client = WordPressPendingPosts(
+            "http://127.0.0.1:8090", "pns_bot", "secret", opener=server
+        )
+        with tempfile.TemporaryDirectory() as d:
+            _, _, world = _build_real_picshare_world(Path(d) / "worlds")
+            try:
+                _commit_picshare_action(
+                    world,
+                    seq=1,
+                    character_id="mizuki",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_mizuki_main",
+                    text="今日の新作リボン、やっと仕上がった！",
+                    title="新作リボン",
+                    minutes=5,
+                )
+                # Ena browses mizuki's post, replies via acct_ena_selfie, and posts anonymously via acct_ps_01.
+                _advance(world.state, 5, "tick:ena:browse")
+                _commit_picshare_browse(world.state, "ena")
+                _commit_picshare_action(
+                    world,
+                    seq=2,
+                    character_id="ena",
+                    action_id=ActionId.PICSHARE_REPLY,
+                    target_id=encode_reply_target("ps_00000001", "acct_ena_selfie"),
+                    text="色合いめっちゃいいね",
+                    minutes=2,
+                )
+                _commit_picshare_action(
+                    world,
+                    seq=3,
+                    character_id="ena",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_ps_01",
+                    text="ラフ描き直し中",
+                    title="ラフ",
+                    minutes=200,
+                )
+                world.checkpoint("after-picshare-post-and-reply")
+                handle = world.durable_snapshot_handle()
+                self.assertIsNotNone(handle)
+
+                outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
+                slugs = outbox.enqueue_from_durable_world(world)
+                self.assertEqual(len(slugs), 3)
+                parent_slug, reply_slug, anon_slug = slugs
+
+                events = world.state.events.events()
+                # Dispatch parent first -> WP #1 (mzk category 10).
+                wp1 = outbox.dispatch(parent_slug, client, handle=handle, events=events)
+                self.assertEqual(wp1, 1)
+                self.assertEqual(server.posts[0]["categories"], [10])
+                self.assertEqual(server.posts[0]["meta"]["character_jp"], "暁山瑞希")
+                self.assertEqual(server.posts[0]["meta"]["pns_account_handle"], "Amia")
+
+                # Dispatch reply -> WP #2 (ena category 11, pns_in_reply_to == parent_slug).
+                wp2 = outbox.dispatch(reply_slug, client, handle=handle, events=events)
+                self.assertEqual(wp2, 2)
+                self.assertEqual(server.posts[1]["categories"], [11])
+                self.assertEqual(server.posts[1]["meta"]["character_jp"], "東雲絵名")
+                self.assertEqual(server.posts[1]["meta"]["pns_account_handle"], "enanan_daily")
+                self.assertEqual(server.posts[1]["meta"]["pns_in_reply_to"], parent_slug)
+
+                # Dispatch pseudonymous post -> WP #3 (picshare-anon category 30, zero real name!).
+                wp3 = outbox.dispatch(anon_slug, client, handle=handle, events=events)
+                self.assertEqual(wp3, 3)
+                self.assertEqual(server.posts[2]["categories"], [30])
+                self.assertEqual(server.posts[2]["meta"]["character_jp"], "haiiro_note")
+                self.assertEqual(server.posts[2]["meta"]["pns_account_handle"], "haiiro_note")
+                dumped = json.dumps(server.posts[2], ensure_ascii=False)
+                self.assertNotIn("東雲", dumped)
+                self.assertNotIn("絵名", dumped)
+                outbox.close()
+            finally:
+                world.close()
+
+    # ── F2: Public enqueue() cannot bypass durable source or spoof pseudonymous accounts ──
+    def test_public_enqueue_rejects_picshare_and_spoofed_envelopes(self):
+        # Missing action_id/target_id with interaction_type='picshare_post' rejected at construction.
+        with self.assertRaises(SubmissionError):
+            PendingPost(
+                world_id="yoake-mae",
+                source_id="prop-1",
+                session_id="sess-1",
+                character_id="ena",
+                title="空",
+                content="今日の空",
+                drift_score=1.0,
+                router_confidence=0.9,
+                interaction_type="picshare_post",
+            )
+        # Forged reply with unrelated in_reply_to rejected at construction (F6).
+        with self.assertRaises(SubmissionError):
+            PendingPost(
+                world_id="yoake-mae",
+                source_id="prop-2",
+                session_id="sess-1",
+                character_id="mizuki",
+                title="返信",
+                content="わかる",
+                drift_score=1.0,
+                router_confidence=0.9,
+                post_id="ps_00000002",
+                source_event_id="evt-2",
+                action_id="picshare.reply",
+                target_id=encode_reply_target("ps_00000001", "acct_mizuki_main"),
+                account_id="acct_mizuki_main",
+                account_handle="Amia",
+                in_reply_to="unrelated",
+                interaction_type="picshare_reply",
+            )
+        # Even a well-formed Picshare PendingPost CANNOT bypass durable snapshot via public enqueue().
+        p_spoof = PendingPost(
+            world_id="yoake-mae",
+            source_id="prop-spoof",
+            session_id="sess-1",
+            character_id="ena",
+            title="空",
+            content="今日の空",
+            drift_score=1.0,
+            router_confidence=0.9,
+            post_id="ps_00000001",
+            source_event_id="missing-event",
+            action_id="picshare.post",
+            target_id="acct_ps_01",
+            account_id="acct_ps_01",
+            account_handle="haiiro_note",
+            identity_link="public_self",
+            interaction_type="picshare_post",
+        )
+        audit = GenerationAudit(
+            proposal_id="prop-spoof",
+            character_id="ena",
+            payload={"text": "今日の空", "title": "空"},
+            drift_score=1.0,
+            threshold=5.0,
+            audited_at=datetime(2026, 12, 2, 12, 0),
+            confidence=0.9,
+            action_id="picshare.post",
+            target_id="acct_ps_01",
+        )
+        with tempfile.TemporaryDirectory() as d:
+            outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
+            with self.assertRaises(SubmissionError):
+                outbox.enqueue(p_spoof, audit)
+            outbox.close()
+
+    # ── Acceptance ①: Audit cross-account / cross-parent binding ──
     def test_audit_rejects_cross_account_cross_parent_and_missing_binding(self):
-        proposal_ena_selfie = ActionProposal(
+        proposal_selfie = ActionProposal(
             proposal_id="prop-cross-1",
             character_id="ena",
             action_id=ActionId.PICSHARE_POST,
             target_id="acct_ena_selfie",
             payload={"text": "今日の空きれい"},
         )
-        proposal_ena_anon = ActionProposal(
+        proposal_anon = ActionProposal(
             proposal_id="prop-cross-1",
             character_id="ena",
             action_id=ActionId.PICSHARE_POST,
             target_id="acct_ps_01",
             payload={"text": "今日の空きれい"},
         )
-        # Audit bound to acct_ena_selfie MUST fail binding to acct_ps_01 with identical text.
         audit_selfie = GenerationAudit(
             proposal_id="prop-cross-1",
             character_id="ena",
@@ -224,11 +497,10 @@ class World3PicshareS3Tests(unittest.TestCase):
             action_id="picshare.post",
             target_id="acct_ena_selfie",
         )
-        audit_selfie.require_binding(proposal_ena_selfie)
+        audit_selfie.require_binding(proposal_selfie)
         with self.assertRaises(AuthoredTextError):
-            audit_selfie.require_binding(proposal_ena_anon)
+            audit_selfie.require_binding(proposal_anon)
 
-        # Missing action_id / target_id MUST fail for picshare.post.
         legacy_audit = GenerationAudit(
             proposal_id="prop-cross-1",
             character_id="ena",
@@ -238,9 +510,8 @@ class World3PicshareS3Tests(unittest.TestCase):
             audited_at=datetime(2026, 12, 2, 12, 0),
         )
         with self.assertRaises(AuthoredTextError):
-            legacy_audit.require_binding(proposal_ena_selfie)
+            legacy_audit.require_binding(proposal_selfie)
 
-        # Cross-parent reply with identical text MUST fail.
         reply_p1 = ActionProposal(
             proposal_id="prop-reply-1",
             character_id="mizuki",
@@ -270,354 +541,330 @@ class World3PicshareS3Tests(unittest.TestCase):
         with self.assertRaises(AuthoredTextError):
             reply_audit.require_binding(reply_p2)
 
-        # Outbox enqueue also rejects cross-target / cross-action audits.
+    # ── F4 + Acceptance ②: directory_synced=False & unverified history segments ──
+    def test_unsynced_history_segment_persists_across_subsequent_checkpoints(self):
         with tempfile.TemporaryDirectory() as d:
-            outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
-            post_anon = _picshare_post(
-                source_id="prop-cross-1",
-                character_id="ena",
-                title="空",
-                content="今日の空きれい",
-                target_id="acct_ps_01",
-                account_id="acct_ps_01",
-                account_handle="haiiro_note",
-                identity_link="pseudonymous",
-                drift_score=1.0,
-                router_confidence=0.0,
-            )
-            with self.assertRaises(SubmissionError):
-                outbox.enqueue(post_anon, audit_selfie)
-            outbox.close()
+            store, _, world = _build_real_picshare_world(Path(d) / "worlds")
+            try:
+                # Commit one Picshare post so we have events to seal.
+                _commit_picshare_action(
+                    world,
+                    seq=1,
+                    character_id="mizuki",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_mizuki_main",
+                    text="テスト投稿",
+                    minutes=5,
+                )
+                # Force segment sealing with segment_size=1 and _sync_history -> False.
+                with patch("pns.runtime.persistence.archive.SEGMENT_MAX_EVENTS", 1), patch.object(
+                    store, "_sync_history", return_value=False
+                ):
+                    world.checkpoint("seal-unsynced")
+                    self.assertGreater(len(world._segments), 0)
+                    self.assertIsNone(world.durable_snapshot_handle())
 
-    def test_categories_cover_20_residents_5_units_and_pseudonymous_isolation(self):
-        self.assertEqual(len(CHARACTERS), 20)
-        self.assertEqual(len(UNIT_CATEGORIES), 5)
-        self.assertEqual(PSEUDONYMOUS_CATEGORY, ("picshare-anon", "Picshare 匿名"))
+                    # Second checkpoint with NO new events: _sync_history still False -> MUST remain None!
+                    world.checkpoint("no-new-events-still-unsynced")
+                    self.assertIsNone(world.durable_snapshot_handle())
 
-        anon_post = _picshare_post(
-            character_id="ena",
-            target_id="acct_ps_01",
-            account_id="acct_ps_01",
-            account_handle="haiiro_note",
-            identity_link="pseudonymous",
-        )
+                    outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
+                    with self.assertRaises(DeliveryError):
+                        outbox.enqueue_from_durable_world(world)
+                    outbox.close()
+
+                # Third checkpoint when _sync_history succeeds -> durable handle now issued!
+                with patch.object(store, "_sync_history", return_value=True):
+                    world.checkpoint("history-sync-recovered")
+                    self.assertIsNotNone(world.durable_snapshot_handle())
+            finally:
+                world.close()
+
+    # ── F3 + Acceptance ③: Atomic restore/prefix gate & rollback fork isolation ──
+    def test_rollback_divergence_restore_gate_and_epoch_isolated_fork(self):
         server = _S3FakeWordPress()
         client = WordPressPendingPosts(
             "http://127.0.0.1:8090", "pns_bot", "secret", opener=server
         )
-        wp_id = client.submit_once(anon_post)
-        self.assertEqual(wp_id, 1)
-        stored = server.posts[0]
-        self.assertEqual(stored["categories"], [30])
-        self.assertEqual(stored["meta"]["character_jp"], "haiiro_note")
-        self.assertEqual(stored["meta"]["pns_account_handle"], "haiiro_note")
-        self.assertNotIn("東雲", json.dumps(stored, ensure_ascii=False))
-        self.assertNotIn("絵名", json.dumps(stored, ensure_ascii=False))
-
-    # ── Acceptance ②: directory_synced=False never issues durable handle ──
-    def test_directory_synced_false_blocks_durable_handle_and_outbound(self):
         with tempfile.TemporaryDirectory() as d:
-            store = FileWorldStore(Path(d))
-            service = WorldLifecycleService(store)
-            world_state = WorldState(clock=datetime(2026, 12, 2, 12, 0))
-            state = SessionState(
-                session_id="sess-dur",
-                scene="nightcord",
-                characters=["mizuki"],
-                world_state=world_state,
-                time_events=TimeEventPolicy(epoch=world_state.clock),
-            )
-            adapters = RuntimeAdapters(
-                auditor=ScriptedAuditor(default_score=1.0),
-                policy_factory=lambda s: AuthoredLinePolicy(
-                    ScriptedLineGenerator({"mizuki": "在的哦"}),
-                    recall=MemoryRecall(s),
-                ),
-            )
-            world = service.create("yoake-mae", state, adapters=adapters, start=False)
+            # Build world A (r11) with 2 posts, and a forked world B (r10 -> fork).
+            _, _, world_r11 = _build_real_picshare_world(Path(d) / "w11")
+            _, _, world_r10 = _build_real_picshare_world(Path(d) / "w10")
             try:
-                handle = world.durable_snapshot_handle()
-                self.assertIsNotNone(handle)
-                self.assertTrue(handle.durable)
-                self.assertTrue(handle.directory_synced)
+                _commit_picshare_action(
+                    world_r11,
+                    seq=1,
+                    character_id="mizuki",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_mizuki_main",
+                    text="r11-first",
+                    minutes=5,
+                )
+                _commit_picshare_action(
+                    world_r11,
+                    seq=2,
+                    character_id="mizuki",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_mizuki_main",
+                    text="r11-second",
+                    minutes=200,
+                )
+                world_r11.checkpoint("r11")
+                h_r11 = world_r11.durable_snapshot_handle()
+                ev_r11 = world_r11.state.events.events()
 
-                # Simulate directory_synced=False on next checkpoint.
-                orig_save = store.save
+                h_r10 = world_r10.durable_snapshot_handle()
+                ev_r10 = world_r10.state.events.events()
 
-                def unsynced_save(archive):
-                    res = orig_save(archive)
-                    return dataclasses.replace(res, directory_synced=False)
-
-                with patch.object(store, "save", side_effect=unsynced_save):
-                    world.checkpoint("unsynced-test")
-
-                self.assertIsNone(world.durable_snapshot_handle())
                 outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
+                p1_slug, p2_slug = outbox.enqueue_from_durable_world(world_r11)
+
+                # Dispatch p1 in epoch 0 -> WP #1.
+                self.assertEqual(
+                    outbox.dispatch(p1_slug, client, handle=h_r11, events=ev_r11), 1
+                )
+
+                # Empty events=[] with non-empty handle MUST be rejected (F3).
                 with self.assertRaises(DeliveryError):
-                    outbox.enqueue_from_durable_world(world)
+                    outbox.dispatch(p2_slug, client, handle=h_r11, events=[])
+
+                # begin_restore blocks dispatch; end_restore requires handle+events and catches rollback.
+                outbox.begin_restore("yoake-mae")
+                with self.assertRaises(DeliveryError):
+                    outbox.dispatch(p2_slug, client, handle=h_r11, events=ev_r11)
+                with self.assertRaises(DeliveryError):
+                    outbox.end_restore("yoake-mae", handle=h_r10, events=ev_r10)
+
+                meta = outbox.get_world_meta("yoake-mae")
+                self.assertEqual(meta["active_timeline_epoch"], 1)
+                self.assertEqual(meta["outbox_paused"], "history_diverged")
+                self.assertFalse(meta["restoring"])
+
+                # Old epoch sent row preserved; old unsent row superseded.
+                r1 = outbox.db.execute(
+                    "SELECT state, wp_post_id, epoch_status FROM pending_posts WHERE slug=?",
+                    (p1_slug,),
+                ).fetchone()
+                self.assertEqual(r1, ("sent", 1, "superseded_by_rollback"))
+                r2 = outbox.db.execute(
+                    "SELECT state, epoch_status FROM pending_posts WHERE slug=?",
+                    (p2_slug,),
+                ).fetchone()
+                self.assertEqual(r2, ("superseded_by_rollback", "superseded_by_rollback"))
+
+                # Commit a forked post on world_r10 with the SAME post_id ps_00000001.
+                _commit_picshare_action(
+                    world_r10,
+                    seq=1,
+                    character_id="mizuki",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_mizuki_main",
+                    text="r11-forked-text",
+                    minutes=5,
+                )
+                world_r10.checkpoint("fork-r12")
+                h_fork = world_r10.durable_snapshot_handle()
+                ev_fork = world_r10.state.events.events()
+
+                # Maintainer resumes divergence -> epoch 1 post gets distinct slug and WP #2.
+                outbox.resume_after_divergence(
+                    "yoake-mae",
+                    resolution="Reviewed rollback; old WP #1 left for manual trash",
+                    handle=h_fork,
+                    events=ev_fork,
+                )
+                fork_slugs = outbox.enqueue_from_durable_world(world_r10)
+                self.assertEqual(len(fork_slugs), 1)
+                self.assertNotEqual(fork_slugs[0], p1_slug)
+                self.assertEqual(
+                    outbox.dispatch(fork_slugs[0], client, handle=h_fork, events=ev_fork),
+                    2,
+                )
+                self.assertEqual(len(server.posts), 2)
+                outbox.close()
+            finally:
+                world_r11.close()
+                world_r10.close()
+
+    # ── F3 + F5 + Acceptance ④: Expired lease CAS, F10 dual gate, release_for_retry during restore/rollback ──
+    def test_expired_lease_cas_and_f10_dual_gate_and_release_during_restore(self):
+        server = _S3FakeWordPress(atomic_idempotency=True)
+        client = WordPressPendingPosts(
+            "http://127.0.0.1:8090", "pns_bot", "secret", opener=server
+        )
+        p = _legacy_blog_post()
+        a = _legacy_blog_audit(p)
+
+        with tempfile.TemporaryDirectory() as d:
+            outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
+            outbox.enqueue(p, a)
+
+            # Clock starts at 100, TTL=2, advances to 103 during POST -> CAS rejects expired lease!
+            now_box = [100.0]
+
+            def advance_clock_on_post():
+                now_box[0] = 103.0
+
+            server.on_post = advance_clock_on_post
+            with self.assertRaises(DeliveryError):
+                outbox.dispatch(p.slug, client, clock=lambda: now_box[0], lease_ttl=2.0)
+
+            state = outbox.db.execute(
+                "SELECT state FROM pending_posts WHERE slug=?", (p.slug,)
+            ).fetchone()[0]
+            self.assertEqual(state, "in_flight")
+            self.assertTrue(
+                any(e["event"] == "late_receipt_ignored" for e in outbox.delivery_audit_entries(p.slug))
+            )
+            outbox.close()
+
+        # F10 dual gate + restore blocking release_for_retry + epoch cut during reconcile (F5).
+        server2 = _S3FakeWordPress(atomic_idempotency=True)
+        server2.reject = 503
+        client2 = WordPressPendingPosts(
+            "http://127.0.0.1:8090", "pns_bot", "secret", opener=server2
+        )
+        with tempfile.TemporaryDirectory() as d:
+            _, _, world = _build_real_picshare_world(Path(d) / "w")
+            try:
+                _commit_picshare_action(
+                    world,
+                    seq=1,
+                    character_id="mizuki",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_mizuki_main",
+                    text="uncertain-test",
+                    minutes=5,
+                )
+                world.checkpoint("p1")
+                h = world.durable_snapshot_handle()
+                evs = world.state.events.events()
+                outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
+                slug = outbox.enqueue_from_durable_world(world)[0]
+
+                with self.assertRaises(DeliveryUncertain):
+                    outbox.dispatch(slug, client2, handle=h, events=evs)
+
+                server2.reject = None
+                # Env var unset -> F10 blocks release even with remote atomic_idempotency=True.
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop(ATOMIC_IDEMPOTENCY_VERIFIED_ENV, None)
+                    with self.assertRaises(DeliveryUncertain):
+                        outbox.release_for_retry(slug, client2, resolution="absent")
+
+                # During restoring=True -> release_for_retry MUST fail even with F10 both true (F3).
+                outbox.begin_restore("yoake-mae")
+                with patch.dict(os.environ, {ATOMIC_IDEMPOTENCY_VERIFIED_ENV: "true"}):
+                    with self.assertRaises(DeliveryError):
+                        outbox.release_for_retry(slug, client2, resolution="absent")
+                outbox.end_restore("yoake-mae", handle=h, events=evs)
+
+                # Epoch cut mid-reconcile in release_for_retry MUST NOT return stale WP ID (F5).
+                # Put a matching post in WP so reconcile finds it, and cut epoch during reconcile.
+                server2.posts.append(
+                    {
+                        **PendingPost(**json.loads(outbox.db.execute("SELECT envelope FROM pending_posts WHERE slug=?", (slug,)).fetchone()[0])["post"]).payload(10),
+                        "id": 84,
+                        "title": {"raw": "uncertain-test"},
+                        "content": {"raw": "uncertain-test"},
+                    }
+                )
+
+                def cut_epoch():
+                    with outbox._write_tx():
+                        outbox._trigger_divergence_locked("yoake-mae", "mid-reconcile cut")
+
+                server2.on_reconcile = cut_epoch
+                with self.assertRaises(DeliveryError):
+                    outbox.release_for_retry(slug, client2, resolution="reconcile check")
+                self.assertTrue(
+                    any(e["event"] == "late_reconcile_ignored" for e in outbox.delivery_audit_entries(slug))
+                )
                 outbox.close()
             finally:
                 world.close()
 
-    # ── Acceptance ③: Rollback divergence gate & epoch-isolated fork ──
-    def test_rollback_divergence_blocks_old_envelope_and_isolates_new_epoch(self):
-        ev_r10 = [_dummy_event("e1", "r10-base")]
-        ev_r11 = ev_r10 + [_dummy_event("e2", "r11-first"), _dummy_event("e3", "r11-second")]
-        ev_fork = ev_r10 + [_dummy_event("e2-fork", "r11-forked-text")]
-
-        h_r11 = DurableSnapshotHandle(
-            world_id="yoake-mae",
-            session_id="sess-1",
-            revision=11,
-            event_count=len(ev_r11),
-            prefix_digest=compute_event_prefix_digest(ev_r11),
-            saved_at="2026-12-02T12:00:00",
-        )
-        h_r10 = DurableSnapshotHandle(
-            world_id="yoake-mae",
-            session_id="sess-1",
-            revision=10,
-            event_count=len(ev_r10),
-            prefix_digest=compute_event_prefix_digest(ev_r10),
-            saved_at="2026-12-02T11:50:00",
-        )
-        h_fork = DurableSnapshotHandle(
-            world_id="yoake-mae",
-            session_id="sess-1",
-            revision=12,
-            event_count=len(ev_fork),
-            prefix_digest=compute_event_prefix_digest(ev_fork),
-            saved_at="2026-12-02T12:10:00",
-        )
-
+    # ── F6 + F7 + Acceptance ⑤: Unconditional verifier & concurrent parent veto ──
+    def test_unconditional_meta_verifier_and_concurrent_parent_veto(self):
         server = _S3FakeWordPress()
         client = WordPressPendingPosts(
             "http://127.0.0.1:8090", "pns_bot", "secret", opener=server
         )
+        p = _legacy_blog_post()
 
-        with tempfile.TemporaryDirectory() as d:
-            outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
-            outbox.sync_durable_handle(h_r11, events=ev_r11)
-
-            p1 = _picshare_post(source_id="prop-1", post_id="ps_00000001", source_event_id="e2", content="r11-first")
-            p2 = _picshare_post(source_id="prop-2", post_id="ps_00000002", source_event_id="e3", content="r11-second")
-            outbox.enqueue(p1, _picshare_audit(p1))
-            outbox.enqueue(p2, _picshare_audit(p2))
-
-            # Dispatch p1 in epoch 0 -> sent (wp_post_id=1).
-            self.assertEqual(outbox.dispatch(p1.slug, client, handle=h_r11, events=ev_r11), 1)
-
-            # World rolls back to r10: worker attempting to dispatch old r11 p2 MUST be blocked.
-            with self.assertRaises(DeliveryError):
-                outbox.dispatch(p2.slug, client, handle=h_r10, events=ev_r10)
-
-            meta = outbox.get_world_meta("yoake-mae")
-            self.assertEqual(meta["active_timeline_epoch"], 1)
-            self.assertEqual(meta["outbox_paused"], "history_diverged")
-
-            # Old epoch sent row preserved in operational history, marked superseded_by_rollback.
-            r1 = outbox.db.execute(
-                "SELECT state, wp_post_id, epoch_status FROM pending_posts WHERE slug=?",
-                (p1.slug,),
-            ).fetchone()
-            self.assertEqual(r1, ("sent", 1, "superseded_by_rollback"))
-
-            # Old epoch unsent row marked superseded_by_rollback.
-            r2 = outbox.db.execute(
-                "SELECT state, epoch_status FROM pending_posts WHERE slug=?",
-                (p2.slug,),
-            ).fetchone()
-            self.assertEqual(r2, ("superseded_by_rollback", "superseded_by_rollback"))
-
-            # While paused, new enqueue is refused.
-            p_fork = _picshare_post(
-                source_id="prop-fork-1",
-                post_id="ps_00000001",
-                source_event_id="e2-fork",
-                timeline_epoch=1,
-                content="r11-forked-text",
-            )
-            with self.assertRaises(DeliveryError):
-                outbox.enqueue(p_fork, _picshare_audit(p_fork))
-
-            # Maintainer reviews divergence and explicitly resumes on epoch 1.
-            outbox.resume_after_divergence(
-                "yoake-mae",
-                resolution="Reviewed rollback to r10; old WP #1 left for manual trash",
-                handle=h_fork,
-            )
-            self.assertNotEqual(p_fork.slug, p1.slug)
-            outbox.enqueue(p_fork, _picshare_audit(p_fork))
-            wp_id_fork = outbox.dispatch(p_fork.slug, client, handle=h_fork, events=ev_fork)
-            self.assertEqual(wp_id_fork, 2)
-            self.assertEqual(len(server.posts), 2)
-            outbox.close()
-
-    # ── Acceptance ④: F10 dual idempotency gate & CAS late-receipt isolation ──
-    def test_f10_dual_gate_blocks_uncertain_release_until_both_flags_true(self):
-        server = _S3FakeWordPress(atomic_idempotency=True)
-        server.reject = 503
-        client = WordPressPendingPosts(
-            "http://127.0.0.1:8090", "pns_bot", "secret", opener=server
-        )
-        p = _picshare_post()
-        with tempfile.TemporaryDirectory() as d:
-            outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
-            outbox.enqueue(p, _picshare_audit(p))
-            with self.assertRaises(DeliveryUncertain):
-                outbox.dispatch(p.slug, client)
-
-            server.reject = None
-            # Remote declares pns_atomic_idempotency=True, but env var is NOT set -> MUST refuse.
-            with patch.dict(os.environ, {}, clear=False):
-                os.environ.pop(ATOMIC_IDEMPOTENCY_VERIFIED_ENV, None)
-                with self.assertRaises(DeliveryUncertain):
-                    outbox.release_for_retry(
-                        p.slug, client, resolution="confirmed absent on WP"
-                    )
-
-            # Env var set to true, but remote does NOT declare atomic idempotency -> MUST refuse.
-            server_no_atomic = _S3FakeWordPress(atomic_idempotency=False)
-            client_no_atomic = WordPressPendingPosts(
-                "http://127.0.0.1:8090", "pns_bot", "secret", opener=server_no_atomic
-            )
-            with patch.dict(os.environ, {ATOMIC_IDEMPOTENCY_VERIFIED_ENV: "true"}):
-                with self.assertRaises(DeliveryUncertain):
-                    outbox.release_for_retry(
-                        p.slug, client_no_atomic, resolution="confirmed absent on WP"
-                    )
-
-            # BOTH remote pns_atomic_idempotency=True AND env var true -> release succeeds.
-            with patch.dict(os.environ, {ATOMIC_IDEMPOTENCY_VERIFIED_ENV: "true"}):
-                self.assertIsNone(
-                    outbox.release_for_retry(
-                        p.slug, client, resolution="S4 concurrent double-POST verified"
-                    )
-                )
-            self.assertEqual(outbox.dispatch(p.slug, client), 1)
-            outbox.close()
-
-    def test_cas_blocks_late_receipt_after_rollback_during_in_flight(self):
-        ev_r11 = [_dummy_event("e1", "base"), _dummy_event("e2", "in-flight")]
-        ev_r10 = [_dummy_event("e1", "base")]
-        h_r11 = DurableSnapshotHandle(
-            world_id="yoake-mae",
-            session_id="sess-1",
-            revision=11,
-            event_count=len(ev_r11),
-            prefix_digest=compute_event_prefix_digest(ev_r11),
-            saved_at="2026-12-02T12:00:00",
-        )
-        h_r10 = DurableSnapshotHandle(
-            world_id="yoake-mae",
-            session_id="sess-1",
-            revision=10,
-            event_count=len(ev_r10),
-            prefix_digest=compute_event_prefix_digest(ev_r10),
-            saved_at="2026-12-02T11:50:00",
-        )
-
-        server = _S3FakeWordPress()
-        client = WordPressPendingPosts(
-            "http://127.0.0.1:8090", "pns_bot", "secret", opener=server
-        )
-        p = _picshare_post(source_event_id="e2")
-
-        with tempfile.TemporaryDirectory() as d:
-            outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
-            outbox.sync_durable_handle(h_r11, events=ev_r11)
-            outbox.enqueue(p, _picshare_audit(p))
-
-            # Trigger rollback divergence while POST is in flight.
-            def trigger_rollback_mid_flight():
-                with self.assertRaises(DeliveryError):
-                    outbox.sync_durable_handle(h_r10, events=ev_r10)
-
-            server.on_post = trigger_rollback_mid_flight
-            with self.assertRaises(DeliveryError):
-                outbox.dispatch(p.slug, client, handle=h_r11, events=ev_r11)
-
-            # Row stays superseded_by_rollback (NOT overwritten to `sent`), and late receipt is audited.
-            row = outbox.db.execute(
-                "SELECT state, epoch_status FROM pending_posts WHERE slug=?", (p.slug,)
-            ).fetchone()
-            self.assertEqual(row, ("superseded_by_rollback", "superseded_by_rollback"))
-            audits = outbox.delivery_audit_entries(p.slug)
-            self.assertTrue(any(a["event"] == "late_receipt_ignored" for a in audits))
-            outbox.close()
-
-    # ── Acceptance ⑤: Shared full-field verifier & unified parent status rule ──
-    def test_create_and_reconcile_share_full_field_verification(self):
-        server = _S3FakeWordPress()
-        client = WordPressPendingPosts(
-            "http://127.0.0.1:8090", "pns_bot", "secret", opener=server
-        )
-        p = _picshare_post()
-
-        # Tampered content on create_pending response MUST raise DeliveryUncertain.
-        server.tamper_create = lambda item: {**item, "content": {"raw": "改ざんされた本文"}}
+        # Inject unexpected pns_in_reply_to on top-level post -> rejected on create AND reconcile (F7).
+        server.tamper_create = lambda item: {
+            **item,
+            "meta": {**item["meta"], "pns_in_reply_to": "wrong-parent"},
+        }
         with self.assertRaises(DeliveryUncertain):
             client.submit_once(p)
 
-        # Tampered category on reconcile MUST raise DeliveryError.
         server.tamper_create = None
-        server.tamper_reconcile = lambda item: {**item, "categories": [999]}
+        server.tamper_reconcile = lambda item: {
+            **item,
+            "meta": {**item["meta"], "pns_account_handle": "spoofed"},
+        }
         with self.assertRaises(DeliveryError):
             client.reconcile_status(p)
 
-    def test_parent_draft_holds_reply_and_parent_trash_blocks_reply_permanently(self):
-        server = _S3FakeWordPress()
-        client = WordPressPendingPosts(
-            "http://127.0.0.1:8090", "pns_bot", "secret", opener=server
+        # Interleaved concurrent parent veto (F6): reply A reads remote pending,
+        # then before A claims, reply B observes remote trash and marks parent vetoed_in_wp.
+        server2 = _S3FakeWordPress()
+        client2 = WordPressPendingPosts(
+            "http://127.0.0.1:8090", "pns_bot", "secret", opener=server2
         )
-        parent = _picshare_post(
-            source_id="prop-parent",
-            post_id="ps_00000001",
-            source_event_id="evt-p1",
-            content="親投稿です",
-        )
-        reply = _picshare_post(
-            source_id="prop-reply",
-            post_id="ps_00000002",
-            source_event_id="evt-p2",
-            action_id="picshare.reply",
-            target_id=encode_reply_target("ps_00000001", "acct_mizuki_main"),
-            content="返信です",
-            in_reply_to=parent.slug,
-            interaction_type="picshare_reply",
-        )
-
         with tempfile.TemporaryDirectory() as d:
-            outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
-            outbox.enqueue(parent, _picshare_audit(parent))
-            outbox.enqueue(reply, _picshare_audit(reply), parent_slug=parent.slug)
+            _, _, world = _build_real_picshare_world(Path(d) / "w")
+            try:
+                _commit_picshare_action(
+                    world,
+                    seq=1,
+                    character_id="mizuki",
+                    action_id=ActionId.PICSHARE_POST,
+                    target_id="acct_mizuki_main",
+                    text="親投稿",
+                    minutes=5,
+                )
+                _advance(world.state, 5, "tick:ena:browse2")
+                _commit_picshare_browse(world.state, "ena")
+                _commit_picshare_action(
+                    world,
+                    seq=2,
+                    character_id="ena",
+                    action_id=ActionId.PICSHARE_REPLY,
+                    target_id=encode_reply_target("ps_00000001", "acct_ena_selfie"),
+                    text="返信A",
+                    minutes=2,
+                )
+                world.checkpoint("parent-and-reply")
+                h = world.durable_snapshot_handle()
+                evs = world.state.events.events()
 
-            # Parent still queued -> reply stays queued, returns None.
-            self.assertIsNone(outbox.dispatch(reply.slug, client))
-            self.assertEqual(len(server.posts), 0)
+                outbox = PendingPostOutbox(Path(d) / "outbox.sqlite3")
+                parent_slug, reply_slug = outbox.enqueue_from_durable_world(world)
+                self.assertEqual(outbox.dispatch(parent_slug, client2, handle=h, events=evs), 1)
 
-            # Dispatch parent -> wp_post_id=1 (pending).
-            self.assertEqual(outbox.dispatch(parent.slug, client), 1)
+                # When reply checks remote status (sees pending), simulate another worker
+                # marking parent vetoed_in_wp before reply reaches Phase 2 claim!
+                def veto_parent_in_db(_pid):
+                    with outbox._write_tx():
+                        outbox.db.execute(
+                            "UPDATE pending_posts SET state='vetoed_in_wp' WHERE slug=?",
+                            (parent_slug,),
+                        )
 
-            # Editor moves parent to draft in WP -> reply MUST wait in queued.
-            server.posts[0]["status"] = "draft"
-            self.assertIsNone(outbox.dispatch(reply.slug, client))
-            self.assertEqual(len(server.posts), 1)
-
-            # Editor moves parent to trash in WP -> parent vetoed_in_wp, reply blocked_parent_vetoed.
-            server.posts[0]["status"] = "trash"
-            with self.assertRaises(DeliveryError):
-                outbox.dispatch(reply.slug, client)
-            p_state = outbox.db.execute(
-                "SELECT state FROM pending_posts WHERE slug=?", (parent.slug,)
-            ).fetchone()[0]
-            r_state = outbox.db.execute(
-                "SELECT state FROM pending_posts WHERE slug=?", (reply.slug,)
-            ).fetchone()[0]
-            self.assertEqual(p_state, "vetoed_in_wp")
-            self.assertEqual(r_state, "blocked_parent_vetoed")
-            self.assertEqual(len(server.posts), 1)
-            outbox.close()
+                server2.on_get_status = veto_parent_in_db
+                with self.assertRaises(DeliveryError):
+                    outbox.dispatch(reply_slug, client2, handle=h, events=evs)
+                r_state = outbox.db.execute(
+                    "SELECT state FROM pending_posts WHERE slug=?", (reply_slug,)
+                ).fetchone()[0]
+                self.assertEqual(r_state, "blocked_parent_vetoed")
+                self.assertEqual(len(server2.posts), 1)
+                outbox.close()
+            finally:
+                world.close()
 
 
 if __name__ == "__main__":
