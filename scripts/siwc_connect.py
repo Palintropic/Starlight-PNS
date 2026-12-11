@@ -121,6 +121,28 @@ def build_authorize_url(
     return f"{SIWC_AUTHORIZE_URL}?{urllib.parse.urlencode(params)}"
 
 
+_KNOWN_OAUTH_ERRORS = frozenset(
+    {
+        "access_denied",
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+        "server_error",
+        "temporarily_unavailable",
+        "login_required",
+        "consent_required",
+        "interaction_required",
+    }
+)
+
+
+def _sanitize_oauth_error(raw: Any) -> str:
+    return raw if isinstance(raw, str) and raw in _KNOWN_OAUTH_ERRORS else "unknown"
+
+
 def validate_callback_params(
     query: Mapping[str, Sequence[str]],
     attempt: PendingAuthAttempt,
@@ -134,8 +156,7 @@ def validate_callback_params(
     if error:
         if error == "access_denied":
             raise SiwcAuthError("授权已取消（access_denied），未换取令牌")
-        safe_err = error if error.isascii() and len(error) <= 48 and all(c.isalnum() or c in "_-" for c in error) else "unknown"
-        raise SiwcAuthError(f"授权回调返回错误：{safe_err}")
+        raise SiwcAuthError(f"授权回调返回错误：{_sanitize_oauth_error(error)}")
 
     code = (query.get("code") or [""])[0]
     if not code:
@@ -177,14 +198,7 @@ def exchange_code_for_profile(
     )
     if status != 200:
         err_code = payload.get("error") if isinstance(payload, dict) else None
-        safe_code = (
-            err_code
-            if isinstance(err_code, str)
-            and 1 <= len(err_code) <= 48
-            and err_code.isascii()
-            and all(c.isalnum() or c in "_-" for c in err_code)
-            else "unknown"
-        )
+        safe_code = _sanitize_oauth_error(err_code)
         if safe_code == "invalid_grant":
             raise SiwcAuthError("授权码无效或已过期（invalid_grant），请重新运行 siwc_connect.py")
         raise SiwcAuthError(f"换取令牌失败（HTTP {status}，error={safe_code}）")

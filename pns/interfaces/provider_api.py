@@ -150,6 +150,9 @@ def _check(before: ProviderDocument, after: ProviderDocument, catalog: AccountCa
     except ProviderSettingsError as e:
         raise _error(400, "invalid_settings", str(e)) from None
     live = BOUNDARY.active()
+    if not lines_change and any(line.card == "siwc" for line in (live.models.generation, live.models.judge)):
+        # 生效线路是 SIWC 且本次只是编辑备用卡片：不强迫发布校验去刷新可能已过期的 SIWC 令牌。
+        return False
     try:
         validate_settings(live.models, live.accounts)
         live_usable = True

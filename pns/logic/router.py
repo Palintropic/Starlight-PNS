@@ -451,10 +451,14 @@ def judge(
             "evaluator_provider": evaluator_provider,
         }
     except Exception as exc:
+        from pns.logic.openai_responses import SiwcResponsesError
+        from pns.runtime.provider_settings import ProviderSettingsError
         from pns.runtime.siwc_profile import SiwcAuthError, SiwcRefreshError
 
-        if isinstance(exc, (SiwcAuthError, SiwcRefreshError)):
-            # SIWC 鉴权/刷新异常只含固定脱敏文案，必须上抛以阻止把未通过判分的回合写进世界历史。
+        if isinstance(exc, (SiwcAuthError, SiwcRefreshError, SiwcResponsesError)) or (
+            isinstance(exc, ProviderSettingsError) and getattr(judge_settings, "api_format", None) == "openai_siwc"
+        ):
+            # SIWC 鉴权/刷新/配置/流失败只含固定脱敏文案，必须上抛以阻止把未通过判分的回合写进世界历史。
             raise
         # 这个客户端**收到过 API Key**，所以从它出来的异常是不可信数据：
         # 消息里可能带着 key（"provider rejected sk-…" 是真实形状），类型名

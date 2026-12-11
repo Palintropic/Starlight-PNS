@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
@@ -54,9 +55,11 @@ ID_TOKEN_CLOCK_SKEW_SECONDS = 60
 # ASN.1 DER DigestInfo prefix for SHA-256 (RFC 8017 §9.2)
 _SHA256_DIGEST_INFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
 
-# Process-local per-path refresh locks so concurrent callers do not double-rotate refresh tokens.
+# Process-local per-path locks: _PATH_LOCKS serializes in-flight refresh POSTs,
+# _WRITE_LOCKS serializes disk mutations (refresh commit vs delete_profile).
 _LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: Dict[str, threading.Lock] = {}
+_WRITE_LOCKS: Dict[str, threading.RLock] = {}
 _LOGOUT_EPOCHS: Dict[str, int] = {}
 
 
@@ -79,6 +82,16 @@ def _lock_for(settings_dir: Path) -> threading.Lock:
         if lock is None:
             lock = threading.Lock()
             _PATH_LOCKS[key] = lock
+        return lock
+
+
+def _write_lock_for(settings_dir: Path) -> threading.RLock:
+    key = _path_key(settings_dir)
+    with _LOCKS_GUARD:
+        lock = _WRITE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _WRITE_LOCKS[key] = lock
         return lock
 
 
@@ -508,14 +521,43 @@ def save_profile(
     )
 
 
+@contextmanager
+def _file_mutex(settings_dir: Path):
+    """Cross-process advisory lock on POSIX (no-op fallback on Windows) layered under _lock_for."""
+    try:
+        import fcntl  # type: ignore[import-not-found]
+    except ImportError:
+        yield
+        return
+    lock_dir = Path(settings_dir)
+    if not lock_dir.exists():
+        yield
+        return
+    lock_path = lock_dir / ".siwc_profiles.lock"
+    try:
+        handle = open(lock_path, "a+b")
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
 def delete_profile(settings_dir: Path) -> bool:
     """Delete `siwc_profiles.json` (keeps `siwc_host.id`, does not touch `provider.json`)."""
     settings_dir = Path(settings_dir)
     _bump_logout_epoch(settings_dir)
-    path = settings_dir / SIWC_PROFILES_FILE
-    existed = path.exists()
-    durable_unlink(path)
-    return existed
+    with _write_lock_for(settings_dir), _file_mutex(settings_dir):
+        path = settings_dir / SIWC_PROFILES_FILE
+        existed = path.exists()
+        durable_unlink(path)
+        return existed
 
 
 def disconnected_public_dict(*, model: str = SIWC_DEFAULT_MODEL) -> Dict[str, Any]:
@@ -635,15 +677,6 @@ def refresh_profile(
         if status != 200:
             raise SiwcRefreshError("ChatGPT 套餐令牌刷新被拒绝，请重新运行 scripts/siwc_connect.py")
 
-        # Abort commit if logout / profile deletion occurred while the refresh POST was in flight.
-        if _logout_epoch(settings_dir) != epoch_before:
-            raise SiwcRefreshError("刷新期间凭据已登出，放弃写入")
-        live_doc = read_profiles(settings_dir)
-        if live_doc is None or profile_id not in live_doc.profiles:
-            raise SiwcRefreshError("刷新期间凭据已被删除，放弃写入")
-        if live_doc.profiles[profile_id].subject != current.subject:
-            raise SiwcRefreshError("刷新期间本地账户已变更，放弃写入")
-
         new_access = payload.get("access_token")
         if not isinstance(new_access, str) or not new_access:
             raise SiwcRefreshError("令牌刷新响应缺少 access_token")
@@ -685,19 +718,29 @@ def refresh_profile(
             new_token_type if isinstance(new_token_type, str) and new_token_type else current.token_type
         )
 
-        updated = replace(
-            current,
-            email=email,
-            id_token=id_secret,
-            access_token=Secret(new_access),
-            refresh_token=refresh_secret,
-            token_type=token_type,
-            expires_at=new_expires_at,
-            scopes=new_scopes,
-            saved_at=_format_utc(ts_now),
-        )
-        save_profile(settings_dir, updated, host_id=doc.host_id)
-        return updated
+        # Hold write lock + cross-process file lock across the final logout/existence check and save_profile commit.
+        with _write_lock_for(settings_dir), _file_mutex(settings_dir):
+            if _logout_epoch(settings_dir) != epoch_before:
+                raise SiwcRefreshError("刷新期间凭据已登出，放弃写入")
+            live_doc = read_profiles(settings_dir)
+            if live_doc is None or profile_id not in live_doc.profiles:
+                raise SiwcRefreshError("刷新期间凭据已被删除，放弃写入")
+            if live_doc.profiles[profile_id].subject != current.subject:
+                raise SiwcRefreshError("刷新期间本地账户已变更，放弃写入")
+
+            updated = replace(
+                current,
+                email=email,
+                id_token=id_secret,
+                access_token=Secret(new_access),
+                refresh_token=refresh_secret,
+                token_type=token_type,
+                expires_at=new_expires_at,
+                scopes=new_scopes,
+                saved_at=_format_utc(ts_now),
+            )
+            save_profile(settings_dir, updated, host_id=doc.host_id)
+            return updated
 
 
 # ── SiwcSecret ───────────────────────────────────────────────────────────

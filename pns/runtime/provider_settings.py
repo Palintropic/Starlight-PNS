@@ -652,8 +652,6 @@ def _parse_card(card_id: str, raw: Any, catalog: AccountCatalog, *, allow_legacy
     _check_url_shape(fields["base_url"], label, allow_legacy_url=allow_legacy_url)
     if catalog.get(fields["account"]) is None:
         raise ProviderSettingsError(f"{label} 引用的账户不存在")
-    if fields["account"] == SIWC_ACCOUNT:
-        raise ProviderSettingsError(f"{label} 不能挂到内建的 siwc 账户上（API Key 与 ChatGPT 套餐分账）")
     created_at = raw.get("created_at", "")
     if not isinstance(created_at, str):
         raise ProviderSettingsError(f"{label} 的 created_at 不合法")
@@ -1209,6 +1207,10 @@ def put_card(
     raw["judge_thinking"] = request.get("judge_thinking")
     raw["created_at"] = current.created_at if current is not None else _now()
     card = _parse_card(card_id, raw, catalog)
+    if card.account == SIWC_ACCOUNT:
+        acc = catalog.get(SIWC_ACCOUNT)
+        if acc is None or acc.kind == "siwc":
+            raise ProviderSettingsError("普通卡片不能挂到内建的 siwc 账户上（API Key 与 ChatGPT 套餐分账）")
     if current is None or current.account != card.account:
         if catalog.get(card.account).retired:
             raise ProviderSettingsError("不能挂到已退役的账户上")

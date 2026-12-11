@@ -282,9 +282,14 @@ class SessionRuntime:
         judge_meter = None
         if usage_ledger is not None or any(line.api_format == "openai_siwc" for line in lines):
             from pns.interfaces.usage_meter import MeteredClient, UsageMeter
+            from pns.runtime import content_registry as _cr
             from pns.runtime.usage_ledger import UsageLedger
 
-            ledger = usage_ledger if usage_ledger is not None else UsageLedger(Path(history_dir).parent / "usage")
+            ledger = (
+                usage_ledger
+                if usage_ledger is not None
+                else UsageLedger(_cr.SETTINGS_DIR.parent / "usage")
+            )
 
             def _multiplier_of(line) -> Optional[str]:
                 account = registry.accounts.get(line.account)
@@ -472,7 +477,10 @@ class SessionRuntime:
                                 correction_applied=correction_applied,
                                 registry=self.registry,
                             )
-                            op.settle(res.get("drift_type") not in ("error", "解析失败"))
+                            op.settle(
+                                res.get("drift_type") not in ("error", "解析失败")
+                                and bool(res.get("dimensions_complete", True))
+                            )
                             return res
 
                     result = await asyncio.to_thread(_do_judge)
@@ -490,6 +498,14 @@ class SessionRuntime:
                     )
             except Exception as e:
                 message = _call_failure_message("判分", e, self.max_tokens)
+                self.state.record_error(message)
+                yield {"type": "error", "turn": turn, "message": message}
+                break
+            if (
+                self.registry.models.judge.api_format == "openai_siwc"
+                and result.get("drift_type") == "error"
+            ):
+                message = "判分调用失败：ChatGPT 套餐判分未完成，本轮未提交"
                 self.state.record_error(message)
                 yield {"type": "error", "turn": turn, "message": message}
                 break

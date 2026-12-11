@@ -701,6 +701,113 @@ class SiwcProviderSettingsAndMeterTests(unittest.TestCase):
         self.assertEqual(len(rt2.state.turns), 0)
         self.assertFalse((self.root / "drift2.jsonl").exists())
 
+        # 3) Judge SSE response.failed must also abort turn and commit 0 turns.
+        def fake_create_client_judge_failed(api_key=None, *, settings=None):
+            is_judge = settings is not None and settings.name == "judge"
+
+            def create(**kw):
+                if is_judge:
+                    return iter(
+                        [
+                            {
+                                "type": "response.failed",
+                                "response": SimpleNamespace(status="failed", usage=usage_obj),
+                            }
+                        ]
+                    )
+                return iter(
+                    [
+                        {"type": "response.output_text.delta", "delta": "嗯，我在。"},
+                        {"type": "response.completed", "response": SimpleNamespace(status="completed", usage=usage_obj)},
+                    ]
+                )
+
+            return _FakeClient(create)
+
+        ledger3 = UsageLedger(self.root / "usage_session3")
+        with patch("pns.logic.router.create_client", side_effect=fake_create_client_judge_failed):
+            rt3 = SessionRuntime.create(
+                {"characters": ["ena", "mizuki"], "max_turns": 1, "api_delay": 0},
+                registry=registry,
+                history_dir=self.root / "hist3",
+                drift_scores_file=self.root / "drift3.jsonl",
+                usage_ledger=ledger3,
+            )
+            msgs3 = asyncio.run(_collect_async(rt3.run()))
+
+        self.assertTrue(any(m.get("type") == "error" for m in msgs3))
+        self.assertFalse(any(m.get("type") == "turn" for m in msgs3))
+        self.assertEqual(len(rt3.state.turns), 0)
+        rows3, bad3 = ledger3.read()
+        self.assertEqual(bad3, 0)
+        self.assertTrue(any(r.path == "judge" and r.usage is not None and r.usage.fresh_input == 40 for r in rows3))
+
+    def test_handle_update_token_failure_does_not_advance_token_and_retry_order(self):
+        attempts = []
+
+        def flaky_factory(tok: str, base_url: str = openai_responses.SIWC_BASE_URL):
+            attempts.append(tok)
+            if tok == "tok_new" and attempts.count("tok_new") == 1:
+                raise RuntimeError("transient build failure")
+            return _FakeClient(lambda **kw: iter([]))
+
+        handle = openai_responses._SiwcClientHandle("tok_old", factory=flaky_factory)
+        with self.assertRaises(RuntimeError):
+            handle.update_token("tok_new")
+        # _token must still be tok_old so a subsequent call actually rebuilds instead of skipping.
+        self.assertEqual(handle.api_key, "tok_old")
+        handle.update_token("tok_new")
+        self.assertEqual(handle.api_key, "tok_new")
+        self.assertEqual(attempts, ["tok_old", "tok_new", "tok_new"])
+
+    def test_legacy_user_siwc_account_and_card_still_load(self):
+        import json
+        from pns.runtime.provider_settings import load_accounts, read_document
+
+        self.settings_dir.mkdir(parents=True, exist_ok=True)
+        (self.settings_dir / "accounts.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "accounts": {
+                        "siwc": {
+                            "name": "Legacy Custom",
+                            "kind": "other",
+                            "balance": "manual",
+                            "currency": "CNY",
+                            "multiplier": "1",
+                            "created_at": "2026-10-01T00:00:00+00:00",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.settings_dir / "provider.json").write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "updated_by": "legacy",
+                    "cards": {
+                        "c-old": {
+                            "name": "Legacy Card",
+                            "account": "siwc",
+                            "api_format": "openai",
+                            "base_url": "https://api.example.com/v1",
+                            "model": "m",
+                            "token": "sk-legacy-1234",
+                            "created_at": "2026-10-01T00:00:00+00:00",
+                        }
+                    },
+                    "active": {"generation": "c-old", "judge": {"follow": "generation"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        catalog = load_accounts(self.settings_dir)
+        doc = read_document(self.settings_dir, catalog)
+        self.assertIn("c-old", doc.cards)
+
 
 async def _collect_async(aiter):
     out = []

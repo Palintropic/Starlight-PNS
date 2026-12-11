@@ -8,6 +8,7 @@
 #   - On HTTP 401: refresh via SiwcSecret.reveal(force_refresh=True) and retry ONCE.
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, List, Mapping, Optional, Sequence
 
@@ -18,6 +19,10 @@ SIWC_BASE_URL = SIWC_RESOURCE
 
 class ResponsesIncompleteError(ValueError):
     """Stream ended with status='incomplete' (mapped to GenerationTruncated by caller)."""
+
+
+class SiwcResponsesError(RuntimeError):
+    """SIWC Responses stream failed or ended prematurely (fixed message, no token leakage)."""
 
 
 @dataclass(frozen=True)
@@ -35,7 +40,7 @@ def _build_raw_openai_client(access_token: str, base_url: str = SIWC_BASE_URL) -
 
 
 class _SiwcClientHandle:
-    """Proxy around an OpenAI Responses client whose inner client swaps when the bearer token changes."""
+    """Thread-safe proxy around an OpenAI Responses client whose inner client swaps on token change."""
 
     def __init__(
         self,
@@ -44,6 +49,7 @@ class _SiwcClientHandle:
         base_url: str = SIWC_BASE_URL,
         factory: Callable[[str, str], Any] = _build_raw_openai_client,
     ) -> None:
+        self._lock = threading.Lock()
         self._token = access_token
         self._base_url = base_url
         self._factory = factory
@@ -51,15 +57,22 @@ class _SiwcClientHandle:
 
     @property
     def api_key(self) -> str:
-        return self._token
+        with self._lock:
+            return self._token
 
     def update_token(self, new_token: str) -> None:
-        if new_token != self._token:
+        with self._lock:
+            if new_token == self._token:
+                return
+            # Build first so a constructor failure never leaves _token ahead of _inner.
+            new_inner = self._factory(new_token, self._base_url)
+            self._inner = new_inner
             self._token = new_token
-            self._inner = self._factory(new_token, self._base_url)
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
+        with self._lock:
+            inner = self._inner
+        return getattr(inner, name)
 
 
 def create_responses_client(access_token: str, *, base_url: str = SIWC_BASE_URL) -> Any:
@@ -157,7 +170,7 @@ def _consume_stream(stream: Any) -> ResponsesResult:
             failed_seen = True
 
     if failed_seen or final_status == "failed":
-        raise RuntimeError("SIWC Responses 请求返回 failed 状态")
+        raise SiwcResponsesError("SIWC Responses 请求返回 failed 状态")
 
     if final_status == "incomplete":
         reason = _extract_incomplete_reason(final_response)
@@ -166,7 +179,7 @@ def _consume_stream(stream: Any) -> ResponsesResult:
         )
 
     if final_status != "completed":
-        raise RuntimeError("SIWC Responses 流在收到 completed 事件前意外结束")
+        raise SiwcResponsesError("SIWC Responses 流在收到 completed 事件前意外结束")
 
     text = "".join(text_parts)
     if not text and final_response is not None:

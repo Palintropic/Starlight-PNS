@@ -25,6 +25,7 @@ import threading
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any, Callable, Iterator, List, Mapping, Optional
 
@@ -180,16 +181,17 @@ class UsageMeter:
             return
         outcome = op.outcome if op.outcome is not None else OPERATION_UNUSABLE
         prices = self._prices.get(op.model)
-        at = self._ledger.now()
-        for call in op.calls:
+        base_at = self._ledger.now()
+        for idx, call in enumerate(op.calls):
             # 同一 operation 内先失败再重试成功时（如 SIWC 401 刷新重试），失败的那一次传输
-            # 必须记作 OPERATION_FAILED，才能满足 usage_ledger 的一致性约束（transport=error -> failed）。
+            # 必须记作 OPERATION_FAILED，且微秒单调递增保证按 at 排序时重试成功排在失败之后。
+            call_at = base_at + timedelta(microseconds=idx) if idx else base_at
             call_operation = (
                 OPERATION_FAILED if call.transport == TRANSPORT_ERROR else outcome
             )
             self._ledger.append(
                 LedgerRecord(
-                    at=at,
+                    at=call_at,
                     world_id=op.world_id,
                     character_id=op.character_id,
                     path=op.path,
@@ -283,7 +285,16 @@ class _MeteredResponsesStream:
             raise
         if not self._recorded:
             self._recorded = True
-            if terminal_type in ("response.completed", "response.incomplete"):
+            has_usage = (
+                final_response is not None
+                and (
+                    (isinstance(final_response, Mapping) and final_response.get("usage") is not None)
+                    or getattr(final_response, "usage", None) is not None
+                )
+            )
+            if terminal_type in ("response.completed", "response.incomplete") or (
+                terminal_type == "response.failed" and has_usage
+            ):
                 self._meter.record_response(final_response)
             else:
                 self._meter.record_error(
