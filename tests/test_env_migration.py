@@ -67,7 +67,7 @@ class EnvMigrationTests(_MigrationCase):
         })
         self.assertEqual(json.loads(self.anchors_bytes()), payload)
         self.assertTrue((self.usage / ANCHOR_FILE).exists())
-        self.assertEqual(set(load_accounts(self.settings).accounts), {"env", "mimo-main", "ds"})
+        self.assertEqual(set(load_accounts(self.settings).accounts), {"env", "siwc", "mimo-main", "ds"})
 
     def test_running_again_changes_nothing(self):
         self.migrate()

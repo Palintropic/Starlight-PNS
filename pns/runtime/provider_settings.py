@@ -334,14 +334,14 @@ def ensure_env_account(settings_dir: Path) -> Account:
     if existing is not None and existing.created_at:
         return existing
     created = env_account()
-    accounts = dict(catalog.accounts)
+    accounts = _persisted(catalog)
     accounts[ENV_ACCOUNT] = created
     durable_write(path, _dump(AccountCatalog(accounts=accounts).to_file()))
     return created
 
 
 def _persisted(catalog: AccountCatalog) -> Dict[str, Account]:
-    """要落盘的账户：内建但还没落过盘的 `env`（created_at 为空）不写进文件。"""
+    """要落盘的账户：内建但还没落过盘的 `env` / `siwc`（created_at 为空）不写进文件。"""
     return {aid: acc for aid, acc in catalog.accounts.items() if acc.created_at}
 
 

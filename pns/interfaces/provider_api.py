@@ -130,6 +130,7 @@ def _check(before: ProviderDocument, after: ProviderDocument, catalog: AccountCa
     """
     env = os.environ
     threshold = BOUNDARY.active().models.ooc_threshold
+    settings_dir = content_registry.SETTINGS_DIR
     try:
         old = settings_from_document(
             None if before.is_default else before, catalog, env, ooc_threshold=threshold,
