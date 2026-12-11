@@ -37,6 +37,9 @@ def create_client(api_key: str = None, *, settings=None):
     api_format = settings.api_format if settings is not None else API_FORMAT
     base_url = settings.base_url if settings is not None else BASE_URL
     key = api_key or (settings.token.reveal() if settings is not None else _get_api_key())
+    if api_format == "openai_siwc":
+        from pns.logic.openai_responses import create_responses_client
+        return create_responses_client(key, base_url=base_url)
     if api_format == "openai":
         from openai import OpenAI
         return OpenAI(api_key=key, base_url=base_url)
@@ -88,6 +91,19 @@ def _call(client, model: str, system: str, user_msg: str, *, settings=None) -> s
     api_format = settings.api_format if settings is not None else API_FORMAT
     base_url = settings.base_url if settings is not None else BASE_URL
     judge_thinking = getattr(settings, "judge_thinking", "auto") if settings is not None else "auto"
+    if api_format == "openai_siwc":
+        from pns.logic.openai_responses import complete_json
+        from pns.runtime.siwc_profile import SiwcSecret
+
+        tok = getattr(settings, "token", None) if settings is not None else None
+        secret = tok if isinstance(tok, SiwcSecret) else None
+        return complete_json(
+            client,
+            model=model,
+            instructions=system,
+            user_msg=user_msg,
+            secret=secret,
+        )
     if api_format == "openai":
         resp = client.chat.completions.create(
             model=model,

@@ -206,6 +206,9 @@ class UsageMeter:
             )
 
     def _cost(self, usage: Optional[Usage], prices: Optional[Prices]) -> Optional[float]:
+        # SIWC 计入 ChatGPT 套餐，没有 Platform 单价，账本费用记为 null（SIWC §6.4）。
+        if self._protocol == "openai_siwc":
+            return None
         cost = estimate_cost(usage, prices)
         if cost is None or self._multiplier is None:
             return cost
@@ -232,6 +235,40 @@ class UsageMeter:
         op.calls.append(_Call(TRANSPORT_ERROR, failure, None))
 
 
+class _MeteredResponsesStream:
+    """Wrap an OpenAI Responses SSE stream so usage/errors are recorded upon completion."""
+
+    def __init__(self, stream: Any, meter: UsageMeter) -> None:
+        self._stream = stream
+        self._meter = meter
+        self._recorded = False
+
+    def __iter__(self) -> Iterator[Any]:
+        final_response: Any = None
+        try:
+            for event in self._stream:
+                ev_type = (
+                    event.get("type")
+                    if isinstance(event, Mapping)
+                    else getattr(event, "type", "")
+                )
+                if ev_type in ("response.completed", "response.incomplete", "response.failed"):
+                    final_response = (
+                        event.get("response")
+                        if isinstance(event, Mapping)
+                        else getattr(event, "response", None)
+                    )
+                yield event
+        except Exception as e:
+            if not self._recorded:
+                self._recorded = True
+                self._meter.record_error(e)
+            raise
+        if not self._recorded:
+            self._recorded = True
+            self._meter.record_response(final_response)
+
+
 class _MeteredMethod:
     def __init__(self, meter: UsageMeter, method: Callable[..., Any]) -> None:
         self._meter = meter
@@ -247,6 +284,8 @@ class _MeteredMethod:
         except Exception as e:
             self._meter.record_error(e)
             raise
+        if self._meter.protocol == "openai_siwc" and kwargs.get("stream"):
+            return _MeteredResponsesStream(response, self._meter)
         self._meter.record_response(response)
         return response
 
@@ -269,14 +308,20 @@ class _Namespace:
         return _Namespace(self._meter, value, spec)
 
 
-# 只有这两条路径会真正向 provider 发请求。别的属性原样透传。
+# 只有这三条路径会真正向 provider 发请求。别的属性原样透传。
 _ANTHROPIC = {"messages": {"create": True}}
 _OPENAI = {"chat": {"completions": {"create": True}}}
+_OPENAI_SIWC = {"responses": {"create": True}}
 
 
 class MeteredClient(_Namespace):
     def __init__(self, client: Any, meter: UsageMeter) -> None:
-        spec = _OPENAI if meter.protocol == "openai" else _ANTHROPIC
+        if meter.protocol == "openai_siwc":
+            spec = _OPENAI_SIWC
+        elif meter.protocol == "openai":
+            spec = _OPENAI
+        else:
+            spec = _ANTHROPIC
         super().__init__(meter, client, spec)
 
 

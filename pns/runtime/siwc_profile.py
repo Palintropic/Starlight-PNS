@@ -1,0 +1,695 @@
+# pns/runtime/siwc_profile.py — SIWC (Sign in with ChatGPT) profile storage, OIDC verification & refresh
+#
+# Authority for `data/settings/siwc_profiles.json` (version 1) and `data/settings/siwc_host.id`.
+# Plaintext OAuth tokens live ONLY on disk in `siwc_profiles.json` (0600, atomic durable_write)
+# and are wrapped in `Secret` / `SiwcSecret` in memory. Error messages, logs, and public
+# projections never include raw tokens or raw OAuth responses.
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+
+from pns.runtime.provider_settings import ProviderSettingsError, Secret
+from pns.runtime.settings_files import durable_unlink, durable_write
+
+SIWC_PROFILES_FILE = "siwc_profiles.json"
+SIWC_HOST_ID_FILE = "siwc_host.id"
+SIWC_PROFILES_VERSION = 1
+DEFAULT_PROFILE_ID = "default"
+
+SIWC_ISSUER = "https://auth.openai.com"
+SIWC_AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize"
+SIWC_TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
+SIWC_JWKS_URL = "https://auth.openai.com/.well-known/jwks.json"
+SIWC_RESOURCE = "https://api.openai.com/v1"
+
+SIWC_DYNAMIC_CLIENT_ID = "dynamic_agent_client"
+SIWC_AGENT_NAME_HINT = "Starlight-PNS"
+SIWC_REQUIRED_DIRECT_SCOPE = "chatgpt.tokens.use.direct"
+SIWC_DEFAULT_SCOPES = (
+    "openid",
+    "profile",
+    "email",
+    "offline_access",
+    "resource.invoke",
+    SIWC_REQUIRED_DIRECT_SCOPE,
+)
+SIWC_DEFAULT_MODEL = "gpt-5.6-luna"
+
+REFRESH_SKEW_SECONDS = 60
+ID_TOKEN_CLOCK_SKEW_SECONDS = 60
+
+# ASN.1 DER DigestInfo prefix for SHA-256 (RFC 8017 §9.2)
+_SHA256_DIGEST_INFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
+
+# Process-local per-path refresh locks so concurrent callers do not double-rotate refresh tokens.
+_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: Dict[str, threading.Lock] = {}
+
+
+class SiwcAuthError(ProviderSettingsError):
+    """ID token verification or OAuth validation failed (fixed message, no token leakage)."""
+
+
+class SiwcRefreshError(RuntimeError):
+    """OAuth token refresh failed (fixed message, no raw token or response leakage)."""
+
+
+def _lock_for(settings_dir: Path) -> threading.Lock:
+    key = str(Path(settings_dir).resolve())
+    with _LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+def _utc_now(now: Optional[datetime] = None) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc)
+
+
+def _format_utc(dt: datetime) -> str:
+    return _utc_now(dt).isoformat()
+
+
+def _parse_utc(raw: str, *, field_name: str) -> datetime:
+    if not isinstance(raw, str) or not raw:
+        raise ProviderSettingsError(f"siwc_profiles.json 字段 {field_name} 不合法")
+    text = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        raise ProviderSettingsError(f"siwc_profiles.json 字段 {field_name} 时间格式不合法") from None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def mask_email(email: Optional[str]) -> Optional[str]:
+    if not email or "@" not in email:
+        return None
+    local, domain = email.split("@", 1)
+    if not local or not domain:
+        return None
+    return f"{local[0]}***@{domain}"
+
+
+# ── Host ID ──────────────────────────────────────────────────────────────
+
+
+def ensure_host_id(settings_dir: Path) -> str:
+    """Read or generate a stable ext_agent_host_id in `data/settings/siwc_host.id`."""
+    settings_dir = Path(settings_dir)
+    path = settings_dir / SIWC_HOST_ID_FILE
+    if path.exists():
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            raise ProviderSettingsError("siwc_host.id 读不出来") from None
+        if text:
+            return text
+    host_id = f"urn:uuid:{uuid.uuid4()}"
+    durable_write(path, (host_id + "\n").encode("utf-8"), anchor=settings_dir.parent)
+    return host_id
+
+
+# ── Pure-Python RS256 JWS / OIDC ID Token Verification ───────────────────
+
+
+def _b64url_decode(segment: str) -> bytes:
+    if not isinstance(segment, str) or not segment:
+        raise SiwcAuthError("ID token 格式不合法")
+    padding = "=" * ((4 - len(segment) % 4) % 4)
+    try:
+        return base64.urlsafe_b64decode(segment + padding)
+    except Exception:
+        raise SiwcAuthError("ID token base64 解码失败") from None
+
+
+def _verify_rs256_signature(signing_input: bytes, signature: bytes, jwk: Mapping[str, Any]) -> bool:
+    """Verify RSASSA-PKCS1-v1_5 with SHA-256 using JWK (n, e) in pure Python."""
+    if jwk.get("kty") != "RSA":
+        return False
+    n_raw = jwk.get("n")
+    e_raw = jwk.get("e")
+    if not isinstance(n_raw, str) or not isinstance(e_raw, str):
+        return False
+    n_bytes = _b64url_decode(n_raw)
+    e_bytes = _b64url_decode(e_raw)
+    n = int.from_bytes(n_bytes, "big")
+    e = int.from_bytes(e_bytes, "big")
+    k = (n.bit_length() + 7) // 8
+    if k < 128 or len(signature) != k:
+        return False
+    s = int.from_bytes(signature, "big")
+    if s >= n:
+        return False
+    m = pow(s, e, n)
+    em = m.to_bytes(k, "big")
+
+    digest = hashlib.sha256(signing_input).digest()
+    t = _SHA256_DIGEST_INFO_PREFIX + digest
+    ps_len = k - len(t) - 3
+    if ps_len < 8:
+        return False
+    expected_em = b"\x00\x01" + (b"\xff" * ps_len) + b"\x00" + t
+    return hmac.compare_digest(em, expected_em)
+
+
+def verify_id_token(
+    id_token: str,
+    *,
+    expected_issuer: str,
+    expected_audience: str,
+    jwks: Mapping[str, Any],
+    expected_nonce: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Verify OIDC ID token signature (RS256 via JWKS) and core claims."""
+    if not isinstance(id_token, str):
+        raise SiwcAuthError("缺少 ID token")
+    parts = id_token.split(".")
+    if len(parts) != 3:
+        raise SiwcAuthError("ID token 结构不合法")
+    header_b64, payload_b64, sig_b64 = parts
+    try:
+        header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
+        claims = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+    except Exception:
+        raise SiwcAuthError("ID token JSON 解析失败") from None
+    if not isinstance(header, dict) or not isinstance(claims, dict):
+        raise SiwcAuthError("ID token 负载不是对象")
+    if header.get("alg") != "RS256":
+        raise SiwcAuthError("ID token 签名算法不受支持")
+
+    keys = jwks.get("keys") if isinstance(jwks, Mapping) else None
+    if not isinstance(keys, list) or not keys:
+        raise SiwcAuthError("JWKS 为空或格式不合法")
+
+    kid = header.get("kid")
+    candidates = [
+        k for k in keys
+        if isinstance(k, Mapping)
+        and k.get("kty") == "RSA"
+        and (k.get("use") in (None, "sig"))
+        and (kid is None or k.get("kid") == kid)
+    ]
+    if not candidates:
+        raise SiwcAuthError("在 JWKS 中找不到匹配的签名公钥")
+
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    signature = _b64url_decode(sig_b64)
+    if not any(_verify_rs256_signature(signing_input, signature, jwk) for jwk in candidates):
+        raise SiwcAuthError("ID token 签名校验失败")
+
+    if claims.get("iss") != expected_issuer:
+        raise SiwcAuthError("ID token issuer 不匹配")
+
+    aud = claims.get("aud")
+    if isinstance(aud, str):
+        aud_ok = aud == expected_audience
+    elif isinstance(aud, list):
+        aud_ok = expected_audience in aud
+    else:
+        aud_ok = False
+    if not aud_ok:
+        raise SiwcAuthError("ID token audience 不匹配")
+
+    exp = claims.get("exp")
+    if not isinstance(exp, (int, float)):
+        raise SiwcAuthError("ID token 缺少有效 exp")
+    now_ts = _utc_now(now).timestamp()
+    if exp <= now_ts - ID_TOKEN_CLOCK_SKEW_SECONDS:
+        raise SiwcAuthError("ID token 已过期")
+
+    if expected_nonce is not None:
+        token_nonce = claims.get("nonce")
+        if not isinstance(token_nonce, str) or not hmac.compare_digest(token_nonce, expected_nonce):
+            raise SiwcAuthError("ID token nonce 不匹配")
+
+    sub = claims.get("sub")
+    if not isinstance(sub, str) or not sub.strip():
+        raise SiwcAuthError("ID token 缺少有效 sub")
+
+    return claims
+
+
+# ── Profile Data Model & Persistence ─────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class SiwcProfile:
+    profile_id: str
+    email: Optional[str]
+    issuer: str
+    subject: str
+    client_id: str
+    ext_agent_host_id: str
+    id_token: Secret
+    access_token: Secret
+    refresh_token: Secret
+    token_type: str
+    expires_at: str
+    scopes: Tuple[str, ...]
+    model: str
+    saved_at: str
+
+    @property
+    def has_direct_scope(self) -> bool:
+        return SIWC_REQUIRED_DIRECT_SCOPE in self.scopes
+
+    @property
+    def email_hint(self) -> Optional[str]:
+        return mask_email(self.email)
+
+    def is_expired(
+        self,
+        *,
+        now: Optional[datetime] = None,
+        skew_seconds: int = 0,
+    ) -> bool:
+        exp = _parse_utc(self.expires_at, field_name="expires_at")
+        cutoff = _utc_now(now) + timedelta(seconds=skew_seconds)
+        return exp <= cutoff
+
+    def can_infer(self, *, now: Optional[datetime] = None) -> bool:
+        if not self.has_direct_scope:
+            return False
+        if not self.access_token and not self.refresh_token:
+            return False
+        if not self.is_expired(now=now):
+            return bool(self.access_token)
+        return bool(self.refresh_token)
+
+    def public_dict(self, *, now: Optional[datetime] = None) -> Dict[str, Any]:
+        scopes_ok = self.has_direct_scope
+        expired = self.is_expired(now=now)
+        has_refresh = bool(self.refresh_token)
+        available = scopes_ok and ((not expired and bool(self.access_token)) or has_refresh)
+        problem: Optional[str] = None
+        if not scopes_ok:
+            problem = "已登录但未授予 chatgpt.tokens.use.direct 权限"
+        elif expired and not has_refresh:
+            problem = "ChatGPT 套餐令牌已过期且无法刷新，请重新运行 scripts/siwc_connect.py"
+        return {
+            "connected": True,
+            "available": available,
+            "has_token": bool(self.access_token),
+            "token_hint": None,
+            "email_hint": self.email_hint,
+            "expires_at": self.expires_at,
+            "scopes_ok": scopes_ok,
+            "model": self.model,
+            "problem": problem,
+        }
+
+    def to_file_dict(self) -> Dict[str, Any]:
+        return {
+            "email": self.email,
+            "issuer": self.issuer,
+            "subject": self.subject,
+            "client_id": self.client_id,
+            "ext_agent_host_id": self.ext_agent_host_id,
+            "id_token": self.id_token.reveal(),
+            "access_token": self.access_token.reveal(),
+            "refresh_token": self.refresh_token.reveal(),
+            "token_type": self.token_type,
+            "expires_at": self.expires_at,
+            "scopes": list(self.scopes),
+            "model": self.model,
+            "saved_at": self.saved_at,
+        }
+
+
+@dataclass(frozen=True)
+class SiwcProfilesDocument:
+    version: int
+    host_id: str
+    profiles: Dict[str, SiwcProfile]
+
+
+def _parse_profile(profile_id: str, raw: Any) -> SiwcProfile:
+    if not isinstance(raw, dict):
+        raise ProviderSettingsError("siwc_profiles.json 的 profile 必须是对象")
+    for req in ("issuer", "subject", "client_id", "ext_agent_host_id", "access_token", "expires_at"):
+        val = raw.get(req)
+        if not isinstance(val, str) or not val:
+            raise ProviderSettingsError(f"siwc_profiles.json 缺少字段 {req}")
+    _parse_utc(raw["expires_at"], field_name="expires_at")
+    saved_at = raw.get("saved_at")
+    if not isinstance(saved_at, str) or not saved_at:
+        raise ProviderSettingsError("siwc_profiles.json 缺少字段 saved_at")
+    _parse_utc(saved_at, field_name="saved_at")
+
+    email = raw.get("email")
+    if email is not None and not isinstance(email, str):
+        raise ProviderSettingsError("siwc_profiles.json 字段 email 不合法")
+
+    id_token_raw = raw.get("id_token", "")
+    refresh_raw = raw.get("refresh_token", "")
+    if not isinstance(id_token_raw, str) or not isinstance(refresh_raw, str):
+        raise ProviderSettingsError("siwc_profiles.json 令牌字段不合法")
+
+    token_type = raw.get("token_type", "Bearer")
+    if not isinstance(token_type, str) or not token_type:
+        raise ProviderSettingsError("siwc_profiles.json 字段 token_type 不合法")
+
+    scopes_raw = raw.get("scopes")
+    if not isinstance(scopes_raw, list) or not all(isinstance(s, str) for s in scopes_raw):
+        raise ProviderSettingsError("siwc_profiles.json 字段 scopes 不合法")
+
+    model = raw.get("model") or SIWC_DEFAULT_MODEL
+    if not isinstance(model, str) or not model.strip():
+        raise ProviderSettingsError("siwc_profiles.json 字段 model 不合法")
+
+    return SiwcProfile(
+        profile_id=profile_id,
+        email=email,
+        issuer=raw["issuer"],
+        subject=raw["subject"],
+        client_id=raw["client_id"],
+        ext_agent_host_id=raw["ext_agent_host_id"],
+        id_token=Secret(id_token_raw),
+        access_token=Secret(raw["access_token"]),
+        refresh_token=Secret(refresh_raw),
+        token_type=token_type,
+        expires_at=raw["expires_at"],
+        scopes=tuple(scopes_raw),
+        model=model.strip(),
+        saved_at=saved_at,
+    )
+
+
+def read_profiles(settings_dir: Path) -> Optional[SiwcProfilesDocument]:
+    """Read `siwc_profiles.json`. Returns None if absent; raises ProviderSettingsError if corrupted."""
+    path = Path(settings_dir) / SIWC_PROFILES_FILE
+    if not path.exists():
+        return None
+    try:
+        raw_bytes = path.read_bytes()
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raise ProviderSettingsError("siwc_profiles.json 读不出来或 JSON 已损坏") from None
+
+    if not isinstance(data, dict):
+        raise ProviderSettingsError("siwc_profiles.json 顶层必须是对象")
+    version = data.get("version")
+    if version != SIWC_PROFILES_VERSION:
+        raise ProviderSettingsError("siwc_profiles.json 版本不受支持")
+    host_id = data.get("host_id")
+    if not isinstance(host_id, str) or not host_id:
+        raise ProviderSettingsError("siwc_profiles.json 缺少字段 host_id")
+    raw_profiles = data.get("profiles")
+    if not isinstance(raw_profiles, dict):
+        raise ProviderSettingsError("siwc_profiles.json 缺少字段 profiles")
+
+    profiles: Dict[str, SiwcProfile] = {}
+    for pid, praw in raw_profiles.items():
+        if not isinstance(pid, str) or not pid:
+            raise ProviderSettingsError("siwc_profiles.json 的 profile id 不合法")
+        profiles[pid] = _parse_profile(pid, praw)
+
+    return SiwcProfilesDocument(version=version, host_id=host_id, profiles=profiles)
+
+
+def load_profile(
+    settings_dir: Path,
+    profile_id: str = DEFAULT_PROFILE_ID,
+) -> Optional[SiwcProfile]:
+    doc = read_profiles(settings_dir)
+    if doc is None:
+        return None
+    return doc.profiles.get(profile_id)
+
+
+def save_profile(
+    settings_dir: Path,
+    profile: SiwcProfile,
+    *,
+    host_id: str,
+) -> None:
+    """Atomically persist a SIWC profile. Refuses to overwrite corrupted file or mismatched sub."""
+    settings_dir = Path(settings_dir)
+    existing_doc = read_profiles(settings_dir)
+    profiles: Dict[str, SiwcProfile] = {}
+    if existing_doc is not None:
+        profiles.update(existing_doc.profiles)
+        old = profiles.get(profile.profile_id)
+        if old is not None and old.subject != profile.subject:
+            raise SiwcAuthError(
+                "返回的账户身份（sub）与当前已连接的 SIWC 账户不一致，请先执行 logout 再重新连接"
+            )
+    profiles[profile.profile_id] = profile
+    payload_dict = {
+        "version": SIWC_PROFILES_VERSION,
+        "host_id": host_id,
+        "profiles": {pid: p.to_file_dict() for pid, p in profiles.items()},
+    }
+    payload = (json.dumps(payload_dict, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    durable_write(
+        settings_dir / SIWC_PROFILES_FILE,
+        payload,
+        anchor=settings_dir.parent,
+    )
+
+
+def delete_profile(settings_dir: Path) -> bool:
+    """Delete `siwc_profiles.json` (keeps `siwc_host.id`, does not touch `provider.json`)."""
+    path = Path(settings_dir) / SIWC_PROFILES_FILE
+    existed = path.exists()
+    durable_unlink(path)
+    return existed
+
+
+def disconnected_public_dict(*, model: str = SIWC_DEFAULT_MODEL) -> Dict[str, Any]:
+    return {
+        "connected": False,
+        "available": False,
+        "has_token": False,
+        "token_hint": None,
+        "email_hint": None,
+        "expires_at": None,
+        "scopes_ok": False,
+        "model": model,
+        "problem": "未连接 ChatGPT 套餐，请运行 python scripts/siwc_connect.py",
+    }
+
+
+def public_projection(
+    settings_dir: Path,
+    *,
+    profile_id: str = DEFAULT_PROFILE_ID,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    profile = load_profile(settings_dir, profile_id=profile_id)
+    if profile is None:
+        return disconnected_public_dict()
+    return profile.public_dict(now=now)
+
+
+# ── HTTP Helpers & Token Refresh ─────────────────────────────────────────
+
+
+def default_http_post_form(url: str, form: Mapping[str, str], timeout: float = 20.0) -> Tuple[int, Dict[str, Any]]:
+    body = urllib.parse.urlencode(form).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = resp.status
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        status = e.code
+        raw = e.read().decode("utf-8", errors="replace") if e.fp is not None else ""
+    except urllib.error.URLError as e:
+        raise SiwcRefreshError("无法连接到 OpenAI 授权服务器") from e
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        parsed = {}
+    return status, parsed if isinstance(parsed, dict) else {}
+
+
+def default_fetch_jwks(url: str = SIWC_JWKS_URL, timeout: float = 15.0) -> Dict[str, Any]:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+    except (urllib.error.URLError, OSError) as e:
+        raise SiwcAuthError("无法获取 OpenAI JWKS 公钥") from e
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise SiwcAuthError("OpenAI JWKS 响应不是合法 JSON") from None
+    if not isinstance(data, dict) or not isinstance(data.get("keys"), list):
+        raise SiwcAuthError("OpenAI JWKS 响应格式不合法")
+    return data
+
+
+def _parse_scopes(raw_scope: Any, fallback: Tuple[str, ...]) -> Tuple[str, ...]:
+    if isinstance(raw_scope, str) and raw_scope.strip():
+        return tuple(sorted(set(raw_scope.split())))
+    if isinstance(raw_scope, list) and all(isinstance(s, str) for s in raw_scope):
+        return tuple(sorted(set(raw_scope)))
+    return fallback
+
+
+def refresh_profile(
+    settings_dir: Path,
+    *,
+    profile_id: str = DEFAULT_PROFILE_ID,
+    force: bool = False,
+    http_post: Callable[[str, Mapping[str, str]], Tuple[int, Dict[str, Any]]] = default_http_post_form,
+    jwks_fetcher: Callable[[], Mapping[str, Any]] = default_fetch_jwks,
+    now: Optional[datetime] = None,
+) -> SiwcProfile:
+    """Refresh OAuth tokens for `profile_id` and atomically rotate them on disk."""
+    settings_dir = Path(settings_dir)
+    with _lock_for(settings_dir):
+        doc = read_profiles(settings_dir)
+        if doc is None or profile_id not in doc.profiles:
+            raise SiwcRefreshError("ChatGPT 套餐未连接，无法刷新令牌")
+        current = doc.profiles[profile_id]
+        if not force and not current.is_expired(now=now, skew_seconds=REFRESH_SKEW_SECONDS):
+            return current
+        refresh_tok = current.refresh_token.reveal()
+        if not refresh_tok:
+            raise SiwcRefreshError("缺少 refresh_token，请重新运行 scripts/siwc_connect.py")
+
+        status, payload = http_post(
+            SIWC_TOKEN_URL,
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_tok,
+                "client_id": current.client_id,
+                "resource": SIWC_RESOURCE,
+            },
+        )
+        if status != 200:
+            raise SiwcRefreshError("ChatGPT 套餐令牌刷新被拒绝，请重新运行 scripts/siwc_connect.py")
+
+        new_access = payload.get("access_token")
+        if not isinstance(new_access, str) or not new_access:
+            raise SiwcRefreshError("令牌刷新响应缺少 access_token")
+
+        expires_in = payload.get("expires_in", 3600)
+        if not isinstance(expires_in, (int, float)) or expires_in <= 0:
+            expires_in = 3600
+        ts_now = _utc_now(now)
+        new_expires_at = _format_utc(ts_now + timedelta(seconds=float(expires_in)))
+
+        new_refresh = payload.get("refresh_token")
+        refresh_secret = (
+            Secret(new_refresh)
+            if isinstance(new_refresh, str) and new_refresh
+            else current.refresh_token
+        )
+
+        new_id_token = payload.get("id_token")
+        id_secret = current.id_token
+        email = current.email
+        if isinstance(new_id_token, str) and new_id_token:
+            jwks = jwks_fetcher()
+            claims = verify_id_token(
+                new_id_token,
+                expected_issuer=current.issuer,
+                expected_audience=current.client_id,
+                jwks=jwks,
+                now=ts_now,
+            )
+            if claims.get("sub") != current.subject:
+                raise SiwcRefreshError("刷新返回的账户身份不一致")
+            if isinstance(claims.get("email"), str) and claims["email"]:
+                email = claims["email"]
+            id_secret = Secret(new_id_token)
+
+        new_scopes = _parse_scopes(payload.get("scope"), current.scopes)
+        new_token_type = payload.get("token_type")
+        token_type = (
+            new_token_type if isinstance(new_token_type, str) and new_token_type else current.token_type
+        )
+
+        updated = replace(
+            current,
+            email=email,
+            id_token=id_secret,
+            access_token=Secret(new_access),
+            refresh_token=refresh_secret,
+            token_type=token_type,
+            expires_at=new_expires_at,
+            scopes=new_scopes,
+            saved_at=_format_utc(ts_now),
+        )
+        save_profile(settings_dir, updated, host_id=doc.host_id)
+        return updated
+
+
+# ── SiwcSecret ───────────────────────────────────────────────────────────
+
+
+class SiwcSecret(Secret):
+    """Secret backed by `data/settings/siwc_profiles.json` with transparent refresh on reveal."""
+
+    __slots__ = ("settings_dir", "profile_id", "_refresher")
+
+    def __init__(
+        self,
+        settings_dir: Path,
+        *,
+        profile_id: str = DEFAULT_PROFILE_ID,
+        refresher: Optional[Callable[[Path, str, bool], SiwcProfile]] = None,
+    ) -> None:
+        self.settings_dir = Path(settings_dir)
+        self.profile_id = profile_id
+        self._refresher = refresher
+
+    def __bool__(self) -> bool:
+        """Non-network check: whether a usable profile (with direct scope & token/refresh) exists."""
+        profile = load_profile(self.settings_dir, profile_id=self.profile_id)
+        if profile is None:
+            return False
+        return profile.can_infer()
+
+    def reveal(self, *, force_refresh: bool = False) -> str:
+        profile = load_profile(self.settings_dir, profile_id=self.profile_id)
+        if profile is None or not profile.has_direct_scope:
+            return ""
+        if force_refresh or profile.is_expired(skew_seconds=REFRESH_SKEW_SECONDS):
+            if self._refresher is not None:
+                profile = self._refresher(self.settings_dir, self.profile_id, force_refresh)
+            else:
+                profile = refresh_profile(
+                    self.settings_dir,
+                    profile_id=self.profile_id,
+                    force=force_refresh,
+                )
+            if not profile.has_direct_scope:
+                return ""
+        return profile.access_token.reveal()
+
+    def hint(self) -> Optional[str]:
+        # OAuth access tokens never expose a suffix hint (SIWC_PROVIDER_DESIGN §4.2).
+        return None

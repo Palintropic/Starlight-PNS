@@ -79,7 +79,7 @@ RELOADABLE_SOURCES: Tuple[str, ...] = (
     "pns/world/facts.py (WORLD_FACTS 字面量)",
     "config.yaml",
     ".env",
-    "data/settings/provider.json、accounts.json (面板存的模型线路与计费账户)",
+    "data/settings/provider.json、accounts.json、siwc_profiles.json (面板存的模型线路、计费账户与 SIWC 凭据投影)",
     "packs/<active_pack>/**",
 )
 COLD_UPDATE_SOURCES: Tuple[str, ...] = (

@@ -1,0 +1,472 @@
+import base64
+import hashlib
+import json
+import pickle
+import tempfile
+import unittest
+import urllib.parse
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from pns.runtime.provider_settings import ProviderSettingsError, Secret
+from pns.runtime.siwc_profile import (
+    DEFAULT_PROFILE_ID,
+    SIWC_DEFAULT_SCOPES,
+    SIWC_DYNAMIC_CLIENT_ID,
+    SIWC_HOST_ID_FILE,
+    SIWC_ISSUER,
+    SIWC_PROFILES_FILE,
+    SIWC_REQUIRED_DIRECT_SCOPE,
+    SIWC_RESOURCE,
+    SiwcAuthError,
+    SiwcProfile,
+    SiwcRefreshError,
+    SiwcSecret,
+    delete_profile,
+    ensure_host_id,
+    load_profile,
+    public_projection,
+    read_profiles,
+    refresh_profile,
+    save_profile,
+    verify_id_token,
+)
+from scripts import siwc_connect
+
+
+# Deterministic 1024-bit RSA test keypair (two fixed 512-bit primes) for offline RS256 tests.
+_TEST_P = int(
+    "0xd4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3"
+    "d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b30b",
+    16,
+)
+_TEST_Q = int(
+    "0xe1f2031425364758697a8b9cadbecfd0e1f2031425364758697a8b9cadbecfd0"
+    "e1f2031425364758697a8b9cadbecfd0e1f2031425364758697a8b9cadbecfd3",
+    16,
+)
+_TEST_E = 65537
+_SHA256_DIGEST_INFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
+
+
+def _is_probable_prime(n: int) -> bool:
+    if n < 2 or n % 2 == 0:
+        return False
+    d, s = n - 1, 0
+    while d % 2 == 0:
+        d //= 2
+        s += 1
+    for a in (2, 3, 5, 7, 11, 13, 17, 19, 23):
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1:
+            continue
+        for _ in range(s - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _next_prime(start: int) -> int:
+    n = start | 1
+    while not _is_probable_prime(n):
+        n += 2
+    return n
+
+
+_RSA_P = _next_prime(_TEST_P)
+_RSA_Q = _next_prime(_TEST_Q)
+_RSA_N = _RSA_P * _RSA_Q
+_RSA_D = pow(_TEST_E, -1, (_RSA_P - 1) * (_RSA_Q - 1))
+
+
+def _b64u(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _int_to_b64u(val: int) -> str:
+    length = (val.bit_length() + 7) // 8
+    return _b64u(val.to_bytes(length, "big"))
+
+
+def _make_jwks(kid: str = "test-kid-1") -> dict:
+    return {
+        "keys": [
+            {
+                "kty": "RSA",
+                "use": "sig",
+                "alg": "RS256",
+                "kid": kid,
+                "n": _int_to_b64u(_RSA_N),
+                "e": _int_to_b64u(_TEST_E),
+            }
+        ]
+    }
+
+
+def _sign_rs256_jwt(claims: dict, *, kid: str = "test-kid-1", alg: str = "RS256") -> str:
+    header = {"alg": alg, "typ": "JWT", "kid": kid}
+    h_b64 = _b64u(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    p_b64 = _b64u(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
+    k = (_RSA_N.bit_length() + 7) // 8
+    digest = hashlib.sha256(signing_input).digest()
+    t = _SHA256_DIGEST_INFO_PREFIX + digest
+    em = b"\x00\x01" + (b"\xff" * (k - len(t) - 3)) + b"\x00" + t
+    sig_int = pow(int.from_bytes(em, "big"), _RSA_D, _RSA_N)
+    s_b64 = _b64u(sig_int.to_bytes(k, "big"))
+    return f"{h_b64}.{p_b64}.{s_b64}"
+
+
+def _sample_profile(
+    *,
+    subject: str = "user_sub_1",
+    access_token: str = "at_secret_value_1234567890",
+    refresh_token: str = "rt_secret_value_1234567890",
+    scopes: tuple = SIWC_DEFAULT_SCOPES,
+    expires_at: str = "2030-01-01T00:00:00+00:00",
+    client_id: str = "oaiapp_test123",
+    host_id: str = "urn:uuid:11111111-1111-4111-8111-111111111111",
+) -> SiwcProfile:
+    return SiwcProfile(
+        profile_id=DEFAULT_PROFILE_ID,
+        email="airi@example.com",
+        issuer=SIWC_ISSUER,
+        subject=subject,
+        client_id=client_id,
+        ext_agent_host_id=host_id,
+        id_token=Secret("id_tok_placeholder"),
+        access_token=Secret(access_token),
+        refresh_token=Secret(refresh_token),
+        token_type="Bearer",
+        expires_at=expires_at,
+        scopes=scopes,
+        model="gpt-4o",
+        saved_at="2026-12-09T00:00:00+00:00",
+    )
+
+
+class SiwcProfileTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.settings_dir = self.root / "settings"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_ensure_host_id_stable(self) -> None:
+        first = ensure_host_id(self.settings_dir)
+        second = ensure_host_id(self.settings_dir)
+        self.assertTrue(first.startswith("urn:uuid:"))
+        self.assertEqual(first, second)
+        self.assertTrue((self.settings_dir / SIWC_HOST_ID_FILE).exists())
+
+    def test_missing_profiles_is_disconnected_not_corrupted(self) -> None:
+        self.assertIsNone(read_profiles(self.settings_dir))
+        proj = public_projection(self.settings_dir)
+        self.assertFalse(proj["connected"])
+        self.assertFalse(proj["available"])
+        self.assertIsNone(proj["token_hint"])
+
+    def test_save_and_load_profile_roundtrip_and_redaction(self) -> None:
+        host_id = ensure_host_id(self.settings_dir)
+        prof = _sample_profile(host_id=host_id)
+        save_profile(self.settings_dir, prof, host_id=host_id)
+
+        loaded = load_profile(self.settings_dir)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.subject, "user_sub_1")
+        self.assertEqual(loaded.email_hint, "a***@example.com")
+        self.assertNotIn("at_secret_value_1234567890", repr(loaded))
+        self.assertNotIn("rt_secret_value_1234567890", repr(loaded))
+
+        proj = public_projection(self.settings_dir)
+        self.assertTrue(proj["connected"])
+        self.assertTrue(proj["available"])
+        self.assertTrue(proj["scopes_ok"])
+        self.assertIsNone(proj["token_hint"])
+        self.assertNotIn("at_secret_value_1234567890", json.dumps(proj))
+
+    def test_corrupted_profiles_fail_closed_and_refuse_overwrite(self) -> None:
+        self.settings_dir.mkdir(parents=True, exist_ok=True)
+        path = self.settings_dir / SIWC_PROFILES_FILE
+        path.write_text("{broken json with secret_token_xyz", encoding="utf-8")
+
+        with self.assertRaises(ProviderSettingsError) as ctx:
+            read_profiles(self.settings_dir)
+        self.assertNotIn("secret_token_xyz", str(ctx.exception))
+
+        with self.assertRaises(ProviderSettingsError):
+            save_profile(self.settings_dir, _sample_profile(), host_id="urn:uuid:test")
+        # Original corrupted file must remain untouched.
+        self.assertIn("broken json", path.read_text(encoding="utf-8"))
+
+    def test_sub_mismatch_refuses_overwrite(self) -> None:
+        host_id = ensure_host_id(self.settings_dir)
+        save_profile(self.settings_dir, _sample_profile(subject="sub_A", host_id=host_id), host_id=host_id)
+        with self.assertRaises(SiwcAuthError):
+            save_profile(self.settings_dir, _sample_profile(subject="sub_B", host_id=host_id), host_id=host_id)
+        self.assertEqual(load_profile(self.settings_dir).subject, "sub_A")
+
+    def test_delete_profile_keeps_host_id(self) -> None:
+        host_id = ensure_host_id(self.settings_dir)
+        save_profile(self.settings_dir, _sample_profile(host_id=host_id), host_id=host_id)
+        self.assertTrue(delete_profile(self.settings_dir))
+        self.assertFalse((self.settings_dir / SIWC_PROFILES_FILE).exists())
+        self.assertEqual(ensure_host_id(self.settings_dir), host_id)
+
+    def test_missing_direct_scope_blocks_inference_and_secret(self) -> None:
+        host_id = ensure_host_id(self.settings_dir)
+        prof = _sample_profile(scopes=("openid", "profile", "email"), host_id=host_id)
+        save_profile(self.settings_dir, prof, host_id=host_id)
+
+        proj = public_projection(self.settings_dir)
+        self.assertTrue(proj["connected"])
+        self.assertFalse(proj["available"])
+        self.assertFalse(proj["scopes_ok"])
+
+        sec = SiwcSecret(self.settings_dir)
+        self.assertFalse(bool(sec))
+        self.assertEqual(sec.reveal(), "")
+
+    def test_siwc_secret_redaction_no_pickle_and_auto_refresh(self) -> None:
+        host_id = ensure_host_id(self.settings_dir)
+        expired_iso = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                access_token="old_at_token",
+                refresh_token="old_rt_token",
+                expires_at=expired_iso,
+                host_id=host_id,
+            ),
+            host_id=host_id,
+        )
+
+        called = []
+
+        def fake_post(url: str, form: dict):
+            called.append((url, dict(form)))
+            return 200, {
+                "access_token": "new_at_token_rotated",
+                "refresh_token": "new_rt_token_rotated",
+                "expires_in": 3600,
+                "scope": " ".join(SIWC_DEFAULT_SCOPES),
+                "token_type": "Bearer",
+            }
+
+        def custom_refresher(sdir: Path, pid: str, force: bool) -> SiwcProfile:
+            return refresh_profile(sdir, profile_id=pid, force=force, http_post=fake_post)
+
+        sec = SiwcSecret(self.settings_dir, refresher=custom_refresher)
+        self.assertEqual(repr(sec), "<redacted>")
+        self.assertEqual(str(sec), "<redacted>")
+        self.assertIsNone(sec.hint())
+        with self.assertRaises(TypeError):
+            pickle.dumps(sec)
+
+        self.assertTrue(bool(sec))
+        self.assertEqual(sec.reveal(), "new_at_token_rotated")
+        self.assertEqual(len(called), 1)
+        self.assertEqual(called[0][1]["refresh_token"], "old_rt_token")
+        self.assertEqual(called[0][1]["resource"], SIWC_RESOURCE)
+
+        reloaded = load_profile(self.settings_dir)
+        self.assertEqual(reloaded.access_token.reveal(), "new_at_token_rotated")
+        self.assertEqual(reloaded.refresh_token.reveal(), "new_rt_token_rotated")
+
+    def test_refresh_failure_does_not_leak_raw_body(self) -> None:
+        host_id = ensure_host_id(self.settings_dir)
+        expired_iso = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        save_profile(
+            self.settings_dir,
+            _sample_profile(expires_at=expired_iso, host_id=host_id),
+            host_id=host_id,
+        )
+
+        def fail_post(url: str, form: dict):
+            return 401, {"error": "invalid_grant", "detail": "sensitive_internal_token_leak"}
+
+        with self.assertRaises(SiwcRefreshError) as ctx:
+            refresh_profile(self.settings_dir, http_post=fail_post)
+        self.assertNotIn("sensitive_internal_token_leak", str(ctx.exception))
+
+    def test_verify_id_token_rs256_valid_and_adversarial(self) -> None:
+        now = datetime(2026, 12, 9, 0, 0, 0, tzinfo=timezone.utc)
+        jwks = _make_jwks()
+        base_claims = {
+            "iss": SIWC_ISSUER,
+            "aud": "oaiapp_abc",
+            "sub": "user_123",
+            "email": "ena@example.com",
+            "nonce": "nonce_xyz",
+            "exp": int((now + timedelta(hours=1)).timestamp()),
+        }
+        token = _sign_rs256_jwt(base_claims)
+        verified = verify_id_token(
+            token,
+            expected_issuer=SIWC_ISSUER,
+            expected_audience="oaiapp_abc",
+            expected_nonce="nonce_xyz",
+            jwks=jwks,
+            now=now,
+        )
+        self.assertEqual(verified["sub"], "user_123")
+
+        # Tampered payload must fail signature check.
+        parts = token.split(".")
+        tampered_claims = dict(base_claims, sub="evil_user")
+        tampered_payload = _b64u(json.dumps(tampered_claims, separators=(",", ":")).encode("utf-8"))
+        with self.assertRaises(SiwcAuthError):
+            verify_id_token(
+                f"{parts[0]}.{tampered_payload}.{parts[2]}",
+                expected_issuer=SIWC_ISSUER,
+                expected_audience="oaiapp_abc",
+                expected_nonce="nonce_xyz",
+                jwks=jwks,
+                now=now,
+            )
+
+        # Wrong nonce / wrong aud / expired / alg=none must all fail.
+        with self.assertRaises(SiwcAuthError):
+            verify_id_token(token, expected_issuer=SIWC_ISSUER, expected_audience="oaiapp_abc", expected_nonce="other", jwks=jwks, now=now)
+        with self.assertRaises(SiwcAuthError):
+            verify_id_token(token, expected_issuer=SIWC_ISSUER, expected_audience="oaiapp_other", expected_nonce="nonce_xyz", jwks=jwks, now=now)
+        with self.assertRaises(SiwcAuthError):
+            verify_id_token(token, expected_issuer=SIWC_ISSUER, expected_audience="oaiapp_abc", expected_nonce="nonce_xyz", jwks=jwks, now=now + timedelta(hours=2))
+        none_token = _sign_rs256_jwt(base_claims, alg="none")
+        with self.assertRaises(SiwcAuthError):
+            verify_id_token(none_token, expected_issuer=SIWC_ISSUER, expected_audience="oaiapp_abc", expected_nonce="nonce_xyz", jwks=jwks, now=now)
+
+
+class SiwcConnectTests(unittest.TestCase):
+    def _make_attempt(self, *, dynamic: bool = True, client_id: str = SIWC_DYNAMIC_CLIENT_ID):
+        verifier, challenge = siwc_connect.generate_pkce_pair()
+        attempt = siwc_connect.PendingAuthAttempt(
+            client_id=client_id,
+            is_dynamic_registration=dynamic,
+            redirect_uri=siwc_connect.make_redirect_uri(1455),
+            state="state_abc",
+            nonce="nonce_def",
+            code_verifier=verifier,
+            host_id="urn:uuid:22222222-2222-4222-8222-222222222222",
+            scopes=SIWC_DEFAULT_SCOPES,
+            model="gpt-4o",
+        )
+        return attempt, challenge
+
+    def test_redirect_uri_strictly_127_0_0_1(self) -> None:
+        uri = siwc_connect.make_redirect_uri(1455)
+        self.assertEqual(uri, "http://127.0.0.1:1455/auth/callback")
+        self.assertNotIn("localhost", uri)
+
+    def test_build_authorize_url_dynamic_registration(self) -> None:
+        attempt, challenge = self._make_attempt(dynamic=True)
+        url = siwc_connect.build_authorize_url(attempt, code_challenge=challenge)
+        parsed = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qs(parsed.query)
+        self.assertEqual(q["client_id"], [SIWC_DYNAMIC_CLIENT_ID])
+        self.assertEqual(q["agent_name_hint"], ["Starlight-PNS"])
+        self.assertEqual(q["ext_agent_host_id"], [attempt.host_id])
+        self.assertEqual(q["resource"], [SIWC_RESOURCE])
+        self.assertEqual(q["code_challenge_method"], ["S256"])
+        self.assertIn(SIWC_REQUIRED_DIRECT_SCOPE, q["scope"][0].split())
+
+    def test_validate_callback_params_rules(self) -> None:
+        attempt, _ = self._make_attempt(dynamic=True)
+
+        # Valid dynamic registration callback
+        code, cid = siwc_connect.validate_callback_params(
+            {"code": ["c123"], "state": ["state_abc"], "client_id": ["oaiapp_issued_1"]},
+            attempt,
+        )
+        self.assertEqual((code, cid), ("c123", "oaiapp_issued_1"))
+
+        # access_denied rejected
+        with self.assertRaises(SiwcAuthError):
+            siwc_connect.validate_callback_params({"error": ["access_denied"]}, attempt)
+
+        # state mismatch rejected
+        with self.assertRaises(SiwcAuthError):
+            siwc_connect.validate_callback_params(
+                {"code": ["c123"], "state": ["wrong"], "client_id": ["oaiapp_issued_1"]},
+                attempt,
+            )
+
+        # missing or still-dynamic client_id rejected
+        with self.assertRaises(SiwcAuthError):
+            siwc_connect.validate_callback_params({"code": ["c123"], "state": ["state_abc"]}, attempt)
+        with self.assertRaises(SiwcAuthError):
+            siwc_connect.validate_callback_params(
+                {"code": ["c123"], "state": ["state_abc"], "client_id": [SIWC_DYNAMIC_CLIENT_ID]},
+                attempt,
+            )
+
+        # Re-auth with existing client_id rejects mismatched returned client_id
+        reauth, _ = self._make_attempt(dynamic=False, client_id="oaiapp_existing")
+        with self.assertRaises(SiwcAuthError):
+            siwc_connect.validate_callback_params(
+                {"code": ["c123"], "state": ["state_abc"], "client_id": ["oaiapp_other"]},
+                reauth,
+            )
+
+    def test_exchange_code_for_profile_end_to_end(self) -> None:
+        attempt, _ = self._make_attempt(dynamic=True)
+        now = datetime(2026, 12, 9, 0, 0, 0, tzinfo=timezone.utc)
+        jwks = _make_jwks()
+        id_tok = _sign_rs256_jwt(
+            {
+                "iss": SIWC_ISSUER,
+                "aud": "oaiapp_issued_1",
+                "sub": "user_sub_99",
+                "email": "mizuki@example.com",
+                "nonce": attempt.nonce,
+                "exp": int((now + timedelta(hours=1)).timestamp()),
+            }
+        )
+        seen_forms = []
+
+        def fake_post(url: str, form: dict):
+            seen_forms.append((url, dict(form)))
+            return 200, {
+                "access_token": "at_live_abc",
+                "refresh_token": "rt_live_def",
+                "id_token": id_tok,
+                "expires_in": 3600,
+                "scope": " ".join(SIWC_DEFAULT_SCOPES),
+                "token_type": "Bearer",
+            }
+
+        prof = siwc_connect.exchange_code_for_profile(
+            code="auth_code_1",
+            issued_client_id="oaiapp_issued_1",
+            attempt=attempt,
+            http_post=fake_post,
+            jwks_fetcher=lambda: jwks,
+            now=now,
+        )
+        self.assertEqual(seen_forms[0][1]["redirect_uri"], attempt.redirect_uri)
+        self.assertEqual(seen_forms[0][1]["client_id"], "oaiapp_issued_1")
+        self.assertEqual(seen_forms[0][1]["code_verifier"], attempt.code_verifier)
+        self.assertEqual(seen_forms[0][1]["resource"], SIWC_RESOURCE)
+        self.assertEqual(prof.subject, "user_sub_99")
+        self.assertTrue(prof.has_direct_scope)
+        self.assertEqual(prof.email_hint, "m***@example.com")
+
+        # invalid_grant fails cleanly
+        with self.assertRaises(SiwcAuthError):
+            siwc_connect.exchange_code_for_profile(
+                code="bad_code",
+                issued_client_id="oaiapp_issued_1",
+                attempt=attempt,
+                http_post=lambda u, f: (400, {"error": "invalid_grant"}),
+                jwks_fetcher=lambda: jwks,
+                now=now,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

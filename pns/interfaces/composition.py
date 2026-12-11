@@ -530,6 +530,10 @@ class WorldControlPlane:
         models = registry.models
         generation, judge_line = models.generation, models.judge
         if not (generation.token and judge_line.token):
+            if generation.api_format == "openai_siwc" or judge_line.api_format == "openai_siwc":
+                raise AdaptersUnavailable(
+                    "ChatGPT 套餐未连接或已过期，请在这台机器上运行 python scripts/siwc_connect.py，或在模型设置里换回 API Key 线路"
+                )
             raise AdaptersUnavailable(
                 "还没有配置模型 API Key，判分器建不起来；请先在设置里完成配置"
             )
@@ -578,7 +582,7 @@ class WorldControlPlane:
                 interval_seconds=self._autonomy.warm_interval_seconds,
                 protocol=generation.api_format,
             )
-            if self._autonomy.warm_window_seconds > 0
+            if self._autonomy.warm_window_seconds > 0 and generation.api_format != "openai_siwc"
             else None
         )
         def multiplier_of(line) -> Optional[str]:

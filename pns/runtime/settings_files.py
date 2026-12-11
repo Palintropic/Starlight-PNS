@@ -47,6 +47,9 @@ class PublishedNotDurable(SettingsWriteError):
 
 def sync_dir(directory: Path) -> bool:
     """把目录项刷下去。返回这个平台支不支持；真失败抛 OSError。"""
+    if os.name == "nt":
+        # Windows does not support POSIX os.open(dir, O_RDONLY) + fsync(dir_fd).
+        return False
     try:
         fd = os.open(str(directory), os.O_RDONLY)
     except OSError as e:

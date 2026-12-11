@@ -132,14 +132,16 @@ def _check(before: ProviderDocument, after: ProviderDocument, catalog: AccountCa
     threshold = BOUNDARY.active().models.ooc_threshold
     try:
         old = settings_from_document(
-            None if before.is_default else before, catalog, env, ooc_threshold=threshold
+            None if before.is_default else before, catalog, env, ooc_threshold=threshold,
+            settings_dir=settings_dir,
         )
     except ProviderSettingsError:
         old = None
     try:
         validate_document_urls(after)
         new = settings_from_document(
-            None if after.is_default else after, catalog, env, ooc_threshold=threshold
+            None if after.is_default else after, catalog, env, ooc_threshold=threshold,
+            settings_dir=settings_dir,
         )
         lines_change = old is None or (new.generation, new.judge) != (old.generation, old.judge)
         if lines_change:

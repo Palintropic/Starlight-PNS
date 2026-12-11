@@ -242,6 +242,10 @@ class SessionRuntime:
         scene = registry.scene(scene_id)
         lines = (registry.models.generation, registry.models.judge)
         if not all(line.token for line in lines):
+            if any(line.api_format == "openai_siwc" for line in lines):
+                raise SessionSetupError(
+                    "ChatGPT 套餐未连接或已过期，请在这台机器上运行 python scripts/siwc_connect.py，或在模型设置里换回 API Key 线路"
+                )
             raise SessionSetupError("找不到 API Key，请刷新页面完成配置向导，或运行 python oobe.py")
 
         # 遗留 scene 只在这里投影成初始世界状态一次，之后 scene 不再是世界真相。
