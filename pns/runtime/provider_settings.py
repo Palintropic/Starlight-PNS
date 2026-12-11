@@ -957,7 +957,11 @@ def validate_line(line: Line, catalog: AccountCatalog, *, require_token: bool = 
     account = catalog.get(line.account)
     if account is None:
         raise ProviderSettingsError(f"{label} 引用的账户不存在")
-    if account.retired and not (line.card == SIWC_CARD and account.kind != "siwc"):
+    if line.card == SIWC_CARD and account.kind != "siwc":
+        raise ProviderSettingsError(
+            "账户目录里已存在同名非 siwc 的历史账户，请先处理历史账户冲突再启用内建 ChatGPT 套餐"
+        )
+    if account.retired:
         raise ProviderSettingsError(f"{label} 引用的账户已经退役")
 
 

@@ -226,7 +226,12 @@ class UsageMeter:
         if op is None:
             return
         try:
-            usage = normalize_usage(self._protocol, getattr(response, "usage", None))
+            raw_usage = (
+                response.get("usage")
+                if isinstance(response, Mapping)
+                else getattr(response, "usage", None)
+            )
+            usage = normalize_usage(self._protocol, raw_usage)
         except Exception:  # 读 usage 本身出错也不许影响调用结果
             usage = None
         op.calls.append(_Call(TRANSPORT_RESPONSE, None, usage))

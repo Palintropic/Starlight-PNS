@@ -456,7 +456,7 @@ def judge(
         from pns.runtime.siwc_profile import SiwcAuthError, SiwcRefreshError
 
         if isinstance(exc, (SiwcAuthError, SiwcRefreshError, SiwcResponsesError)) or (
-            isinstance(exc, ProviderSettingsError) and getattr(judge_settings, "api_format", None) == "openai_siwc"
+            isinstance(exc, ProviderSettingsError) and getattr(settings, "api_format", None) == "openai_siwc"
         ):
             # SIWC 鉴权/刷新/配置/流失败只含固定脱敏文案，必须上抛以阻止把未通过判分的回合写进世界历史。
             raise

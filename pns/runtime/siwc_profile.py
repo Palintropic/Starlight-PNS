@@ -537,8 +537,7 @@ def _file_mutex(settings_dir: Path):
     try:
         handle = open(lock_path, "a+b")
     except OSError:
-        yield
-        return
+        raise SiwcRefreshError("无法打开 siwc_profiles 锁文件，已中止本次凭据变更") from None
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         yield

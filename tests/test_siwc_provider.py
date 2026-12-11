@@ -627,11 +627,13 @@ class SiwcProviderSettingsAndMeterTests(unittest.TestCase):
                 "confidence": 0.9,
                 "needs_human_review": False,
                 "dimensions": {
-                    "speech_pattern": 0,
-                    "emotional_consistency": 0,
-                    "relationship_fidelity": 0,
-                    "worldview_adherence": 0,
-                    "character_agency": 0,
+                    "character_facts": {"score": 0, "reason": "ok"},
+                    "psychological_mechanism": {"score": 0, "reason": "ok"},
+                    "language_structure": {"score": 0, "reason": "ok"},
+                    "media_authenticity": {"score": 0, "reason": "ok"},
+                    "task_compliance": {"score": 0, "reason": "ok"},
+                    "unsupported_invention": {"score": 0, "reason": "ok"},
+                    "timeline_boundary": {"score": 0, "reason": "ok"},
                 },
             }
         )

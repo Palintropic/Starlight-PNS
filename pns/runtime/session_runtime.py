@@ -501,11 +501,11 @@ class SessionRuntime:
                 self.state.record_error(message)
                 yield {"type": "error", "turn": turn, "message": message}
                 break
-            if (
-                self.registry.models.judge.api_format == "openai_siwc"
-                and result.get("drift_type") == "error"
+            if self.registry.models.judge.api_format == "openai_siwc" and (
+                result.get("drift_type") in ("error", "解析失败")
+                or not result.get("dimensions_complete", True)
             ):
-                message = "判分调用失败：ChatGPT 套餐判分未完成，本轮未提交"
+                message = "判分调用失败：ChatGPT 套餐判分未返回完整的有效结果，本轮未提交"
                 self.state.record_error(message)
                 yield {"type": "error", "turn": turn, "message": message}
                 break
