@@ -108,7 +108,7 @@ CFG-1 的权威在 `pns/runtime/provider_settings.py`。下游从不看卡片，
 | `data/settings/siwc_profiles.json` | SIWC 凭据的唯一权威 | **新文件，version 1** |
 | `data/settings/siwc_host.id` | 本机 `ext_agent_host_id`（稳定 UUID） | 纯文本一行 |
 
-`siwc_profiles.json` 走与 `settings_files.durable_write` 相同的合同：临时文件创建即 `0600` → fsync → rename → 目录 fsync。对外投影、日志、异常消息**从不**带 token 原文（与 `Secret` 纪律一致）。
+`siwc_profiles.json` 走与 `settings_files.durable_write` 相同的合同：POSIX 下临时文件创建即 `0600` → fsync → rename → 目录 fsync（Windows 下 `chmod` 不收紧 NTFS ACL，需依靠用户目录权限保护）。Docker 部署时容器以 UID `10001` 运行（见 `Dockerfile`），宿主机写入挂载卷的 `0600` 文件需 `chown 10001:10001` 使容器可读。对外投影、日志、异常消息**从不**带 token 原文（与 `Secret` 纪律一致）。
 
 `provider.json` 的 `version` 保持 2：active 多认一个保留名，形状校验向后兼容。旧镜像读到 `active.generation = "siwc"` 会当「生成用的卡片不存在」失败 —— 这是预期；回滚前先把 active 切回 `env` 或普通卡片（与 CFG-1 §9 回滚纪律同类：新功能依赖新代码）。
 

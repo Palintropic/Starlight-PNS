@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, List, Mapping, Optional, Sequence
 
-from pns.runtime.siwc_profile import SIWC_RESOURCE, SiwcSecret
+from pns.runtime.siwc_profile import SIWC_RESOURCE, SiwcAuthError, SiwcSecret
 
 SIWC_BASE_URL = SIWC_RESOURCE
 
@@ -28,11 +28,43 @@ class ResponsesResult:
     incomplete_reason: Optional[str] = None
 
 
-def create_responses_client(access_token: str, *, base_url: str = SIWC_BASE_URL) -> Any:
-    """Create an OpenAI SDK client pointed at the SIWC Responses endpoint."""
+def _build_raw_openai_client(access_token: str, base_url: str = SIWC_BASE_URL) -> Any:
     from openai import OpenAI
 
     return OpenAI(api_key=access_token, base_url=base_url)
+
+
+class _SiwcClientHandle:
+    """Proxy around an OpenAI Responses client whose inner client swaps when the bearer token changes."""
+
+    def __init__(
+        self,
+        access_token: str,
+        *,
+        base_url: str = SIWC_BASE_URL,
+        factory: Callable[[str, str], Any] = _build_raw_openai_client,
+    ) -> None:
+        self._token = access_token
+        self._base_url = base_url
+        self._factory = factory
+        self._inner = factory(access_token, base_url)
+
+    @property
+    def api_key(self) -> str:
+        return self._token
+
+    def update_token(self, new_token: str) -> None:
+        if new_token != self._token:
+            self._token = new_token
+            self._inner = self._factory(new_token, self._base_url)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def create_responses_client(access_token: str, *, base_url: str = SIWC_BASE_URL) -> Any:
+    """Create an OpenAI SDK client pointed at the SIWC Responses endpoint."""
+    return _SiwcClientHandle(access_token, base_url=base_url)
 
 
 def _sanitize_input_items(messages: Sequence[Mapping[str, Any]]) -> List[dict]:
@@ -80,6 +112,17 @@ def _extract_text_from_response(response_obj: Any) -> str:
     return "".join(parts)
 
 
+def _extract_response_status(response_obj: Any) -> Optional[str]:
+    if response_obj is None:
+        return None
+    status = (
+        response_obj.get("status")
+        if isinstance(response_obj, Mapping)
+        else getattr(response_obj, "status", None)
+    )
+    return str(status) if isinstance(status, str) and status else None
+
+
 def _consume_stream(stream: Any) -> ResponsesResult:
     """Aggregate an OpenAI Responses SSE event stream into a single ResponsesResult."""
     text_parts: List[str] = []
@@ -95,7 +138,16 @@ def _consume_stream(stream: Any) -> ResponsesResult:
                 text_parts.append(delta)
         elif ev_type == "response.completed":
             final_response = event.get("response") if isinstance(event, Mapping) else getattr(event, "response", None)
-            final_status = "completed"
+            inner_status = _extract_response_status(final_response)
+            if inner_status == "failed":
+                final_status = "failed"
+                failed_seen = True
+            elif inner_status == "incomplete":
+                final_status = "incomplete"
+            elif inner_status is None or inner_status == "completed":
+                final_status = "completed"
+            else:
+                final_status = inner_status
         elif ev_type == "response.incomplete":
             final_response = event.get("response") if isinstance(event, Mapping) else getattr(event, "response", None)
             final_status = "incomplete"
@@ -130,18 +182,34 @@ def _is_unauthorized_error(exc: BaseException) -> bool:
     return type(code) is int and code == 401
 
 
-def _rebuild_client_with_token(
+def _is_forbidden_error(exc: BaseException) -> bool:
+    code = getattr(exc, "status_code", None)
+    return type(code) is int and code == 403
+
+
+def _unwrap_client(client: Any) -> Any:
+    from pns.interfaces.usage_meter import MeteredClient
+
+    return client._target if isinstance(client, MeteredClient) else client
+
+
+def _update_or_rebuild_client(
     client: Any,
     new_token: str,
     *,
     client_factory: Callable[[str], Any] = create_responses_client,
 ) -> Any:
-    """Rebuild client with refreshed bearer token, preserving MeteredClient wrapper if present."""
+    """Update client's bearer token in place when supported, otherwise rebuild preserving MeteredClient."""
     from pns.interfaces.usage_meter import MeteredClient
 
+    raw = _unwrap_client(client)
+    if isinstance(raw, _SiwcClientHandle) and client_factory is create_responses_client:
+        raw.update_token(new_token)
+        return client
     if isinstance(client, MeteredClient):
         inner = client_factory(new_token)
-        return MeteredClient(inner, client._meter)
+        client._target = inner
+        return client
     return client_factory(new_token)
 
 
@@ -154,7 +222,7 @@ def complete_text(
     secret: Optional[SiwcSecret] = None,
     client_factory: Callable[[str], Any] = create_responses_client,
 ) -> ResponsesResult:
-    """Execute a SIWC Responses call (`store=False, stream=True`) with one 401 refresh retry."""
+    """Execute a SIWC Responses call (`store=False, stream=True`) with per-call auth check and one 401 retry."""
     sanitized = _sanitize_input_items(input_items)
     request_kwargs = {
         "model": model,
@@ -163,20 +231,52 @@ def complete_text(
         "store": False,
         "stream": True,
     }
+    active_client = client
+    if secret is not None:
+        # Check current profile/scope/expiry BEFORE sending with a potentially stale bearer.
+        current_token = secret.reveal()
+        if not current_token:
+            raise SiwcAuthError(
+                "ChatGPT 套餐未连接、缺少直接调用权限或已过期，请重新运行 python scripts/siwc_connect.py"
+            )
+        raw = _unwrap_client(active_client)
+        bound_token = getattr(raw, "api_key", None)
+        if isinstance(raw, _SiwcClientHandle):
+            active_client = _update_or_rebuild_client(
+                active_client, current_token, client_factory=client_factory
+            )
+        elif isinstance(bound_token, str) and bound_token != current_token:
+            active_client = _update_or_rebuild_client(
+                active_client, current_token, client_factory=client_factory
+            )
+
     try:
-        stream = client.responses.create(**request_kwargs)
+        stream = active_client.responses.create(**request_kwargs)
         return _consume_stream(stream)
     except Exception as exc:
+        if _is_forbidden_error(exc):
+            raise SiwcAuthError(
+                "ChatGPT 套餐无权调用该模型或未开通 subscription sharing（HTTP 403）"
+            ) from exc
         if secret is None or not _is_unauthorized_error(exc):
             raise
         refreshed_token = secret.reveal(force_refresh=True)
         if not refreshed_token:
-            raise
-        retry_client = _rebuild_client_with_token(
-            client, refreshed_token, client_factory=client_factory
+            raise SiwcAuthError(
+                "ChatGPT 套餐令牌已失效，请重新运行 python scripts/siwc_connect.py"
+            ) from exc
+        retry_client = _update_or_rebuild_client(
+            active_client, refreshed_token, client_factory=client_factory
         )
-        stream = retry_client.responses.create(**request_kwargs)
-        return _consume_stream(stream)
+        try:
+            stream = retry_client.responses.create(**request_kwargs)
+            return _consume_stream(stream)
+        except Exception as retry_exc:
+            if _is_unauthorized_error(retry_exc) or _is_forbidden_error(retry_exc):
+                raise SiwcAuthError(
+                    "ChatGPT 套餐鉴权失败（刷新后仍被拒绝），请重新运行 python scripts/siwc_connect.py"
+                ) from retry_exc
+            raise
 
 
 def complete_json(

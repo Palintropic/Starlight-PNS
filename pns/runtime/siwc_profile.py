@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import threading
 import urllib.error
 import urllib.parse
@@ -56,6 +57,7 @@ _SHA256_DIGEST_INFO_PREFIX = bytes.fromhex("3031300d0609608648016503040201050004
 # Process-local per-path refresh locks so concurrent callers do not double-rotate refresh tokens.
 _LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: Dict[str, threading.Lock] = {}
+_LOGOUT_EPOCHS: Dict[str, int] = {}
 
 
 class SiwcAuthError(ProviderSettingsError):
@@ -66,14 +68,32 @@ class SiwcRefreshError(RuntimeError):
     """OAuth token refresh failed (fixed message, no raw token or response leakage)."""
 
 
+def _path_key(settings_dir: Path) -> str:
+    return str(Path(settings_dir).resolve())
+
+
 def _lock_for(settings_dir: Path) -> threading.Lock:
-    key = str(Path(settings_dir).resolve())
+    key = _path_key(settings_dir)
     with _LOCKS_GUARD:
         lock = _PATH_LOCKS.get(key)
         if lock is None:
             lock = threading.Lock()
             _PATH_LOCKS[key] = lock
         return lock
+
+
+def _logout_epoch(settings_dir: Path) -> int:
+    key = _path_key(settings_dir)
+    with _LOCKS_GUARD:
+        return _LOGOUT_EPOCHS.get(key, 0)
+
+
+def _bump_logout_epoch(settings_dir: Path) -> int:
+    key = _path_key(settings_dir)
+    with _LOCKS_GUARD:
+        val = _LOGOUT_EPOCHS.get(key, 0) + 1
+        _LOGOUT_EPOCHS[key] = val
+        return val
 
 
 def _utc_now(now: Optional[datetime] = None) -> datetime:
@@ -113,6 +133,17 @@ def mask_email(email: Optional[str]) -> Optional[str]:
 # ── Host ID ──────────────────────────────────────────────────────────────
 
 
+def _is_valid_host_id(value: str) -> bool:
+    if not value or "\n" in value or "\r" in value or not value.startswith("urn:uuid:"):
+        return False
+    raw_uuid = value[len("urn:uuid:"):]
+    try:
+        parsed = uuid.UUID(raw_uuid)
+    except ValueError:
+        return False
+    return str(parsed) == raw_uuid.lower()
+
+
 def ensure_host_id(settings_dir: Path) -> str:
     """Read or generate a stable ext_agent_host_id in `data/settings/siwc_host.id`."""
     settings_dir = Path(settings_dir)
@@ -122,8 +153,9 @@ def ensure_host_id(settings_dir: Path) -> str:
             text = path.read_text(encoding="utf-8").strip()
         except OSError:
             raise ProviderSettingsError("siwc_host.id 读不出来") from None
-        if text:
-            return text
+        if not _is_valid_host_id(text):
+            raise ProviderSettingsError("siwc_host.id 内容不合法（应为单行 urn:uuid:...）")
+        return text
     host_id = f"urn:uuid:{uuid.uuid4()}"
     durable_write(path, (host_id + "\n").encode("utf-8"), anchor=settings_dir.parent)
     return host_id
@@ -222,17 +254,24 @@ def verify_id_token(
         raise SiwcAuthError("ID token issuer 不匹配")
 
     aud = claims.get("aud")
+    azp = claims.get("azp")
     if isinstance(aud, str):
         aud_ok = aud == expected_audience
-    elif isinstance(aud, list):
+        if azp is not None and azp != expected_audience:
+            aud_ok = False
+    elif isinstance(aud, list) and all(isinstance(a, str) for a in aud):
         aud_ok = expected_audience in aud
+        if len(aud) > 1:
+            aud_ok = aud_ok and (azp == expected_audience)
+        elif azp is not None and azp != expected_audience:
+            aud_ok = False
     else:
         aud_ok = False
     if not aud_ok:
         raise SiwcAuthError("ID token audience 不匹配")
 
     exp = claims.get("exp")
-    if not isinstance(exp, (int, float)):
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp):
         raise SiwcAuthError("ID token 缺少有效 exp")
     now_ts = _utc_now(now).timestamp()
     if exp <= now_ts - ID_TOKEN_CLOCK_SKEW_SECONDS:
@@ -471,7 +510,9 @@ def save_profile(
 
 def delete_profile(settings_dir: Path) -> bool:
     """Delete `siwc_profiles.json` (keeps `siwc_host.id`, does not touch `provider.json`)."""
-    path = Path(settings_dir) / SIWC_PROFILES_FILE
+    settings_dir = Path(settings_dir)
+    _bump_logout_epoch(settings_dir)
+    path = settings_dir / SIWC_PROFILES_FILE
     existed = path.exists()
     durable_unlink(path)
     return existed
@@ -550,7 +591,9 @@ def default_fetch_jwks(url: str = SIWC_JWKS_URL, timeout: float = 15.0) -> Dict[
 
 
 def _parse_scopes(raw_scope: Any, fallback: Tuple[str, ...]) -> Tuple[str, ...]:
-    if isinstance(raw_scope, str) and raw_scope.strip():
+    if raw_scope is None:
+        return fallback
+    if isinstance(raw_scope, str):
         return tuple(sorted(set(raw_scope.split())))
     if isinstance(raw_scope, list) and all(isinstance(s, str) for s in raw_scope):
         return tuple(sorted(set(raw_scope)))
@@ -569,6 +612,7 @@ def refresh_profile(
     """Refresh OAuth tokens for `profile_id` and atomically rotate them on disk."""
     settings_dir = Path(settings_dir)
     with _lock_for(settings_dir):
+        epoch_before = _logout_epoch(settings_dir)
         doc = read_profiles(settings_dir)
         if doc is None or profile_id not in doc.profiles:
             raise SiwcRefreshError("ChatGPT 套餐未连接，无法刷新令牌")
@@ -590,6 +634,15 @@ def refresh_profile(
         )
         if status != 200:
             raise SiwcRefreshError("ChatGPT 套餐令牌刷新被拒绝，请重新运行 scripts/siwc_connect.py")
+
+        # Abort commit if logout / profile deletion occurred while the refresh POST was in flight.
+        if _logout_epoch(settings_dir) != epoch_before:
+            raise SiwcRefreshError("刷新期间凭据已登出，放弃写入")
+        live_doc = read_profiles(settings_dir)
+        if live_doc is None or profile_id not in live_doc.profiles:
+            raise SiwcRefreshError("刷新期间凭据已被删除，放弃写入")
+        if live_doc.profiles[profile_id].subject != current.subject:
+            raise SiwcRefreshError("刷新期间本地账户已变更，放弃写入")
 
         new_access = payload.get("access_token")
         if not isinstance(new_access, str) or not new_access:
@@ -689,6 +742,14 @@ class SiwcSecret(Secret):
             if not profile.has_direct_scope:
                 return ""
         return profile.access_token.reveal()
+
+    def __eq__(self, other: object) -> bool:
+        # Compare by profile reference without calling reveal() so Line equality never triggers refresh.
+        return (
+            isinstance(other, SiwcSecret)
+            and self.settings_dir == other.settings_dir
+            and self.profile_id == other.profile_id
+        )
 
     def hint(self) -> Optional[str]:
         # OAuth access tokens never expose a suffix hint (SIWC_PROVIDER_DESIGN §4.2).

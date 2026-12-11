@@ -456,14 +456,114 @@ class SiwcConnectTests(unittest.TestCase):
         self.assertTrue(prof.has_direct_scope)
         self.assertEqual(prof.email_hint, "m***@example.com")
 
-        # invalid_grant fails cleanly
-        with self.assertRaises(SiwcAuthError):
+        # invalid_grant fails cleanly without leaking upstream error_description
+        with self.assertRaises(SiwcAuthError) as ctx:
             siwc_connect.exchange_code_for_profile(
                 code="bad_code",
                 issued_client_id="oaiapp_issued_1",
                 attempt=attempt,
-                http_post=lambda u, f: (400, {"error": "invalid_grant"}),
+                http_post=lambda u, f: (
+                    400,
+                    {"error": "invalid_grant", "error_description": "LEAK_SENTINEL_RAW_DESC"},
+                ),
                 jwks_fetcher=lambda: jwks,
+                now=now,
+            )
+        self.assertNotIn("LEAK_SENTINEL_RAW_DESC", str(ctx.exception))
+
+        # state mismatch takes precedence over error=access_denied
+        with self.assertRaises(SiwcAuthError) as state_ctx:
+            siwc_connect.validate_callback_params(
+                {"state": ["wrong_state"], "error": ["access_denied"]},
+                attempt,
+            )
+        self.assertIn("state", str(state_ctx.exception))
+
+    def test_refresh_does_not_resurrect_deleted_profile_and_empty_scope_clears_direct(self):
+        with tempfile.TemporaryDirectory() as td:
+            settings_dir = Path(td) / "settings"
+            settings_dir.mkdir()
+            host_id = ensure_host_id(settings_dir)
+            expired = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+            save_profile(settings_dir, _sample_profile(host_id=host_id, expires_at=expired), host_id=host_id)
+
+            # 1) Logout during in-flight refresh POST must abort write and not resurrect profile.
+            def post_with_logout(url: str, form: dict):
+                delete_profile(settings_dir)
+                return 200, {
+                    "access_token": "at_resurrected",
+                    "refresh_token": "rt_resurrected",
+                    "expires_in": 3600,
+                    "scope": " ".join(SIWC_DEFAULT_SCOPES),
+                }
+
+            with self.assertRaises(SiwcRefreshError):
+                refresh_profile(settings_dir, http_post=post_with_logout)
+            self.assertIsNone(load_profile(settings_dir))
+
+            # 2) Explicit scope="" clears direct scope rather than inheriting old scopes.
+            save_profile(settings_dir, _sample_profile(host_id=host_id, expires_at=expired), host_id=host_id)
+            updated = refresh_profile(
+                settings_dir,
+                http_post=lambda u, f: (
+                    200,
+                    {
+                        "access_token": "at_empty_scope",
+                        "refresh_token": "rt_empty_scope",
+                        "expires_in": 3600,
+                        "scope": "",
+                    },
+                ),
+            )
+            self.assertFalse(updated.has_direct_scope)
+            self.assertEqual(updated.scopes, ())
+
+    def test_host_id_and_id_token_strict_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            settings_dir = Path(td) / "settings"
+            settings_dir.mkdir()
+            (settings_dir / "siwc_host.id").write_text("not-a-uuid\nline2\n", encoding="utf-8")
+            with self.assertRaises(ProviderSettingsError):
+                ensure_host_id(settings_dir)
+            (settings_dir / "siwc_host.id").write_text("", encoding="utf-8")
+            with self.assertRaises(ProviderSettingsError):
+                ensure_host_id(settings_dir)
+
+        jwks = _make_jwks()
+        now = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
+        # Multi-audience with mismatched azp must be rejected.
+        tok_bad_azp = _sign_rs256_jwt(
+            {
+                "iss": SIWC_ISSUER,
+                "sub": "user_1",
+                "aud": ["oaiapp_1", "other_client"],
+                "azp": "other_client",
+                "exp": int((now + timedelta(hours=1)).timestamp()),
+            }
+        )
+        with self.assertRaises(SiwcAuthError):
+            verify_id_token(
+                tok_bad_azp,
+                expected_issuer=SIWC_ISSUER,
+                expected_audience="oaiapp_1",
+                jwks=jwks,
+                now=now,
+            )
+        # Non-finite exp (NaN) must be rejected.
+        tok_nan_exp = _sign_rs256_jwt(
+            {
+                "iss": SIWC_ISSUER,
+                "sub": "user_1",
+                "aud": "oaiapp_1",
+                "exp": float("nan"),
+            }
+        )
+        with self.assertRaises(SiwcAuthError):
+            verify_id_token(
+                tok_nan_exp,
+                expected_issuer=SIWC_ISSUER,
+                expected_audience="oaiapp_1",
+                jwks=jwks,
                 now=now,
             )
 

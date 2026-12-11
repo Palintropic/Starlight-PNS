@@ -652,6 +652,8 @@ def _parse_card(card_id: str, raw: Any, catalog: AccountCatalog, *, allow_legacy
     _check_url_shape(fields["base_url"], label, allow_legacy_url=allow_legacy_url)
     if catalog.get(fields["account"]) is None:
         raise ProviderSettingsError(f"{label} 引用的账户不存在")
+    if fields["account"] == SIWC_ACCOUNT:
+        raise ProviderSettingsError(f"{label} 不能挂到内建的 siwc 账户上（API Key 与 ChatGPT 套餐分账）")
     created_at = raw.get("created_at", "")
     if not isinstance(created_at, str):
         raise ProviderSettingsError(f"{label} 的 created_at 不合法")
@@ -938,7 +940,7 @@ def validate_line(line: Line, catalog: AccountCatalog, *, require_token: bool = 
     if parts is None or not parts.hostname:
         raise ProviderSettingsError(f"{label} 的 Base URL 不合法")
     if line.api_format == API_FORMAT_SIWC:
-        if parts.scheme != "https" or parts.hostname != "api.openai.com":
+        if line.base_url != "https://api.openai.com/v1":
             raise ProviderSettingsError(f"{label} 的 SIWC Base URL 必须是 https://api.openai.com/v1")
     elif parts.scheme != "https" and not (
         parts.scheme == "http" and parts.hostname in _LOCAL_HOSTS
@@ -957,15 +959,24 @@ def validate_line(line: Line, catalog: AccountCatalog, *, require_token: bool = 
     account = catalog.get(line.account)
     if account is None:
         raise ProviderSettingsError(f"{label} 引用的账户不存在")
-    if account.retired:
+    if account.retired and not (line.card == SIWC_CARD and account.kind != "siwc"):
         raise ProviderSettingsError(f"{label} 引用的账户已经退役")
 
 
 def validate_settings(
-    settings: "ModelSettings", catalog: AccountCatalog, *, allow_legacy_url: bool = False,
+    settings: "ModelSettings",
+    catalog: AccountCatalog,
+    *,
+    allow_legacy_url: bool = False,
+    require_siwc_token: bool = True,
 ) -> None:
     for line in (settings.generation, settings.judge):
-        validate_line(line, catalog, allow_legacy_url=allow_legacy_url and line.card != ENV_CARD)
+        validate_line(
+            line,
+            catalog,
+            require_token=require_siwc_token or line.card != SIWC_CARD,
+            allow_legacy_url=allow_legacy_url and line.card != ENV_CARD,
+        )
 
 
 def validate_document_urls(document: ProviderDocument) -> None:
@@ -980,6 +991,8 @@ def validate_for_publish(settings: "ModelSettings", catalog: AccountCatalog, env
     env 卡片的 key 按这份环境判断，不靠 EnvSecret 懒读进程环境 —— 构建时 .env
     还没落进进程环境，懒读看到的是旧值，会替一份新的、缺 key 的候选作证明。
     """
+    from pns.runtime.siwc_profile import SiwcAuthError, SiwcRefreshError, SiwcSecret
+
     validate_document_urls(settings.document)
     for line in (settings.generation, settings.judge):
         if isinstance(line.token, EnvSecret):
@@ -987,6 +1000,16 @@ def validate_for_publish(settings: "ModelSettings", catalog: AccountCatalog, env
             if not env.get(line.token.key_name):
                 label = "生成线路" if line.name == LINE_GENERATION else "判分线路"
                 raise ProviderSettingsError(f"{label} 没有可用的 token")
+        elif isinstance(line.token, SiwcSecret):
+            validate_line(line, catalog)
+            try:
+                revealed = line.token.reveal()
+            except (SiwcAuthError, SiwcRefreshError) as e:
+                raise ProviderSettingsError(str(e)) from None
+            if not revealed:
+                raise ProviderSettingsError(
+                    "ChatGPT 套餐未连接、缺少直接调用权限或已过期，请先运行 python scripts/siwc_connect.py"
+                )
         else:
             validate_line(line, catalog)
 
@@ -1201,6 +1224,8 @@ class CardInUse(ProviderSettingsError):
 def delete_card(document: ProviderDocument, card_id: str) -> ProviderDocument:
     if card_id == ENV_CARD:
         raise ProviderSettingsError("env 是内建卡片，不能删除")
+    if card_id == SIWC_CARD:
+        raise ProviderSettingsError("siwc 是内建卡片，不能删除")
     if card_id not in document.cards:
         raise KeyError(card_id)
     if card_id in document.active.cards():
@@ -1228,7 +1253,12 @@ def accounts_in_use(settings_dir: Path, active: ModelSettings) -> Tuple[str, ...
     document = read_document(settings_dir, catalog)
     if document is not None:
         for card_id in document.active.cards():
-            used.add(ENV_ACCOUNT if card_id == ENV_CARD else document.cards[card_id].account)
+            if card_id == ENV_CARD:
+                used.add(ENV_ACCOUNT)
+            elif card_id == SIWC_CARD:
+                used.add(SIWC_ACCOUNT)
+            else:
+                used.add(document.cards[card_id].account)
     return tuple(sorted(used))
 
 

@@ -66,6 +66,8 @@ def problem_of(entry: Optional[StoredAnchor], account: Account) -> Optional[str]
     """None 表示锚点有效。"""
     if entry is None:
         return PROBLEM_MALFORMED
+    if account.kind == "siwc":
+        return PROBLEM_ACCOUNT_RECREATED
     if account.retired:
         return PROBLEM_RETIRED
     if entry.account_created_at != account.created_at:
@@ -103,6 +105,8 @@ def save_account_anchor(
     """记下某个账户"控制台上看到的此刻余额"（账户原币种）。返回写进去的那一项。"""
     if account is None:
         raise AccountAnchorError("没有这个账户")
+    if account.kind == "siwc":
+        raise AccountAnchorError("ChatGPT 套餐账户计入订阅额度，不支持记录本机余额锚点")
     if account.retired:
         raise AccountAnchorError("账户已退役，不能再填余额")
     try:

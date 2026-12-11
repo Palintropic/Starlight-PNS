@@ -95,7 +95,8 @@ def durable_write(path: Path, payload: bytes, *, anchor: Path = None) -> bool:
         raise NotPublished(f"{path.name} 的临时文件建不出来") from None
     try:
         with os.fdopen(fd, "wb") as handle:
-            os.fchmod(handle.fileno(), FILE_MODE)
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), FILE_MODE)
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())

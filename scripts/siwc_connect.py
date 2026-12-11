@@ -126,15 +126,16 @@ def validate_callback_params(
     attempt: PendingAuthAttempt,
 ) -> Tuple[str, str]:
     """Validate loopback callback query params and return (code, issued_client_id)."""
+    state = (query.get("state") or [""])[0]
+    if not state or not hmac.compare_digest(state, attempt.state):
+        raise SiwcAuthError("回调 state 校验失败")
+
     error = (query.get("error") or [""])[0]
     if error:
         if error == "access_denied":
             raise SiwcAuthError("授权已取消（access_denied），未换取令牌")
-        raise SiwcAuthError(f"授权回调返回错误：{error}")
-
-    state = (query.get("state") or [""])[0]
-    if not state or not hmac.compare_digest(state, attempt.state):
-        raise SiwcAuthError("回调 state 校验失败")
+        safe_err = error if error.isascii() and len(error) <= 48 and all(c.isalnum() or c in "_-" for c in error) else "unknown"
+        raise SiwcAuthError(f"授权回调返回错误：{safe_err}")
 
     code = (query.get("code") or [""])[0]
     if not code:
@@ -176,11 +177,17 @@ def exchange_code_for_profile(
     )
     if status != 200:
         err_code = payload.get("error") if isinstance(payload, dict) else None
-        err_desc = payload.get("error_description") if isinstance(payload, dict) else None
-        detail = f"（{err_desc}）" if isinstance(err_desc, str) and err_desc and len(err_desc) <= 160 else ""
-        if err_code == "invalid_grant":
-            raise SiwcAuthError(f"授权码无效或已过期（invalid_grant）{detail}，请重新运行 siwc_connect.py")
-        raise SiwcAuthError(f"换取令牌失败（HTTP {status}，error={err_code}）{detail}")
+        safe_code = (
+            err_code
+            if isinstance(err_code, str)
+            and 1 <= len(err_code) <= 48
+            and err_code.isascii()
+            and all(c.isalnum() or c in "_-" for c in err_code)
+            else "unknown"
+        )
+        if safe_code == "invalid_grant":
+            raise SiwcAuthError("授权码无效或已过期（invalid_grant），请重新运行 siwc_connect.py")
+        raise SiwcAuthError(f"换取令牌失败（HTTP {status}，error={safe_code}）")
 
     access_token = payload.get("access_token")
     id_token = payload.get("id_token")
@@ -275,6 +282,7 @@ def _run_login(
 
     callback_result: Dict[str, Any] = {}
     callback_event = threading.Event()
+    expected_state = secrets.token_urlsafe(32)
 
     class _CallbackHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -283,7 +291,13 @@ def _run_login(
                 self.send_response(404)
                 self.end_headers()
                 return
-            callback_result["query"] = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            got_state = (query.get("state") or [""])[0]
+            if not got_state or not hmac.compare_digest(got_state, expected_state):
+                self.send_response(400)
+                self.end_headers()
+                return
+            callback_result["query"] = query
             callback_event.set()
             body = (
                 "<!doctype html><meta charset='utf-8'>"
@@ -309,18 +323,23 @@ def _run_login(
         client_id=client_id,
         is_dynamic_registration=is_dynamic,
         redirect_uri=redirect_uri,
-        state=secrets.token_urlsafe(32),
+        state=expected_state,
         nonce=secrets.token_urlsafe(32),
         code_verifier=verifier,
         host_id=host_id,
         scopes=SIWC_DEFAULT_SCOPES,
         model=model,
     )
-    auth_url = build_authorize_url(
+    browser_url = build_authorize_url(
         attempt,
         code_challenge=challenge,
         login_hint=login_hint,
         id_token_hint=id_token_hint,
+    )
+    # Never print id_token_hint or raw email to stdout; build a redacted printable URL without hints.
+    printable_url = build_authorize_url(
+        attempt,
+        code_challenge=challenge,
     )
 
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -329,11 +348,11 @@ def _run_login(
         print(f"已在 {redirect_uri} 监听授权回调。")
         if no_browser:
             print("请在浏览器中打开以下链接完成 Continue with ChatGPT：")
-            print(auth_url)
+            print(printable_url)
         else:
             print("正在打开浏览器进行 Continue with ChatGPT；如果未自动打开，请手动复制以下链接：")
-            print(auth_url)
-            webbrowser.open(auth_url)
+            print(printable_url)
+            webbrowser.open(browser_url)
 
         if not callback_event.wait(timeout=timeout):
             print("等待授权回调超时，已取消。", file=sys.stderr)

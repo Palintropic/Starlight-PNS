@@ -450,7 +450,12 @@ def judge(
             "evaluator_model": model,
             "evaluator_provider": evaluator_provider,
         }
-    except Exception:
+    except Exception as exc:
+        from pns.runtime.siwc_profile import SiwcAuthError, SiwcRefreshError
+
+        if isinstance(exc, (SiwcAuthError, SiwcRefreshError)):
+            # SIWC 鉴权/刷新异常只含固定脱敏文案，必须上抛以阻止把未通过判分的回合写进世界历史。
+            raise
         # 这个客户端**收到过 API Key**，所以从它出来的异常是不可信数据：
         # 消息里可能带着 key（"provider rejected sk-…" 是真实形状），类型名
         # 同样可能就是那把 key（`type(api_key, (RuntimeError,), {})` 是合法

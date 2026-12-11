@@ -182,6 +182,11 @@ class UsageMeter:
         prices = self._prices.get(op.model)
         at = self._ledger.now()
         for call in op.calls:
+            # 同一 operation 内先失败再重试成功时（如 SIWC 401 刷新重试），失败的那一次传输
+            # 必须记作 OPERATION_FAILED，才能满足 usage_ledger 的一致性约束（transport=error -> failed）。
+            call_operation = (
+                OPERATION_FAILED if call.transport == TRANSPORT_ERROR else outcome
+            )
             self._ledger.append(
                 LedgerRecord(
                     at=at,
@@ -192,7 +197,7 @@ class UsageMeter:
                     protocol=op.protocol,
                     transport=call.transport,
                     failure=call.failure,
-                    operation=outcome,
+                    operation=call_operation,
                     usage=call.usage,
                     prices=prices,
                     # 失败的请求不知道扣没扣钱：null，不是 0。
@@ -245,6 +250,7 @@ class _MeteredResponsesStream:
 
     def __iter__(self) -> Iterator[Any]:
         final_response: Any = None
+        terminal_type: Optional[str] = None
         try:
             for event in self._stream:
                 ev_type = (
@@ -258,6 +264,17 @@ class _MeteredResponsesStream:
                         if isinstance(event, Mapping)
                         else getattr(event, "response", None)
                     )
+                    inner_status = (
+                        final_response.get("status")
+                        if isinstance(final_response, Mapping)
+                        else getattr(final_response, "status", None)
+                    )
+                    if ev_type == "response.completed" and inner_status == "failed":
+                        terminal_type = "response.failed"
+                    elif ev_type == "response.completed" and inner_status == "incomplete":
+                        terminal_type = "response.incomplete"
+                    else:
+                        terminal_type = ev_type
                 yield event
         except Exception as e:
             if not self._recorded:
@@ -266,7 +283,14 @@ class _MeteredResponsesStream:
             raise
         if not self._recorded:
             self._recorded = True
-            self._meter.record_response(final_response)
+            if terminal_type in ("response.completed", "response.incomplete"):
+                self._meter.record_response(final_response)
+            else:
+                self._meter.record_error(
+                    RuntimeError(
+                        "SIWC Responses stream ended with failed status or without terminal event"
+                    )
+                )
 
 
 class _MeteredMethod:
