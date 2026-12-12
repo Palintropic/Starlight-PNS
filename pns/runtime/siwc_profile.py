@@ -13,6 +13,7 @@ import hmac
 import json
 import math
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -528,6 +529,12 @@ def save_profile(
 
 _FILE_MUTEX_HELD = threading.local()
 
+# Upper bound on waiting for another process's cross-process lock. A holder is normally
+# done well inside one token refresh (HTTP timeout 20 s); a holder stuck past this must
+# not keep the caller (and the provider switch gate it may hold) waiting forever.
+FILE_MUTEX_TIMEOUT_SECONDS = 45.0
+_FILE_MUTEX_POLL_MAX_SECONDS = 0.5
+
 
 @contextmanager
 def _file_mutex(settings_dir: Path):
@@ -563,7 +570,20 @@ def _file_mutex(settings_dir: Path):
     except OSError:
         raise SiwcRefreshError("无法打开 siwc_profiles 锁文件，已中止本次凭据变更") from None
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        deadline = time.monotonic() + FILE_MUTEX_TIMEOUT_SECONDS
+        delay = 0.01
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SiwcRefreshError(
+                        "等待 siwc_profiles 锁超时（另一个进程长时间占用），已中止本次凭据变更"
+                    ) from None
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, _FILE_MUTEX_POLL_MAX_SECONDS)
         held[key] = 1
         try:
             yield

@@ -665,6 +665,30 @@ class SiwcReviewFixTests(unittest.TestCase):
         # fresh token on disk and does not POST at all.
         self.assertEqual(self._run_two_refreshers(force=False), ["rt_original"])
 
+    def test_stuck_lock_holder_times_out_instead_of_blocking_forever(self) -> None:
+        import fcntl
+        import time
+        from unittest.mock import patch
+
+        from pns.runtime import siwc_profile as sp
+
+        save_profile(self.settings_dir, _sample_profile(host_id=self.host_id), host_id=self.host_id)
+        # Another holder (a separate open file description, as another process would have).
+        with open(self.settings_dir / ".siwc_profiles.lock", "a+b") as holder:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+            with patch.object(sp, "FILE_MUTEX_TIMEOUT_SECONDS", 0.3):
+                started = time.monotonic()
+                with self.assertRaises(sp.SiwcRefreshError):
+                    sp.save_login_profile(
+                        self.settings_dir,
+                        _sample_profile(host_id=self.host_id),
+                        host_id=self.host_id,
+                    )
+                self.assertLess(time.monotonic() - started, 5.0)
+            fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+        # Once the holder is gone the same call goes through.
+        sp.save_login_profile(self.settings_dir, _sample_profile(host_id=self.host_id), host_id=self.host_id)
+
     def test_tokens_join_the_log_redactor(self) -> None:
         from pns.runtime.secret_values import secret_values_snapshot
 

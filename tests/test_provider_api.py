@@ -969,6 +969,42 @@ class SiwcCardStatusTest(ProviderApiTestBase):
         _, card = self._siwc_card()
         self.assertFalse(card["connected"])
 
+    def _connect_siwc(self):
+        from pns.runtime.provider_settings import Secret
+        from pns.runtime import siwc_profile as sp
+
+        host_id = sp.ensure_host_id(self.dir)
+        sp.save_login_profile(
+            self.dir,
+            sp.SiwcProfile(
+                profile_id=sp.DEFAULT_PROFILE_ID, email="airi@example.com", issuer=sp.SIWC_ISSUER,
+                subject="sub_live", client_id="oaiapp_live", ext_agent_host_id=host_id,
+                id_token=Secret(""), access_token=Secret("at_live_broken_active_0001"),
+                refresh_token=Secret("rt_live_broken_active_0001"), token_type="Bearer",
+                expires_at="2099-01-01T00:00:00+00:00", scopes=sp.SIWC_DEFAULT_SCOPES,
+                model=sp.SIWC_DEFAULT_MODEL, saved_at="2026-12-12T00:00:00+00:00",
+            ),
+            host_id=host_id,
+        )
+
+    def test_broken_profile_file_while_siwc_is_active_keeps_the_view_and_the_way_out(self):
+        from pns.runtime.provider_settings import SIWC_CARD
+
+        self._connect_siwc()
+        self.activate(SIWC_CARD)
+        (self.dir / "siwc_profiles.json").write_text("{not json", encoding="utf-8")
+
+        response, card = self._siwc_card()
+        settings = response.json()["settings"]
+        self.assertEqual(settings["active"]["generation"], SIWC_CARD)
+        self.assertFalse(settings["generation"]["has_token"])
+        self.assertFalse(settings["judge"]["has_token"])
+        self.assertFalse(card["available"])
+        self.assertIn("siwc_profiles.json", card["problem"])
+
+        self.activate("env")
+        self.assertEqual(self.client.get(URL).json()["settings"]["active"]["generation"], "env")
+
     def test_broken_profile_file_does_not_break_the_view(self):
         (self.dir / "siwc_profiles.json").write_text("{not json", encoding="utf-8")
         _, card = self._siwc_card()

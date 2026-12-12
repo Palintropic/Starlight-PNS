@@ -426,6 +426,20 @@ def retire_account(settings_dir: Path, account_id: str, in_use: Iterable[str]) -
 # ── 线路 ─────────────────────────────────────────────────────────────────
 
 
+def _public_has_token(token: Secret) -> bool:
+    """Display-only token presence check.
+
+    A SIWC line re-reads its credential file on every truth test. If that file is
+    corrupted while the line is active, the public view must still render so the
+    operator can switch to another card; it reports the line as having no token.
+    Inference and validation keep using bool(token) directly and still fail closed.
+    """
+    try:
+        return bool(token)
+    except ProviderSettingsError:
+        return False
+
+
 @dataclass(frozen=True)
 class Line:
     """一条解析好的线路（跟随已经展开成生成线路的副本）。"""
@@ -456,7 +470,7 @@ class Line:
             "api_format": self.api_format,
             "base_url": display_url(self.base_url),
             "model": self.model,
-            "has_token": bool(self.token),
+            "has_token": _public_has_token(self.token),
             "token_hint": self.token.hint(),
             "judge_thinking": self.judge_thinking,
         }
