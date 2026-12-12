@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 from pns.runtime.provider_settings import ProviderSettingsError, Secret
+from pns.runtime.secret_values import register_values
 from pns.runtime.settings_files import durable_unlink, durable_write
 
 SIWC_PROFILES_FILE = "siwc_profiles.json"
@@ -430,6 +431,10 @@ def _parse_profile(profile_id: str, raw: Any) -> SiwcProfile:
     if not isinstance(model, str) or not model.strip():
         raise ProviderSettingsError("siwc_profiles.json 字段 model 不合法")
 
+    # Same contract as panel card keys: every token read from disk joins the process
+    # log redactor before it can reach a client, an exception or a log line.
+    register_values((raw["access_token"], refresh_raw, id_token_raw))
+
     return SiwcProfile(
         profile_id=profile_id,
         email=email,
@@ -521,9 +526,17 @@ def save_profile(
     )
 
 
+_FILE_MUTEX_HELD = threading.local()
+
+
 @contextmanager
 def _file_mutex(settings_dir: Path):
-    """Cross-process advisory lock on POSIX (no-op fallback on Windows) layered under _lock_for."""
+    """Cross-process advisory lock on POSIX (no-op fallback on Windows) layered under _lock_for.
+
+    Re-entrant within a thread: flock() locks per open file description, so a second
+    open() of the lock file in a thread that already holds it would block forever.
+    Other threads are kept out by the per-path _write_lock_for RLock taken first.
+    """
     try:
         import fcntl  # type: ignore[import-not-found]
     except ImportError:
@@ -533,6 +546,17 @@ def _file_mutex(settings_dir: Path):
     if not lock_dir.exists():
         yield
         return
+    key = _path_key(lock_dir)
+    held = getattr(_FILE_MUTEX_HELD, "paths", None)
+    if held is None:
+        held = _FILE_MUTEX_HELD.paths = {}
+    if held.get(key, 0):
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
     lock_path = lock_dir / ".siwc_profiles.lock"
     try:
         handle = open(lock_path, "a+b")
@@ -540,12 +564,27 @@ def _file_mutex(settings_dir: Path):
         raise SiwcRefreshError("无法打开 siwc_profiles 锁文件，已中止本次凭据变更") from None
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        yield
+        held[key] = 1
+        try:
+            yield
+        finally:
+            held[key] = 0
     finally:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         finally:
             handle.close()
+
+
+def save_login_profile(settings_dir: Path, profile: SiwcProfile, *, host_id: str) -> None:
+    """Persist a freshly logged-in profile under the same locks as refresh and logout.
+
+    Without the lock, a refresh already in flight in the server could commit after the
+    login and overwrite the new tokens with ones from the previous token family.
+    """
+    settings_dir = Path(settings_dir)
+    with _write_lock_for(settings_dir), _file_mutex(settings_dir):
+        save_profile(settings_dir, profile, host_id=host_id)
 
 
 def delete_profile(settings_dir: Path) -> bool:
@@ -570,6 +609,24 @@ def disconnected_public_dict(*, model: str = SIWC_DEFAULT_MODEL) -> Dict[str, An
         "scopes_ok": False,
         "model": model,
         "problem": "未连接 ChatGPT 套餐，请运行 python scripts/siwc_connect.py",
+    }
+
+
+def broken_public_dict(*, model: str = SIWC_DEFAULT_MODEL) -> Dict[str, Any]:
+    """`siwc_profiles.json` exists but cannot be parsed: unavailable, never treated as empty."""
+    return {
+        "connected": False,
+        "available": False,
+        "has_token": False,
+        "token_hint": None,
+        "email_hint": None,
+        "expires_at": None,
+        "scopes_ok": False,
+        "model": model,
+        "problem": (
+            "siwc_profiles.json 损坏或版本不受支持；请在服务器上核对，"
+            "必要时删除该文件后重新运行 python scripts/siwc_connect.py"
+        ),
     }
 
 
@@ -650,9 +707,17 @@ def refresh_profile(
     jwks_fetcher: Callable[[], Mapping[str, Any]] = default_fetch_jwks,
     now: Optional[datetime] = None,
 ) -> SiwcProfile:
-    """Refresh OAuth tokens for `profile_id` and atomically rotate them on disk."""
+    """Refresh OAuth tokens for `profile_id` and atomically rotate them on disk.
+
+    The cross-process file lock is held from reading the stored refresh token until the
+    rotated tokens are committed. Refresh tokens rotate on use: if another process (the
+    server, or `siwc_connect.py refresh`) could read the same token while this POST is in
+    flight, both would redeem it, and a reused refresh token can be rejected or revoke the
+    whole token family. Under the lock, a caller that finds the stored token already fresh
+    returns it without a second POST.
+    """
     settings_dir = Path(settings_dir)
-    with _lock_for(settings_dir):
+    with _lock_for(settings_dir), _write_lock_for(settings_dir), _file_mutex(settings_dir):
         epoch_before = _logout_epoch(settings_dir)
         doc = read_profiles(settings_dir)
         if doc is None or profile_id not in doc.profiles:
@@ -679,6 +744,11 @@ def refresh_profile(
         new_access = payload.get("access_token")
         if not isinstance(new_access, str) or not new_access:
             raise SiwcRefreshError("令牌刷新响应缺少 access_token")
+        register_values(
+            value
+            for value in (new_access, payload.get("refresh_token"), payload.get("id_token"))
+            if isinstance(value, str)
+        )
 
         expires_in = payload.get("expires_in", 3600)
         if not isinstance(expires_in, (int, float)) or expires_in <= 0:
@@ -717,29 +787,30 @@ def refresh_profile(
             new_token_type if isinstance(new_token_type, str) and new_token_type else current.token_type
         )
 
-        # Hold write lock + cross-process file lock across the final logout/existence check and save_profile commit.
-        with _write_lock_for(settings_dir), _file_mutex(settings_dir):
-            if _logout_epoch(settings_dir) != epoch_before:
-                raise SiwcRefreshError("刷新期间凭据已登出，放弃写入")
-            live_doc = read_profiles(settings_dir)
-            if live_doc is None or profile_id not in live_doc.profiles:
-                raise SiwcRefreshError("刷新期间凭据已被删除，放弃写入")
-            if live_doc.profiles[profile_id].subject != current.subject:
-                raise SiwcRefreshError("刷新期间本地账户已变更，放弃写入")
+        # The locks above are still held, so no other writer can have touched the file since
+        # `doc` was read. These checks guard same-process logout (epoch) and a file removed
+        # or replaced by a writer that does not take the lock.
+        if _logout_epoch(settings_dir) != epoch_before:
+            raise SiwcRefreshError("刷新期间凭据已登出，放弃写入")
+        live_doc = read_profiles(settings_dir)
+        if live_doc is None or profile_id not in live_doc.profiles:
+            raise SiwcRefreshError("刷新期间凭据已被删除，放弃写入")
+        if live_doc.profiles[profile_id].subject != current.subject:
+            raise SiwcRefreshError("刷新期间本地账户已变更，放弃写入")
 
-            updated = replace(
-                current,
-                email=email,
-                id_token=id_secret,
-                access_token=Secret(new_access),
-                refresh_token=refresh_secret,
-                token_type=token_type,
-                expires_at=new_expires_at,
-                scopes=new_scopes,
-                saved_at=_format_utc(ts_now),
-            )
-            save_profile(settings_dir, updated, host_id=doc.host_id)
-            return updated
+        updated = replace(
+            current,
+            email=email,
+            id_token=id_secret,
+            access_token=Secret(new_access),
+            refresh_token=refresh_secret,
+            token_type=token_type,
+            expires_at=new_expires_at,
+            scopes=new_scopes,
+            saved_at=_format_utc(ts_now),
+        )
+        save_profile(settings_dir, updated, host_id=doc.host_id)
+        return updated
 
 
 # ── SiwcSecret ───────────────────────────────────────────────────────────

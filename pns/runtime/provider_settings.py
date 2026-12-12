@@ -836,14 +836,22 @@ def _card_line(name: str, card: Card, catalog: AccountCatalog, model: str) -> Li
 
 
 def siwc_card_view(settings_dir: Optional[Path]) -> Dict[str, Any]:
-    """内建 siwc 卡片的公开投影。文件不存在 = 未连接；文件损坏 = 抛出 ProviderSettingsError。"""
+    """内建 siwc 卡片的公开投影。文件不存在 = 未连接；文件损坏 = 不可用并说明原因。
+
+    这份投影对每份设置都会算，不管 siwc 是不是生效线路。损坏的凭据文件只能
+    否决用到它的线路（`_siwc_line` 会照常抛出），不能连带否决 env 或普通卡片 ——
+    否则操作者连面板都进不去，没法切回 API Key（§4.5）。写盘的路径（登录、刷新）
+    仍然严格读文件，不会把损坏的文件当成空的覆盖掉。
+    """
     from pns.runtime import siwc_profile
 
-    proj = (
-        siwc_profile.public_projection(settings_dir)
-        if settings_dir is not None
-        else siwc_profile.disconnected_public_dict()
-    )
+    if settings_dir is None:
+        proj = siwc_profile.disconnected_public_dict()
+    else:
+        try:
+            proj = siwc_profile.public_projection(settings_dir)
+        except ProviderSettingsError:
+            proj = siwc_profile.broken_public_dict()
     return {
         "id": SIWC_CARD,
         "name": "ChatGPT 套餐（Sign in）",

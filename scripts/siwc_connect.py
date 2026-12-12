@@ -55,7 +55,7 @@ from pns.runtime.siwc_profile import (  # noqa: E402
     load_profile,
     public_projection,
     refresh_profile,
-    save_profile,
+    save_login_profile,
     verify_id_token,
 )
 
@@ -381,7 +381,7 @@ def _run_login(
         issued_client_id=issued_client_id,
         attempt=attempt,
     )
-    save_profile(settings_dir, profile, host_id=host_id)
+    save_login_profile(settings_dir, profile, host_id=host_id)
 
     info = profile.public_dict()
     print("SIWC 连接完成（凭据已写入 data/settings/siwc_profiles.json）：")

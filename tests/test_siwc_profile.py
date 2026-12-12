@@ -568,5 +568,138 @@ class SiwcConnectTests(unittest.TestCase):
             )
 
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Runs in a separate interpreter: refreshes the profile with a fake token endpoint that
+# logs which refresh token it was handed, holds the "request" open for a moment so two
+# processes overlap, and rotates the refresh token like the real endpoint does.
+_REFRESH_CHILD = """
+import sys, time
+from pathlib import Path
+from pns.runtime.siwc_profile import refresh_profile
+settings_dir, log, name, force = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+def post(url, form):
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(form["refresh_token"] + "\\n")
+    time.sleep(0.8)
+    return 200, {"access_token": "at_" + name, "refresh_token": "rt_by_" + name, "expires_in": 3600}
+refresh_profile(settings_dir, force=force, http_post=post)
+"""
+
+
+class SiwcReviewFixTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.settings_dir = Path(self._tmp.name) / "settings"
+        self.settings_dir.mkdir()
+        self.host_id = ensure_host_id(self.settings_dir)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_provider(self, generation: str) -> None:
+        doc = {"version": 2, "cards": {}, "active": {"generation": generation, "judge": {"follow": "generation"}}}
+        (self.settings_dir / "provider.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def test_corrupt_profile_file_only_vetoes_the_siwc_line(self) -> None:
+        from pns.runtime import provider_settings as ps
+
+        (self.settings_dir / SIWC_PROFILES_FILE).write_text('{"version": 999}', encoding="utf-8")
+        env = {"MIMO_API_KEY": "sk-test-key-0123456789", "PNS_API_KEY_NAME": "MIMO_API_KEY"}
+
+        # No provider.json (lines derived from .env) and an explicit env card: both still load,
+        # and the built-in card reports itself unavailable instead of taking the settings down.
+        for generation in (None, "env"):
+            if generation is not None:
+                self._write_provider(generation)
+            settings, _ = ps.load_model_settings(self.settings_dir, env, ooc_threshold=5.0)
+            card = settings.public_dict()["siwc_card"]
+            self.assertFalse(card["available"])
+            self.assertFalse(card["connected"])
+            self.assertIn("siwc_profiles.json", card["problem"])
+
+        # The SIWC line itself still fails closed on the broken file.
+        self._write_provider("siwc")
+        with self.assertRaises(ProviderSettingsError):
+            ps.load_model_settings(self.settings_dir, env, ooc_threshold=5.0)
+
+        # Writers keep refusing to treat the broken file as empty.
+        with self.assertRaises(ProviderSettingsError):
+            save_profile(self.settings_dir, _sample_profile(host_id=self.host_id), host_id=self.host_id)
+
+    def _run_two_refreshers(self, *, force: bool) -> list:
+        import os
+        import subprocess
+        import sys
+
+        expired = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        save_profile(
+            self.settings_dir,
+            _sample_profile(host_id=self.host_id, expires_at=expired, refresh_token="rt_original"),
+            host_id=self.host_id,
+        )
+        log = Path(self._tmp.name) / "posts.log"
+        env = dict(os.environ, PYTHONPATH=str(_REPO_ROOT))
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", _REFRESH_CHILD, str(self.settings_dir), str(log), name, "1" if force else "0"],
+                cwd=str(_REPO_ROOT),
+                env=env,
+            )
+            for name in ("server", "cli")
+        ]
+        for proc in procs:
+            self.assertEqual(proc.wait(timeout=60), 0)
+        return log.read_text(encoding="utf-8").split()
+
+    def test_concurrent_refresh_across_processes_redeems_each_token_once(self) -> None:
+        # Forced (e.g. `siwc_connect.py refresh` next to a 401 retry): both POST, but the
+        # second one must use the token the first rotated in, never the same one twice.
+        posted = self._run_two_refreshers(force=True)
+        self.assertEqual(len(posted), 2)
+        self.assertEqual(posted[0], "rt_original")
+        self.assertIn(posted[1], ("rt_by_server", "rt_by_cli"))
+
+    def test_concurrent_expiry_refresh_across_processes_posts_once(self) -> None:
+        # Not forced (two processes notice the same expiry): the one that waited finds a
+        # fresh token on disk and does not POST at all.
+        self.assertEqual(self._run_two_refreshers(force=False), ["rt_original"])
+
+    def test_tokens_join_the_log_redactor(self) -> None:
+        from pns.runtime.secret_values import secret_values_snapshot
+
+        expired = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                expires_at=expired,
+                access_token="at_redact_probe_on_disk_0001",
+                refresh_token="rt_redact_probe_on_disk_0001",
+            ),
+            host_id=self.host_id,
+        )
+        load_profile(self.settings_dir)
+        snapshot = secret_values_snapshot()
+        self.assertIn("at_redact_probe_on_disk_0001", snapshot)
+        self.assertIn("rt_redact_probe_on_disk_0001", snapshot)
+        self.assertIn("id_tok_placeholder", snapshot)
+
+        refresh_profile(
+            self.settings_dir,
+            http_post=lambda url, form: (
+                200,
+                {
+                    "access_token": "at_redact_probe_rotated_0002",
+                    "refresh_token": "rt_redact_probe_rotated_0002",
+                    "expires_in": 3600,
+                },
+            ),
+        )
+        snapshot = secret_values_snapshot()
+        self.assertIn("at_redact_probe_rotated_0002", snapshot)
+        self.assertIn("rt_redact_probe_rotated_0002", snapshot)
+
+
 if __name__ == "__main__":
     unittest.main()
