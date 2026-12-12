@@ -37,6 +37,7 @@ from pns.runtime.provider_settings import (
     EMPTY_DOCUMENT,
     accounts_in_use,
     candidate_payload,
+    siwc_card_view,
     validate_document_urls,
     clear_cards,
     create_account,
@@ -72,8 +73,12 @@ def _error(status: int, category: str, message: str, **extra: Any) -> HTTPExcept
 
 def _view() -> Dict[str, Any]:
     registry = BOUNDARY.active()
+    settings = registry.models.public_dict()
+    # 内建 ChatGPT 套餐卡片的状态现读，不等下一次重载：凭据是 siwc_connect.py 在进程外
+    # 写的，连完点"刷新"就该看得见。只读公开投影，不含任何 token。
+    settings["siwc_card"] = siwc_card_view(content_registry.SETTINGS_DIR)
     return {
-        "settings": registry.models.public_dict(),
+        "settings": settings,
         "config_revision": registry.revision,
         "quarantined": BOUNDARY.quarantined,
         "transaction_pending": provider_txn.pending(content_registry.SETTINGS_DIR),

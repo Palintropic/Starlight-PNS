@@ -927,5 +927,54 @@ class AdminOnlyTests(ApiTestCase):
         self.assertEqual(self.client.post(CARDS, json=_card(), headers=self.bearer).status_code, 201)
 
 
+
+class SiwcCardStatusTest(ProviderApiTestBase):
+    """内建 ChatGPT 套餐卡片的状态现读：siwc_connect.py 在进程外写凭据，不等重载。"""
+
+    def _siwc_card(self):
+        response = self.client.get(URL)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response, response.json()["settings"]["siwc_card"]
+
+    def test_status_follows_the_profile_file_without_a_reload(self):
+        from pns.runtime.provider_settings import Secret
+        from pns.runtime import siwc_profile as sp
+
+        _, card = self._siwc_card()
+        self.assertFalse(card["connected"])
+        revision = self.client.get(URL).json()["config_revision"]
+
+        host_id = sp.ensure_host_id(self.dir)
+        sp.save_login_profile(
+            self.dir,
+            sp.SiwcProfile(
+                profile_id=sp.DEFAULT_PROFILE_ID, email="airi@example.com", issuer=sp.SIWC_ISSUER,
+                subject="sub_live", client_id="oaiapp_live", ext_agent_host_id=host_id,
+                id_token=Secret(""), access_token=Secret("at_live_status_probe_0001"),
+                refresh_token=Secret("rt_live_status_probe_0001"), token_type="Bearer",
+                expires_at="2099-01-01T00:00:00+00:00", scopes=sp.SIWC_DEFAULT_SCOPES,
+                model=sp.SIWC_DEFAULT_MODEL, saved_at="2026-12-12T00:00:00+00:00",
+            ),
+            host_id=host_id,
+        )
+        response, card = self._siwc_card()
+        self.assertTrue(card["connected"])
+        self.assertTrue(card["available"])
+        self.assertEqual(card["email_hint"], "a***@example.com")
+        self.assertEqual(response.json()["config_revision"], revision)
+        for secret in ("at_live_status_probe_0001", "rt_live_status_probe_0001", "airi@example.com"):
+            self.assertNotIn(secret, response.text)
+
+        sp.delete_profile(self.dir)
+        _, card = self._siwc_card()
+        self.assertFalse(card["connected"])
+
+    def test_broken_profile_file_does_not_break_the_view(self):
+        (self.dir / "siwc_profiles.json").write_text("{not json", encoding="utf-8")
+        _, card = self._siwc_card()
+        self.assertFalse(card["available"])
+        self.assertIn("siwc_profiles.json", card["problem"])
+
+
 if __name__ == "__main__":
     unittest.main()

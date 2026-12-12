@@ -17,6 +17,9 @@
 //   * **倍率属于账户。** 卡片表单里只显示，要改去下面的计费账户表——改了会影响挂在
 //     这个账户下的所有卡片。
 //   * **.env 凭据不完整时常驻提示不能直接回滚**（§9）：旧镜像只认 .env。
+//   * **ChatGPT 套餐（siwc）是内建只读卡片。** 连接在服务器上用 scripts/siwc_connect.py
+//     完成（OAuth 回调只认 127.0.0.1，浏览器里点不出来）；面板只显示状态、负责切换。
+//     切到它时判分强制跟随生成（v1 后端规则），没连上时不发请求、直接说怎么连。
 import { useCallback, useEffect, useState } from 'react';
 import {
   ApiError,
@@ -37,6 +40,7 @@ import {
   type ModelCard,
   type NewAccountInput,
   type ProviderSettingsView,
+  type SiwcCard,
 } from './api';
 import BillingAccounts from './BillingAccounts';
 import './accounts.css';
@@ -107,6 +111,11 @@ const hostOf = (url: string | undefined): string => {
     return url;
   }
 };
+
+const SIWC_CONNECT_HINT =
+  '在服务器上运行 python scripts/siwc_connect.py 完成 ChatGPT 登录，再回来刷新。';
+
+type AnyCard = ModelCard | EnvCard | SiwcCard;
 
 const sameJudge = (a: ActiveCards['judge'], b: ActiveCards['judge']) =>
   JSON.stringify(a) === JSON.stringify(b);
@@ -214,11 +223,28 @@ export default function ModelSettings() {
 
   const nameOf = (id: string): string => {
     if (id === 'env') return '.env';
+    if (id === 'siwc') return settings?.siwc_card?.name ?? 'ChatGPT 套餐';
     return settings?.cards.find((card) => card.id === id)?.name ?? id;
   };
 
   const activate = (id: string) => {
     if (!settings || locked || settings.active.generation === id) return;
+    if (id === 'siwc') {
+      const siwc = settings.siwc_card;
+      if (!siwc?.available) {
+        // 服务端的原因多半已经说了怎么连，只在它没说时补一句。
+        const problem = siwc?.problem ?? '未连接';
+        const hint = problem.includes('siwc_connect.py') ? '' : SIWC_CONNECT_HINT;
+        setFeedback({ kind: 'error', message: `ChatGPT 套餐还不能用：${problem}。${hint}` });
+        return;
+      }
+      // 套餐线路在 v1 只允许判分跟随生成：独立判分的设置这次不带。
+      void run(
+        () => switchActiveCards({ generation: 'siwc', judge: { follow: 'generation' } }),
+        '已切换到「ChatGPT 套餐」，判分也跟着用套餐',
+      );
+      return;
+    }
     // 只换生成卡片；独立判分的设置原样带上（审查 F10）。
     void run(
       () => switchActiveCards({ generation: id, judge: settings.active.judge }),
@@ -304,19 +330,26 @@ export default function ModelSettings() {
       .filter((account) => !account.retired_at || account.id === current)
       .sort((a, b) => a.id.localeCompare(b.id));
 
-  const renderCard = (card: ModelCard | EnvCard) => {
+  const renderCard = (card: AnyCard) => {
     const on = settings?.active.generation === card.id;
     const builtin = card.builtin;
-    const balance = balanceText(balances?.[card.account]);
-    const hint = builtin
-      ? card.available
-        ? '来自 .env · 只读'
-        : `.env 不可用：${card.problem ?? ''}`
-      : hostOf(card.base_url);
+    const siwc = card.id === 'siwc';
+    const unavailable = card.builtin && !card.available;
+    const balance = siwc ? null : balanceText(balances?.[card.account]);
+    let hint: string;
+    if (card.builtin && card.id === 'siwc') {
+      hint = card.available
+        ? `ChatGPT 登录 · ${card.email_hint ?? '已连接'} · 只读`
+        : `不可用：${card.problem ?? '未连接'}`;
+    } else if (card.builtin) {
+      hint = card.available ? '来自 .env · 只读' : `.env 不可用：${card.problem ?? ''}`;
+    } else {
+      hint = hostOf(card.base_url);
+    }
     return (
       <div
         key={card.id}
-        className={`mcards-card tilt${on ? ' on' : ''}`}
+        className={`mcards-card tilt${on ? ' on' : ''}${siwc && unavailable ? ' mcards-unavailable' : ''}`}
         role="button"
         tabIndex={0}
         aria-pressed={on}
@@ -335,13 +368,15 @@ export default function ModelSettings() {
         <span className="mcards-name">{card.name}</span>
         <span className="mcards-meta">{card.model ?? '—'}</span>
         <span className="mcards-meta">{hint}</span>
-        {balance ? (
+        {siwc ? (
+          <span className="mcards-balance mcards-balance-none">计入 ChatGPT 套餐额度</span>
+        ) : balance ? (
           <span className={`mcards-balance${balance.low ? ' mcards-balance-low' : ''}`}>{balance.text}</span>
         ) : (
           <span className="mcards-balance mcards-balance-none">余额 —</span>
         )}
         <span className="mcards-foot">
-          <span className="mcards-state">{on ? '使用中' : '点一下启用'}</span>
+          <span className="mcards-state">{on ? '使用中' : siwc && unavailable ? '先在服务器上连接' : '点一下启用'}</span>
           {builtin ? null : (
             <button
               type="button"
@@ -363,7 +398,12 @@ export default function ModelSettings() {
   const editingCard =
     editor?.mode === 'edit' ? settings?.cards.find((card) => card.id === editor.cardId) ?? null : null;
   const editorAccount = editor ? accounts[editor.account] : undefined;
-  const allCards: (ModelCard | EnvCard)[] = settings ? [...settings.cards, settings.env_card] : [];
+  const allCards: AnyCard[] = settings
+    ? [...settings.cards, settings.env_card, ...(settings.siwc_card ? [settings.siwc_card] : [])]
+    : [];
+  // 判分能指定的卡片：套餐线路在 v1 不能单独拿来判分。
+  const judgeCards = allCards.filter((card) => card.id !== 'siwc');
+  const generationIsSiwc = settings?.active.generation === 'siwc';
   const judgeChanged = settings !== null && judgeDraft !== null && !sameJudge(judgeDraft, settings.active.judge);
 
   return (
@@ -413,6 +453,21 @@ export default function ModelSettings() {
                 <span className="mcards-meta">添加服务商</span>
               </button>
             </div>
+            {settings.siwc_card ? (
+              <details className="mcards-meta mcards-siwc-help">
+                <summary>怎么连接 ChatGPT 套餐</summary>
+                <ol>
+                  <li>
+                    在能开浏览器的那台机器上运行 <code>python scripts/siwc_connect.py</code>，浏览器里点
+                    Continue with ChatGPT 并同意授权。回调只认 <code>127.0.0.1</code>：服务器没有浏览器时，先
+                    <code>ssh -L 1455:127.0.0.1:1455</code> 连上去，再加 <code>login --no-browser</code>，把打印的链接贴到本机浏览器。
+                  </li>
+                  <li>Docker 部署时凭据要写进数据卷里的 <code>settings/</code>，并让容器用户（10001）读得到。</li>
+                  <li>回到这里点「刷新」，再点「ChatGPT 套餐」卡片。判分会跟着一起走套餐。</li>
+                  <li>用完点回别的卡片；断开连接用 <code>python scripts/siwc_connect.py logout</code>。</li>
+                </ol>
+              </details>
+            ) : null}
           </section>
 
           {editor ? (
@@ -590,6 +645,7 @@ export default function ModelSettings() {
                     role="radio"
                     aria-checked={'card' in judgeDraft}
                     className={`toggle${'card' in judgeDraft ? ' on' : ''}`}
+                    disabled={generationIsSiwc}
                     onClick={() => setJudgeDraft('card' in judgeDraft ? judgeDraft : { card: settings.active.generation })}
                   >
                     用指定的卡片
@@ -600,12 +656,15 @@ export default function ModelSettings() {
                       value={judgeDraft.card}
                       onChange={(e) => setJudgeDraft({ ...judgeDraft, card: e.target.value })}
                     >
-                      {allCards.map((card) => (
+                      {judgeCards.map((card) => (
                         <option key={card.id} value={card.id}>{card.name}（{card.model ?? '—'}）</option>
                       ))}
                     </select>
                   ) : (
-                    <span className="mcards-meta">现在是「{nameOf(settings.active.generation)}」· {settings.evaluator_model}</span>
+                    <span className="mcards-meta">
+                      现在是「{nameOf(settings.active.generation)}」· {settings.evaluator_model}
+                      {generationIsSiwc ? '（ChatGPT 套餐线路下判分只能跟着生成）' : ''}
+                    </span>
                   )}
                 </div>
                 {'card' in judgeDraft ? (

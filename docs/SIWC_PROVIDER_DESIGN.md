@@ -1,6 +1,6 @@
 # SIWC 提供方设计（CFG-1 扩展）
 
-> 状态：v1 已实现（分支 `cfg/siwc-provider`，默认模型按实测为 `gpt-5.6-luna`，因为 ChatGPT 套餐 token 在 Responses API 上拒收 `gpt-4o`；面板 UI 仍为后续 v2）。
+> 状态：v1 已实现（分支 `cfg/siwc-provider`，默认模型按实测为 `gpt-5.6-luna`，因为 ChatGPT 套餐 token 在 Responses API 上拒收 `gpt-4o`；面板「模型」页显示内建 ChatGPT 套餐卡片并可切换，卡片状态由 GET 接口现读 `siwc_profiles.json`；连接本身仍由 `scripts/siwc_connect.py` 完成，面板内 OAuth 为后续 v2）。
 >
 > 目的：给 PNS 加一条**可选**的模型线路来源 —— OpenAI「Sign in with ChatGPT」（SIWC）套餐 token 共用。操作者偶尔要跑一小时研究会话或短时世界时，用自己的 ChatGPT 订阅额度，而不是去烧 Platform / MiMo 的 API Key。对齐点是 OpenClaw 的 SIWC 生命周期 + Responses API，不是把 OpenClaw 整条 Gateway 抄过来。
 
