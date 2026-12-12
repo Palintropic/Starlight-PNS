@@ -256,6 +256,21 @@ def normalize_usage(protocol: str, usage: Any) -> Optional[Usage]:
     if usage is None:
         return None
     try:
+        if protocol == "openai_siwc":
+            input_total = _count(_field(usage, "input_tokens"))
+            output = _count(_field(usage, "output_tokens"))
+            details = _field(usage, "input_tokens_details")
+            if details is _MISSING or details is None:
+                cached = 0
+                write = 0
+            else:
+                raw_cached = _field(details, "cached_tokens")
+                cached = 0 if raw_cached is _MISSING or raw_cached is None else _count(raw_cached)
+                raw_write = _field(details, "cache_write_tokens")
+                write = 0 if raw_write is _MISSING or raw_write is None else _count(raw_write)
+            if cached > input_total:
+                raise _Malformed()
+            return Usage(input_total - cached, write, cached, output)
         if protocol == "openai":
             prompt = _count(_field(usage, "prompt_tokens"))
             output = _count(_field(usage, "completion_tokens"))

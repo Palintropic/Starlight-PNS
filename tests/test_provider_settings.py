@@ -69,6 +69,7 @@ from pns.runtime.provider_settings import (  # noqa: E402
     LINE_GENERATION,
     LINE_JUDGE,
     PROVIDER_FILE,
+    SIWC_ACCOUNT,
     SOURCE_ENV,
     SOURCE_PANEL,
     AccountCatalog,
@@ -477,15 +478,16 @@ class RegistryBuildTests(_SettingsDir):
         with patch.object(content_registry, "SETTINGS_DIR", self.dir):
             registry = build_content_registry()
         self.assertEqual(registry.models.source, SOURCE_ENV)
-        self.assertEqual(set(registry.accounts.accounts), {ENV_ACCOUNT})
+        self.assertEqual(set(registry.accounts.accounts), {ENV_ACCOUNT, SIWC_ACCOUNT})
 
 
 # ── 4. 账户目录 ─────────────────────────────────────────────────────────
 class AccountCatalogTests(_SettingsDir):
     def test_without_a_file_only_the_builtin_env_account_exists(self):
         catalog = load_accounts(self.dir)
-        self.assertEqual(set(catalog.accounts), {ENV_ACCOUNT})
+        self.assertEqual(set(catalog.accounts), {ENV_ACCOUNT, SIWC_ACCOUNT})
         self.assertEqual(catalog.get(ENV_ACCOUNT).created_at, "")
+        self.assertEqual(catalog.get(SIWC_ACCOUNT).created_at, "")
 
     def test_ensure_env_account_is_idempotent(self):
         first = ensure_env_account(self.dir)
@@ -500,7 +502,10 @@ class AccountCatalogTests(_SettingsDir):
     def test_ensure_env_account_keeps_other_accounts(self):
         self.write(ACCOUNTS_FILE, _accounts_file())
         ensure_env_account(self.dir)
-        self.assertEqual(set(load_accounts(self.dir).accounts), {ENV_ACCOUNT, "mimo-main", "ds"})
+        self.assertEqual(set(load_accounts(self.dir).accounts), {ENV_ACCOUNT, SIWC_ACCOUNT, "mimo-main", "ds"})
+        # 未落盘的内建 siwc（created_at=""）不得被顺带写进 accounts.json。
+        persisted = json.loads((self.dir / ACCOUNTS_FILE).read_text(encoding="utf-8"))
+        self.assertNotIn(SIWC_ACCOUNT, persisted["accounts"])
 
     def test_broken_catalog_entries_are_refused(self):
         cases = {

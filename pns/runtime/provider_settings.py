@@ -46,6 +46,11 @@ LINE_JUDGE = "judge"
 LINES = (LINE_GENERATION, LINE_JUDGE)
 
 API_FORMATS = ("anthropic", "openai")
+API_FORMAT_SIWC = "openai_siwc"
+LINE_API_FORMATS = ("anthropic", "openai", API_FORMAT_SIWC)
+
+CREDENTIAL_API_KEY = "api_key"
+CREDENTIAL_SIWC = "siwc"
 
 # 这条线路被用来判分时 thinking 怎么发（只对 anthropic 协议有意义）。判分是受约束
 # 的分类调用，MiMo 会把整个输出预算花在思考块上，留不下 JSON。
@@ -61,9 +66,12 @@ JUDGE_THINKING = (JUDGE_THINKING_AUTO, JUDGE_THINKING_OFF, JUDGE_THINKING_PROVID
 ENV_ACCOUNT = "env"
 # `env` 也是内建卡片：由 .env 派生、只读，生效时账户固定是 env。
 ENV_CARD = "env"
+# `siwc` 是内建账户与内建卡片：ChatGPT 套餐（Sign in with ChatGPT），凭据在 siwc_profiles.json。
+SIWC_ACCOUNT = "siwc"
+SIWC_CARD = "siwc"
 CARD_ID_PREFIX = "c-"
 ACCOUNT_KINDS = (
-    "env", "mimo", "deepseek", "novita", "openrouter", "stepfun", "siliconflow", "other",
+    "env", "siwc", "mimo", "deepseek", "novita", "openrouter", "stepfun", "siliconflow", "other",
 )
 BALANCE_MANUAL = "manual"
 BALANCE_SOURCES = (BALANCE_MANUAL,)
@@ -210,6 +218,18 @@ def env_account(created_at: Optional[str] = None) -> Account:
     )
 
 
+def siwc_account(created_at: Optional[str] = None) -> Account:
+    return Account(
+        account_id=SIWC_ACCOUNT,
+        name="ChatGPT 套餐（Sign in）",
+        kind="siwc",
+        balance=BALANCE_MANUAL,
+        currency="USD",
+        multiplier="1",
+        created_at=_now() if created_at is None else created_at,
+    )
+
+
 def _parse_account(account_id: str, raw: Any) -> Account:
     label = f"账户 {account_id!r}"
     if not isinstance(raw, dict):
@@ -275,13 +295,18 @@ class AccountCatalog:
 
 
 def builtin_catalog() -> AccountCatalog:
-    """只有内建 `env` 的目录（还没落过盘时的样子）。"""
+    """只有内建 `env` 与 `siwc` 的目录（还没落过盘时的样子）。"""
     # created_at 留空串：这份内建定义不是一个已经存在过的身份，锚点不会认它（§4.3）。
-    return AccountCatalog(accounts={ENV_ACCOUNT: env_account(created_at="")})
+    return AccountCatalog(
+        accounts={
+            ENV_ACCOUNT: env_account(created_at=""),
+            SIWC_ACCOUNT: siwc_account(created_at=""),
+        }
+    )
 
 
 def load_accounts(settings_dir: Path) -> AccountCatalog:
-    """读账户目录。文件不存在 = 只有内建 `env`；存在但坏了 = 配置不通过。"""
+    """读账户目录。文件不存在 = 只有内建账户；存在但坏了 = 配置不通过。"""
     path = Path(settings_dir) / ACCOUNTS_FILE
     raw = _read_json(path, label="账户目录")
     accounts: Dict[str, Account] = {}
@@ -294,9 +319,10 @@ def load_accounts(settings_dir: Path) -> AccountCatalog:
         for account_id, entry in entries.items():
             validate_account_id(account_id)
             accounts[account_id] = _parse_account(account_id, entry)
-    if ENV_ACCOUNT not in accounts:
-        # 还没落盘：新代码第一次启动前，或开发环境。
-        accounts[ENV_ACCOUNT] = builtin_catalog().get(ENV_ACCOUNT)
+    builtins = builtin_catalog()
+    for builtin_id in (ENV_ACCOUNT, SIWC_ACCOUNT):
+        if builtin_id not in accounts:
+            accounts[builtin_id] = builtins.get(builtin_id)
     return AccountCatalog(accounts=accounts)
 
 
@@ -308,14 +334,14 @@ def ensure_env_account(settings_dir: Path) -> Account:
     if existing is not None and existing.created_at:
         return existing
     created = env_account()
-    accounts = dict(catalog.accounts)
+    accounts = _persisted(catalog)
     accounts[ENV_ACCOUNT] = created
     durable_write(path, _dump(AccountCatalog(accounts=accounts).to_file()))
     return created
 
 
 def _persisted(catalog: AccountCatalog) -> Dict[str, Account]:
-    """要落盘的账户：内建但还没落过盘的 `env`（created_at 为空）不写进文件。"""
+    """要落盘的账户：内建但还没落过盘的 `env` / `siwc`（created_at 为空）不写进文件。"""
     return {aid: acc for aid, acc in catalog.accounts.items() if acc.created_at}
 
 
@@ -341,17 +367,17 @@ def create_account(settings_dir: Path, account_id: Any, fields: Mapping[str, Any
 
 
 def new_account(catalog: AccountCatalog, account_id: Any, fields: Mapping[str, Any]) -> Account:
-    """校验一个要新建的账户，不写盘。id 不复用、`env` 是保留名。"""
+    """校验一个要新建的账户，不写盘。id 不复用、`env` / `siwc` 是保留名。"""
     account_id = validate_account_id(account_id)
-    if account_id == ENV_ACCOUNT:
-        raise ProviderSettingsError("env 是保留的账户 id")
+    if account_id in (ENV_ACCOUNT, SIWC_ACCOUNT):
+        raise ProviderSettingsError(f"{account_id} 是保留的账户 id")
     if catalog.get(account_id) is not None:
         raise ProviderSettingsError("这个账户 id 已经用过了（含已退役的），换一个")
     raw = {key: fields.get(key) for key in ("name", "kind", "currency", "multiplier")}
     raw.update(balance=BALANCE_MANUAL, created_at=_now())
     account = _parse_account(account_id, raw)
-    if account.kind == "env":
-        raise ProviderSettingsError("kind 不能是 env")
+    if account.kind in ("env", "siwc"):
+        raise ProviderSettingsError(f"kind 不能是 {account.kind}")
     return account
 
 
@@ -400,6 +426,20 @@ def retire_account(settings_dir: Path, account_id: str, in_use: Iterable[str]) -
 # ── 线路 ─────────────────────────────────────────────────────────────────
 
 
+def _public_has_token(token: Secret) -> bool:
+    """Display-only token presence check.
+
+    A SIWC line re-reads its credential file on every truth test. If that file is
+    corrupted while the line is active, the public view must still render so the
+    operator can switch to another card; it reports the line as having no token.
+    Inference and validation keep using bool(token) directly and still fail closed.
+    """
+    try:
+        return bool(token)
+    except ProviderSettingsError:
+        return False
+
+
 @dataclass(frozen=True)
 class Line:
     """一条解析好的线路（跟随已经展开成生成线路的副本）。"""
@@ -413,8 +453,10 @@ class Line:
     # 写进判分 / 生成审计的 provider 标签。env 派生沿用 PROVIDER；面板线路用账户 kind。
     provider: str = ""
     judge_thinking: str = JUDGE_THINKING_AUTO
-    # 这条线路出自哪张卡片（`env` = .env 派生）。跟随时判分线路记的是生成那张。
+    # 这条线路出自哪张卡片（`env` = .env 派生，`siwc` = 内建 ChatGPT 套餐）。跟随时判分线路记的是生成那张。
     card: str = ""
+    # 凭据种类：普通 API Key 为 "api_key"，SIWC 套餐为 "siwc"。
+    credential: str = CREDENTIAL_API_KEY
 
     @property
     def host(self) -> str:
@@ -428,7 +470,7 @@ class Line:
             "api_format": self.api_format,
             "base_url": display_url(self.base_url),
             "model": self.model,
-            "has_token": bool(self.token),
+            "has_token": _public_has_token(self.token),
             "token_hint": self.token.hint(),
             "judge_thinking": self.judge_thinking,
         }
@@ -585,8 +627,8 @@ def validate_card_id(card_id: Any) -> str:
         or not all(c.isascii() and (c.isalnum() or c in "-_") for c in card_id)
     ):
         raise ProviderSettingsError("卡片 id 只能用 1–64 个字母、数字、- 和 _")
-    if card_id == ENV_CARD:
-        raise ProviderSettingsError("env 是内建卡片，不能用作卡片 id")
+    if card_id in (ENV_CARD, SIWC_CARD):
+        raise ProviderSettingsError(f"{card_id} 是内建卡片，不能用作卡片 id")
     return card_id
 
 
@@ -660,7 +702,9 @@ def _parse_active(raw: Any, cards: Mapping[str, Card]) -> Active:
     if not isinstance(raw, dict) or set(raw) != {"generation", "judge"}:
         raise ProviderSettingsError("active 必须是 { generation, judge }")
     generation = raw["generation"]
-    if not isinstance(generation, str) or (generation != ENV_CARD and generation not in cards):
+    if not isinstance(generation, str) or (
+        generation not in (ENV_CARD, SIWC_CARD) and generation not in cards
+    ):
         raise ProviderSettingsError("生成用的卡片不存在")
     judge = raw["judge"]
     if not isinstance(judge, dict):
@@ -670,9 +714,13 @@ def _parse_active(raw: Any, cards: Mapping[str, Card]) -> Active:
         if set(judge) != {"follow"} or judge["follow"] != LINE_GENERATION:
             raise ProviderSettingsError("判分跟随时只能写 { follow: generation }，不能再带卡片或模型")
         return Active(generation=generation, judge=JudgeChoice(follow=True))
+    if generation == SIWC_CARD:
+        raise ProviderSettingsError("ChatGPT 套餐线路在 v1 必须让判分跟随生成")
     if not set(judge) <= {"card", "model"} or "card" not in judge:
         raise ProviderSettingsError("判分要么跟随生成，要么指定一张卡片")
     card = judge["card"]
+    if card == SIWC_CARD:
+        raise ProviderSettingsError("ChatGPT 套餐线路在 v1 不支持仅用于判分")
     if not isinstance(card, str) or (card != ENV_CARD and card not in cards):
         raise ProviderSettingsError("判分用的卡片不存在")
     model = judge.get("model")
@@ -801,12 +849,71 @@ def _card_line(name: str, card: Card, catalog: AccountCatalog, model: str) -> Li
     )
 
 
-def expand(document: ProviderDocument, catalog: AccountCatalog, env: Mapping[str, str]) -> Tuple[Line, Line]:
+def siwc_card_view(settings_dir: Optional[Path]) -> Dict[str, Any]:
+    """内建 siwc 卡片的公开投影。文件不存在 = 未连接；文件损坏 = 不可用并说明原因。
+
+    这份投影对每份设置都会算，不管 siwc 是不是生效线路。损坏的凭据文件只能
+    否决用到它的线路（`_siwc_line` 会照常抛出），不能连带否决 env 或普通卡片 ——
+    否则操作者连面板都进不去，没法切回 API Key（§4.5）。写盘的路径（登录、刷新）
+    仍然严格读文件，不会把损坏的文件当成空的覆盖掉。
+    """
+    from pns.runtime import siwc_profile
+
+    if settings_dir is None:
+        proj = siwc_profile.disconnected_public_dict()
+    else:
+        try:
+            proj = siwc_profile.public_projection(settings_dir)
+        except ProviderSettingsError:
+            proj = siwc_profile.broken_public_dict()
+    return {
+        "id": SIWC_CARD,
+        "name": "ChatGPT 套餐（Sign in）",
+        "account": SIWC_ACCOUNT,
+        "builtin": True,
+        "api_format": API_FORMAT_SIWC,
+        "base_url": siwc_profile.SIWC_RESOURCE,
+        **proj,
+    }
+
+
+def _siwc_line(name: str, settings_dir: Optional[Path], model: Optional[str]) -> Line:
+    from pns.runtime import siwc_profile
+
+    profile = siwc_profile.load_profile(settings_dir) if settings_dir is not None else None
+    resolved_model = model or (profile.model if profile is not None else siwc_profile.SIWC_DEFAULT_MODEL)
+    token: Secret = (
+        siwc_profile.SiwcSecret(settings_dir)
+        if settings_dir is not None
+        else Secret("")
+    )
+    return Line(
+        name=name,
+        account=SIWC_ACCOUNT,
+        api_format=API_FORMAT_SIWC,
+        base_url=siwc_profile.SIWC_RESOURCE,
+        model=resolved_model,
+        token=token,
+        provider=SIWC_ACCOUNT,
+        judge_thinking=JUDGE_THINKING_PROVIDER,
+        card=SIWC_CARD,
+        credential=CREDENTIAL_SIWC,
+    )
+
+
+def expand(
+    document: ProviderDocument,
+    catalog: AccountCatalog,
+    env: Mapping[str, str],
+    *,
+    settings_dir: Optional[Path] = None,
+) -> Tuple[Line, Line]:
     """生效的卡片 → 两条线路。判分模型的取法（审查 F3）：
 
       * 判分跟随、生成用普通卡片 → 生成卡片的模型；
       * 判分跟随、生成用 env      → EVALUATOR_MODEL or MODEL（特例：与文件不存在
         时一致，env 卡片本来就分开配生成和判分模型）；
+      * 判分跟随、生成用 siwc     → siwc_profiles.json 里的模型；
       * 判分指定 env、不覆盖      → EVALUATOR_MODEL or MODEL；
       * 判分指定卡片、不覆盖      → 那张卡片的模型；
       * 指定了覆盖                → 覆盖的模型。
@@ -820,6 +927,8 @@ def expand(document: ProviderDocument, catalog: AccountCatalog, env: Mapping[str
             generation_model, judge_model = _env_models(env)
             default = generation_model if name == LINE_GENERATION else judge_model
             return _env_line(name, env, model or default)
+        if card_id == SIWC_CARD:
+            return _siwc_line(name, settings_dir, model)
         card = document.cards[card_id]
         return _card_line(name, card, catalog, model or card.model)
 
@@ -843,14 +952,17 @@ def _judge_thinking(raw: Any, label: str) -> str:
 def validate_line(line: Line, catalog: AccountCatalog, *, require_token: bool = True, allow_legacy_url: bool = False) -> None:
     """§6 有效线路校验（只对生效的线路）。启动、保存、恢复共用。"""
     label = "生成线路" if line.name == LINE_GENERATION else "判分线路"
-    if line.api_format not in API_FORMATS:
-        raise ProviderSettingsError(f"{label} 的协议必须是 {'/'.join(API_FORMATS)} 之一")
+    if line.api_format not in LINE_API_FORMATS:
+        raise ProviderSettingsError(f"{label} 的协议必须是 {'/'.join(LINE_API_FORMATS)} 之一")
     if not allow_legacy_url:
         _check_url_extras(line.base_url, label)
     parts = _split_url(line.base_url)
     if parts is None or not parts.hostname:
         raise ProviderSettingsError(f"{label} 的 Base URL 不合法")
-    if parts.scheme != "https" and not (
+    if line.api_format == API_FORMAT_SIWC:
+        if line.base_url != "https://api.openai.com/v1":
+            raise ProviderSettingsError(f"{label} 的 SIWC Base URL 必须是 https://api.openai.com/v1")
+    elif parts.scheme != "https" and not (
         parts.scheme == "http" and parts.hostname in _LOCAL_HOSTS
     ):
         raise ProviderSettingsError(f"{label} 的 Base URL 必须是 https（本机地址例外）")
@@ -859,19 +971,36 @@ def validate_line(line: Line, catalog: AccountCatalog, *, require_token: bool = 
     if not line.model.strip():
         raise ProviderSettingsError(f"{label} 的模型名不能为空")
     if require_token and not line.token:
+        if line.card == SIWC_CARD:
+            raise ProviderSettingsError(
+                "ChatGPT 套餐未连接、缺少直接调用权限或已过期，请先运行 python scripts/siwc_connect.py"
+            )
         raise ProviderSettingsError(f"{label} 没有可用的 token")
     account = catalog.get(line.account)
     if account is None:
         raise ProviderSettingsError(f"{label} 引用的账户不存在")
+    if line.card == SIWC_CARD and account.kind != "siwc":
+        raise ProviderSettingsError(
+            "账户目录里已存在同名非 siwc 的历史账户，请先处理历史账户冲突再启用内建 ChatGPT 套餐"
+        )
     if account.retired:
         raise ProviderSettingsError(f"{label} 引用的账户已经退役")
 
 
 def validate_settings(
-    settings: "ModelSettings", catalog: AccountCatalog, *, allow_legacy_url: bool = False,
+    settings: "ModelSettings",
+    catalog: AccountCatalog,
+    *,
+    allow_legacy_url: bool = False,
+    require_siwc_token: bool = True,
 ) -> None:
     for line in (settings.generation, settings.judge):
-        validate_line(line, catalog, allow_legacy_url=allow_legacy_url and line.card != ENV_CARD)
+        validate_line(
+            line,
+            catalog,
+            require_token=require_siwc_token or line.card != SIWC_CARD,
+            allow_legacy_url=allow_legacy_url and line.card != ENV_CARD,
+        )
 
 
 def validate_document_urls(document: ProviderDocument) -> None:
@@ -886,6 +1015,8 @@ def validate_for_publish(settings: "ModelSettings", catalog: AccountCatalog, env
     env 卡片的 key 按这份环境判断，不靠 EnvSecret 懒读进程环境 —— 构建时 .env
     还没落进进程环境，懒读看到的是旧值，会替一份新的、缺 key 的候选作证明。
     """
+    from pns.runtime.siwc_profile import SiwcAuthError, SiwcRefreshError, SiwcSecret
+
     validate_document_urls(settings.document)
     for line in (settings.generation, settings.judge):
         if isinstance(line.token, EnvSecret):
@@ -893,6 +1024,16 @@ def validate_for_publish(settings: "ModelSettings", catalog: AccountCatalog, env
             if not env.get(line.token.key_name):
                 label = "生成线路" if line.name == LINE_GENERATION else "判分线路"
                 raise ProviderSettingsError(f"{label} 没有可用的 token")
+        elif isinstance(line.token, SiwcSecret):
+            validate_line(line, catalog)
+            try:
+                revealed = line.token.reveal()
+            except (SiwcAuthError, SiwcRefreshError) as e:
+                raise ProviderSettingsError(str(e)) from None
+            if not revealed:
+                raise ProviderSettingsError(
+                    "ChatGPT 套餐未连接、缺少直接调用权限或已过期，请先运行 python scripts/siwc_connect.py"
+                )
         else:
             validate_line(line, catalog)
 
@@ -914,15 +1055,24 @@ class ModelSettings:
     document: ProviderDocument = EMPTY_DOCUMENT
     # 内建 env 卡片的公开投影（构建时算好；里面没有 key，只有有没有和末 4 位）。
     env_card: Mapping[str, Any] = field(default_factory=dict)
+    # 内建 siwc 卡片的公开投影（构建时算好；不含任何 OAuth token）。
+    siwc_card: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str], *, ooc_threshold: float = 5.0) -> "ModelSettings":
+    def from_env(
+        cls,
+        env: Mapping[str, str],
+        *,
+        ooc_threshold: float = 5.0,
+        settings_dir: Optional[Path] = None,
+    ) -> "ModelSettings":
         """只看 env 的派生结果（等于面板从没存过时的设定）。"""
         generation, judge = env_lines(env)
         return cls(
             generation=generation, judge=judge, source=SOURCE_ENV,
             ooc_threshold=ooc_threshold, env_complete=env_is_complete(env),
             env_key_name=env_settings(env)[2], env_card=env_card_view(env),
+            siwc_card=siwc_card_view(settings_dir),
         )
 
     @property
@@ -953,6 +1103,7 @@ class ModelSettings:
             "source": self.source,
             "cards": [card.public_dict() for card in _ordered(self.document.cards)],
             "env_card": dict(self.env_card),
+            "siwc_card": dict(self.siwc_card),
             "active": self.active.to_dict(),
             "generation": self.generation.public_dict(),
             "judge": self.judge.public_dict(),
@@ -975,19 +1126,23 @@ def settings_from_document(
     env: Mapping[str, str],
     *,
     ooc_threshold: float,
+    settings_dir: Optional[Path] = None,
 ) -> ModelSettings:
     """文件内容 → 校验过的模型设定。读文件和保存前校验候选共用。
 
     文件不存在（None）只做改动前那几项 env 检查 —— key 缺不缺由生产启动检查和
     建世界的地方分别把关，开发环境没有 key 也要能起来。文件存在时对生效的线路
-    做完整的有效线路校验。
+    做完整的有效线路校验（env 与 siwc 内建卡片在普通加载时不因未连接/缺 key 阻断启动）。
     """
     if document is None:
-        return ModelSettings.from_env(env, ooc_threshold=ooc_threshold)
+        return ModelSettings.from_env(env, ooc_threshold=ooc_threshold, settings_dir=settings_dir)
     if not document.cards and document.active == DEFAULT_ACTIVE:
         # 只记着退役 id 的壳：跟文件不存在一模一样。
-        return replace(ModelSettings.from_env(env, ooc_threshold=ooc_threshold), document=document)
-    generation, judge = expand(document, catalog, env)
+        return replace(
+            ModelSettings.from_env(env, ooc_threshold=ooc_threshold, settings_dir=settings_dir),
+            document=document,
+        )
+    generation, judge = expand(document, catalog, env, settings_dir=settings_dir)
     settings = ModelSettings(
         generation=generation, judge=judge, source=SOURCE_PANEL, ooc_threshold=ooc_threshold,
         # 旧 env 不完整只影响能不能回滚，不否决当前合法的卡片。
@@ -995,12 +1150,14 @@ def settings_from_document(
         env_key_name=env.get("PNS_API_KEY_NAME", "MIMO_API_KEY"),
         document=document,
         env_card=env_card_view(env),
+        siwc_card=siwc_card_view(settings_dir),
     )
     for line in (generation, judge):
         # 出自 env 卡片的线路跟文件不存在时一样，只做 env_settings 那几项检查；
-        # 卡片线路的 token 只可能来自这个文件，在这里就拦。
-        if line.card != ENV_CARD:
-            validate_line(line, catalog, allow_legacy_url=True)
+        # 卡片线路的 token 只可能来自这个文件，在这里就拦。siwc 未连接不阻断启动。
+        if line.card == ENV_CARD:
+            continue
+        validate_line(line, catalog, require_token=line.card != SIWC_CARD, allow_legacy_url=True)
     return settings
 
 
@@ -1010,7 +1167,9 @@ def load_model_settings(
     """读出这份配置的模型设定。面板文件存在就以它为准，否则 env 派生。"""
     catalog = load_accounts(settings_dir)
     document = read_document(settings_dir, catalog)
-    return settings_from_document(document, catalog, env, ooc_threshold=ooc_threshold), catalog
+    return settings_from_document(
+        document, catalog, env, ooc_threshold=ooc_threshold, settings_dir=settings_dir
+    ), catalog
 
 
 def candidate_payload(document: ProviderDocument, *, updated_by: str) -> Optional[bytes]:
@@ -1074,6 +1233,10 @@ def put_card(
     raw["judge_thinking"] = request.get("judge_thinking")
     raw["created_at"] = current.created_at if current is not None else _now()
     card = _parse_card(card_id, raw, catalog)
+    if card.account == SIWC_ACCOUNT:
+        acc = catalog.get(SIWC_ACCOUNT)
+        if acc is None or acc.kind == "siwc":
+            raise ProviderSettingsError("普通卡片不能挂到内建的 siwc 账户上（API Key 与 ChatGPT 套餐分账）")
     if current is None or current.account != card.account:
         if catalog.get(card.account).retired:
             raise ProviderSettingsError("不能挂到已退役的账户上")
@@ -1089,6 +1252,8 @@ class CardInUse(ProviderSettingsError):
 def delete_card(document: ProviderDocument, card_id: str) -> ProviderDocument:
     if card_id == ENV_CARD:
         raise ProviderSettingsError("env 是内建卡片，不能删除")
+    if card_id == SIWC_CARD:
+        raise ProviderSettingsError("siwc 是内建卡片，不能删除")
     if card_id not in document.cards:
         raise KeyError(card_id)
     if card_id in document.active.cards():
@@ -1116,7 +1281,12 @@ def accounts_in_use(settings_dir: Path, active: ModelSettings) -> Tuple[str, ...
     document = read_document(settings_dir, catalog)
     if document is not None:
         for card_id in document.active.cards():
-            used.add(ENV_ACCOUNT if card_id == ENV_CARD else document.cards[card_id].account)
+            if card_id == ENV_CARD:
+                used.add(ENV_ACCOUNT)
+            elif card_id == SIWC_CARD:
+                used.add(SIWC_ACCOUNT)
+            else:
+                used.add(document.cards[card_id].account)
     return tuple(sorted(used))
 
 

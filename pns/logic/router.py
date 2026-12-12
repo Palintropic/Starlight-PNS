@@ -37,6 +37,9 @@ def create_client(api_key: str = None, *, settings=None):
     api_format = settings.api_format if settings is not None else API_FORMAT
     base_url = settings.base_url if settings is not None else BASE_URL
     key = api_key or (settings.token.reveal() if settings is not None else _get_api_key())
+    if api_format == "openai_siwc":
+        from pns.logic.openai_responses import create_responses_client
+        return create_responses_client(key, base_url=base_url)
     if api_format == "openai":
         from openai import OpenAI
         return OpenAI(api_key=key, base_url=base_url)
@@ -88,6 +91,19 @@ def _call(client, model: str, system: str, user_msg: str, *, settings=None) -> s
     api_format = settings.api_format if settings is not None else API_FORMAT
     base_url = settings.base_url if settings is not None else BASE_URL
     judge_thinking = getattr(settings, "judge_thinking", "auto") if settings is not None else "auto"
+    if api_format == "openai_siwc":
+        from pns.logic.openai_responses import complete_json
+        from pns.runtime.siwc_profile import SiwcSecret
+
+        tok = getattr(settings, "token", None) if settings is not None else None
+        secret = tok if isinstance(tok, SiwcSecret) else None
+        return complete_json(
+            client,
+            model=model,
+            instructions=system,
+            user_msg=user_msg,
+            secret=secret,
+        )
     if api_format == "openai":
         resp = client.chat.completions.create(
             model=model,
@@ -434,7 +450,16 @@ def judge(
             "evaluator_model": model,
             "evaluator_provider": evaluator_provider,
         }
-    except Exception:
+    except Exception as exc:
+        from pns.logic.openai_responses import SiwcResponsesError
+        from pns.runtime.provider_settings import ProviderSettingsError
+        from pns.runtime.siwc_profile import SiwcAuthError, SiwcRefreshError
+
+        if isinstance(exc, (SiwcAuthError, SiwcRefreshError, SiwcResponsesError)) or (
+            isinstance(exc, ProviderSettingsError) and getattr(settings, "api_format", None) == "openai_siwc"
+        ):
+            # SIWC 鉴权/刷新/配置/流失败只含固定脱敏文案，必须上抛以阻止把未通过判分的回合写进世界历史。
+            raise
         # 这个客户端**收到过 API Key**，所以从它出来的异常是不可信数据：
         # 消息里可能带着 key（"provider rejected sk-…" 是真实形状），类型名
         # 同样可能就是那把 key（`type(api_key, (RuntimeError,), {})` 是合法
