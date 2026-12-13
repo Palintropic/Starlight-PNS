@@ -388,6 +388,77 @@ describe('ChatGPT 套餐卡片', () => {
     expect(options).toContain('env');
   });
 
+  it('独立判分 → 套餐 → 普通卡片：切回时恢复原来的判分（审查 F3）', async () => {
+    window.localStorage.clear();
+    const siwcLine = line({ card: 'siwc', account: 'siwc', api_format: 'openai_siwc', model: 'gpt-5.6-luna' });
+    const onSiwc = view({
+      siwc_card: siwcCard(), generation: siwcLine, judge: siwcLine,
+      active: { generation: 'siwc', judge: { follow: 'generation' } },
+    });
+    stub(view({ siwc_card: siwcCard(), active: { generation: 'c-relay001', judge: { card: 'c-ds000002', model: 'small' } } }));
+    const sw = vi.spyOn(api, 'switchActiveCards').mockResolvedValueOnce(onSiwc);
+    render(<ModelSettings />);
+    await flush();
+    fireEvent.click(cardEl('ChatGPT 套餐'));
+    await flush();
+    expect(screen.getByRole('status').textContent).toContain('原来的判分「DeepSeek」已记下');
+
+    sw.mockResolvedValueOnce(view({ siwc_card: siwcCard(), active: { generation: 'c-relay001', judge: { card: 'c-ds000002', model: 'small' } } }));
+    fireEvent.click(cardEl('朋友的转发'));
+    expect(sw).toHaveBeenLastCalledWith({ generation: 'c-relay001', judge: { card: 'c-ds000002', model: 'small' } });
+    await flush();
+    expect(screen.getByRole('status').textContent).toContain('判分恢复为原来的「DeepSeek」');
+    expect(window.localStorage.getItem('pns.modelSettings.judgeBeforeSiwc')).toBeNull();
+  });
+
+  it('切回时原来的判分卡片已经删了：判分跟随生成，并照实说', async () => {
+    window.localStorage.clear();
+    window.localStorage.setItem('pns.modelSettings.judgeBeforeSiwc', JSON.stringify({ card: 'c-gone0001', model: 'x' }));
+    const siwcLine = line({ card: 'siwc', account: 'siwc', api_format: 'openai_siwc', model: 'gpt-5.6-luna' });
+    stub(view({
+      siwc_card: siwcCard(), generation: siwcLine, judge: siwcLine,
+      active: { generation: 'siwc', judge: { follow: 'generation' } },
+    }));
+    const sw = vi.spyOn(api, 'switchActiveCards').mockResolvedValue(view({ siwc_card: siwcCard() }));
+    render(<ModelSettings />);
+    await flush();
+    fireEvent.click(cardEl('DeepSeek'));
+    expect(sw).toHaveBeenCalledWith({ generation: 'c-ds000002', judge: { follow: 'generation' } });
+    await flush();
+    expect(screen.getByRole('status').textContent).toContain('原来的判分卡片已经不在了');
+  });
+
+  it('套餐生效时卡片显示生效的模型；登录里换了模型就提示待重新应用（审查 F5）', async () => {
+    window.localStorage.clear();
+    const siwcLine = line({ card: 'siwc', account: 'siwc', api_format: 'openai_siwc', model: 'model-A' });
+    const active = { generation: 'siwc', judge: { follow: 'generation' } } as const;
+    stub(view({ siwc_card: siwcCard({ model: 'model-A' }), generation: siwcLine, judge: siwcLine, active }));
+    const sw = vi.spyOn(api, 'switchActiveCards');
+    render(<ModelSettings />);
+    await flush();
+    // 没有漂移：点生效中的卡片什么也不发。
+    fireEvent.click(cardEl('ChatGPT 套餐'));
+    expect(sw).not.toHaveBeenCalled();
+    cleanup();
+
+    stub(view({ siwc_card: siwcCard({ model: 'model-B' }), generation: siwcLine, judge: siwcLine, active }));
+    sw.mockResolvedValue(view({
+      siwc_card: siwcCard({ model: 'model-B' }), generation: { ...siwcLine, model: 'model-B' },
+      judge: { ...siwcLine, model: 'model-B' }, active,
+    }));
+    render(<ModelSettings />);
+    await flush();
+    const el = cardEl('ChatGPT 套餐');
+    expect(within(el).getByText('model-A')).toBeTruthy();
+    expect(within(el).getByText(/登录里的模型已换成 model-B，还没生效/)).toBeTruthy();
+    expect(within(el).getByText('使用中 · 待重新应用')).toBeTruthy();
+    fireEvent.click(el);
+    expect(sw).toHaveBeenCalledWith({ generation: 'siwc', judge: { follow: 'generation' } });
+    await flush();
+    expect(within(cardEl('ChatGPT 套餐')).getByText('model-B')).toBeTruthy();
+    expect(within(cardEl('ChatGPT 套餐')).getByText('使用中')).toBeTruthy();
+  });
+
   it('旧后端没有 siwc_card：不显示套餐卡片和连接说明', async () => {
     stub();
     render(<ModelSettings />);

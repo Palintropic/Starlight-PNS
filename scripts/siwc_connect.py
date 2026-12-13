@@ -287,12 +287,10 @@ def _run_login(
         client_id = existing.client_id
         is_dynamic = False
         login_hint = existing.email
-        id_token_hint = existing.id_token.reveal() or None
     else:
         client_id = SIWC_DYNAMIC_CLIENT_ID
         is_dynamic = True
         login_hint = None
-        id_token_hint = None
 
     callback_result: Dict[str, Any] = {}
     callback_event = threading.Event()
@@ -348,9 +346,10 @@ def _run_login(
         attempt,
         code_challenge=challenge,
         login_hint=login_hint,
-        id_token_hint=id_token_hint,
     )
-    # Never print id_token_hint or raw email to stdout; build a redacted printable URL without hints.
+    # id_token_hint is optional and is never sent: an authorize URL ends up in browser
+    # history and the browser's launch arguments, and a raw ID token must not.
+    # The raw email is not printed to stdout either; build a printable URL without hints.
     printable_url = build_authorize_url(
         attempt,
         code_challenge=challenge,

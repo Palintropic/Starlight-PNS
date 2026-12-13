@@ -933,7 +933,12 @@ def expand(
         return _card_line(name, card, catalog, model or card.model)
 
     generation = line_of(LINE_GENERATION, active.generation, None)
-    if active.judge.follow:
+    if active.judge.follow and active.generation == SIWC_CARD:
+        # siwc_profiles.json is written outside this process (siwc_connect.py login
+        # --model ...). Reading it a second time could pick up a different model than the
+        # generation line; a following judge line must be the same line, renamed.
+        judge = replace(generation, name=LINE_JUDGE)
+    elif active.judge.follow:
         judge = line_of(LINE_JUDGE, active.generation, None)
     else:
         judge = line_of(LINE_JUDGE, active.judge.card, active.judge.model)

@@ -129,11 +129,13 @@ def _parse_utc(raw: str, *, field_name: str) -> datetime:
     text = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
     try:
         dt = datetime.fromisoformat(text)
-    except ValueError:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        # astimezone() raises OverflowError for values that parse but fall outside the
+        # datetime range once shifted to UTC (e.g. 0001-01-01T00:00:00+01:00).
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         raise ProviderSettingsError(f"siwc_profiles.json 字段 {field_name} 时间格式不合法") from None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def mask_email(email: Optional[str]) -> Optional[str]:
@@ -342,6 +344,17 @@ class SiwcProfile:
         cutoff = _utc_now(now) + timedelta(seconds=skew_seconds)
         return exp <= cutoff
 
+    def needs_refresh(self, *, now: Optional[datetime] = None) -> bool:
+        """Whether reveal() must redeem the refresh token before handing out the access token.
+
+        With a refresh token, refresh REFRESH_SKEW_SECONDS early. Without one, an access
+        token that has not actually expired is still used as-is: the public view and
+        can_infer() call it available, so reveal() must not fail on it either.
+        """
+        if self.refresh_token:
+            return self.is_expired(now=now, skew_seconds=REFRESH_SKEW_SECONDS)
+        return self.is_expired(now=now)
+
     def can_infer(self, *, now: Optional[datetime] = None) -> bool:
         if not self.has_direct_scope:
             return False
@@ -462,7 +475,9 @@ def read_profiles(settings_dir: Path) -> Optional[SiwcProfilesDocument]:
     try:
         raw_bytes = path.read_bytes()
         data = json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
+        # ValueError covers JSONDecodeError, UnicodeDecodeError and integer literals past
+        # the int-string conversion limit; RecursionError covers pathological nesting.
         raise ProviderSettingsError("siwc_profiles.json 读不出来或 JSON 已损坏") from None
 
     if not isinstance(data, dict):
@@ -536,19 +551,85 @@ FILE_MUTEX_TIMEOUT_SECONDS = 45.0
 _FILE_MUTEX_POLL_MAX_SECONDS = 0.5
 
 
+LOCK_FILE_NAME = ".siwc_profiles.lock"
+
+
+class _PosixLock:
+    def __init__(self, fcntl_mod: Any) -> None:
+        self._fcntl = fcntl_mod
+
+    def try_acquire(self, fd: int) -> bool:
+        try:
+            self._fcntl.flock(fd, self._fcntl.LOCK_EX | self._fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+    def release(self, fd: int) -> None:
+        self._fcntl.flock(fd, self._fcntl.LOCK_UN)
+
+
+class _WindowsLock:
+    """msvcrt byte-range lock on byte 0 of the lock file (a range past EOF is allowed)."""
+
+    def __init__(self, msvcrt_mod: Any) -> None:
+        self._msvcrt = msvcrt_mod
+
+    def try_acquire(self, fd: int) -> bool:
+        import os
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            self._msvcrt.locking(fd, self._msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+
+    def release(self, fd: int) -> None:
+        import os
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        self._msvcrt.locking(fd, self._msvcrt.LK_UNLCK, 1)
+
+
+def _lock_backend() -> Any:
+    try:
+        import fcntl  # type: ignore[import-not-found]
+    except ImportError:
+        pass
+    else:
+        return _PosixLock(fcntl)
+    try:
+        import msvcrt  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return _WindowsLock(msvcrt)
+
+
+def _open_lock_file(lock_path: Path) -> int:
+    """Open (creating if needed) the lock file READ-ONLY.
+
+    Neither flock() nor msvcrt.locking() needs write access, so a lock file created by
+    another user (say `siwc_connect.py` run on the Docker host as a different UID than
+    the container) stays usable as long as it is readable. The file never holds data.
+    """
+    import os
+
+    flags = os.O_RDONLY | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+    return os.open(lock_path, flags, 0o644)
+
+
 @contextmanager
 def _file_mutex(settings_dir: Path):
-    """Cross-process advisory lock on POSIX (no-op fallback on Windows) layered under _lock_for.
+    """Cross-process advisory lock (flock on POSIX, msvcrt on Windows) layered under _lock_for.
 
     Re-entrant within a thread: flock() locks per open file description, so a second
     open() of the lock file in a thread that already holds it would block forever.
     Other threads are kept out by the per-path _write_lock_for RLock taken first.
+    A platform with neither backend fails closed rather than refreshing unprotected.
     """
-    try:
-        import fcntl  # type: ignore[import-not-found]
-    except ImportError:
-        yield
-        return
+    import os
+
     lock_dir = Path(settings_dir)
     if not lock_dir.exists():
         yield
@@ -564,36 +645,32 @@ def _file_mutex(settings_dir: Path):
         finally:
             held[key] -= 1
         return
-    lock_path = lock_dir / ".siwc_profiles.lock"
+    backend = _lock_backend()
+    if backend is None:
+        raise SiwcRefreshError("当前平台不支持跨进程文件锁，已中止本次凭据变更")
     try:
-        handle = open(lock_path, "a+b")
+        fd = _open_lock_file(lock_dir / LOCK_FILE_NAME)
     except OSError:
         raise SiwcRefreshError("无法打开 siwc_profiles 锁文件，已中止本次凭据变更") from None
     try:
         deadline = time.monotonic() + FILE_MUTEX_TIMEOUT_SECONDS
         delay = 0.01
-        while True:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise SiwcRefreshError(
-                        "等待 siwc_profiles 锁超时（另一个进程长时间占用），已中止本次凭据变更"
-                    ) from None
-                time.sleep(min(delay, remaining))
-                delay = min(delay * 2, _FILE_MUTEX_POLL_MAX_SECONDS)
+        while not backend.try_acquire(fd):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SiwcRefreshError(
+                    "等待 siwc_profiles 锁超时（另一个进程长时间占用），已中止本次凭据变更"
+                ) from None
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, _FILE_MUTEX_POLL_MAX_SECONDS)
         held[key] = 1
         try:
             yield
         finally:
             held[key] = 0
+            backend.release(fd)
     finally:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        finally:
-            handle.close()
+        os.close(fd)
 
 
 def save_login_profile(settings_dir: Path, profile: SiwcProfile, *, host_id: str) -> None:
@@ -743,7 +820,7 @@ def refresh_profile(
         if doc is None or profile_id not in doc.profiles:
             raise SiwcRefreshError("ChatGPT 套餐未连接，无法刷新令牌")
         current = doc.profiles[profile_id]
-        if not force and not current.is_expired(now=now, skew_seconds=REFRESH_SKEW_SECONDS):
+        if not force and not current.needs_refresh(now=now):
             return current
         refresh_tok = current.refresh_token.reveal()
         if not refresh_tok:
@@ -863,7 +940,7 @@ class SiwcSecret(Secret):
         profile = load_profile(self.settings_dir, profile_id=self.profile_id)
         if profile is None or not profile.has_direct_scope:
             return ""
-        if force_refresh or profile.is_expired(skew_seconds=REFRESH_SKEW_SECONDS):
+        if force_refresh or profile.needs_refresh():
             if self._refresher is not None:
                 profile = self._refresher(self.settings_dir, self.profile_id, force_refresh)
             else:

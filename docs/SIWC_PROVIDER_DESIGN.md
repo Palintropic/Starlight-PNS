@@ -108,7 +108,7 @@ CFG-1 的权威在 `pns/runtime/provider_settings.py`。下游从不看卡片，
 | `data/settings/siwc_profiles.json` | SIWC 凭据的唯一权威 | **新文件，version 1** |
 | `data/settings/siwc_host.id` | 本机 `ext_agent_host_id`（稳定 UUID） | 纯文本一行 |
 
-`siwc_profiles.json` 走与 `settings_files.durable_write` 相同的合同：POSIX 下临时文件创建即 `0600` → fsync → rename → 目录 fsync（Windows 下 `chmod` 不收紧 NTFS ACL，需依靠用户目录权限保护）。Docker 部署时容器以 UID `10001` 运行（见 `Dockerfile`），宿主机写入挂载卷的 `0600` 文件需 `chown 10001:10001` 使容器可读。对外投影、日志、异常消息**从不**带 token 原文（与 `Secret` 纪律一致）。
+`siwc_profiles.json` 走与 `settings_files.durable_write` 相同的合同：POSIX 下临时文件创建即 `0600` → fsync → rename → 目录 fsync（Windows 下 `chmod` 不收紧 NTFS ACL，需依靠用户目录权限保护）。Docker 部署时容器以 UID `10001` 运行（见 `Dockerfile`），宿主机写入挂载卷的 `0600` 文件需 `chown 10001:10001` 使容器可读；最省事是登录后对整个 `settings/` 目录执行 `chown -R 10001:10001`，连同 `siwc_profiles.json`、`siwc_host.id` 和隐藏的 `.siwc_profiles.lock`。锁文件以只读方式打开加锁（`flock` 不需要写权限），所以别的用户创建的锁文件只要容器可读就不会卡住后续刷新；`settings/` 目录本身必须对容器可写（原子替换要在目录里建临时文件）。对外投影、日志、异常消息**从不**带 token 原文（与 `Secret` 纪律一致）。
 
 `provider.json` 的 `version` 保持 2：active 多认一个保留名，形状校验向后兼容。旧镜像读到 `active.generation = "siwc"` 会当「生成用的卡片不存在」失败 —— 这是预期；回滚前先把 active 切回 `env` 或普通卡片（与 CFG-1 §9 回滚纪律同类：新功能依赖新代码）。
 
@@ -253,7 +253,7 @@ v1 只支持一个 profile，id 固定为 `default`（文件仍做成 map，免�
 2. 在本机起 HTTP loopback，路径固定 `/auth/callback`，host 必须是 `127.0.0.1`，**禁止**写成 `localhost`。端口可选（文档示例 1455；占用则换，例如 17860）。**同一次**授权请求与 code exchange 的 `redirect_uri` 必须字节级相同。
 3. 打开系统浏览器：
    - 首次：`client_id=dynamic_agent_client`，带 `agent_name_hint=Starlight-PNS`、`ext_agent_host_id`。
-   - 已有 issued `oaiapp_…`：用它，**不要**再把 `dynamic_agent_client` 当 client_id 去换 token。可带过期的 `id_token_hint` / `login_hint`。
+   - 已有 issued `oaiapp_…`：用它，**不要**再把 `dynamic_agent_client` 当 client_id 去换 token。可带 `login_hint`；**不带** `id_token_hint`（授权 URL 会进浏览器历史和启动参数，原始 ID token 不能出现在那里）。
 4. PKCE S256、随机 `state`、OIDC `nonce`，都绑在这一次尝试上，回调时校验。
 5. scope：`openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`；`resource=https://api.openai.com/v1`。
 6. 回调：`error=access_denied` 则停，不换 code。新注册必须带回 issued `client_id`；回调里的 client_id 若与待处理的不一致，拒绝。

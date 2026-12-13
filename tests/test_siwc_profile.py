@@ -725,5 +725,227 @@ class SiwcReviewFixTests(unittest.TestCase):
         self.assertIn("rt_redact_probe_rotated_0002", snapshot)
 
 
+class _FakeMsvcrt:
+    """Byte-range locks shared across fds, like Windows LockFileEx on one file."""
+
+    LK_UNLCK = 0
+    LK_NBLCK = 2
+
+    def __init__(self) -> None:
+        self.owner = None
+        self.calls = []
+
+    def locking(self, fd, mode, nbytes):
+        self.calls.append((fd, mode, nbytes))
+        if mode == self.LK_NBLCK:
+            if self.owner is not None and self.owner != fd:
+                raise OSError(36, "Resource deadlock avoided")
+            self.owner = fd
+        elif mode == self.LK_UNLCK:
+            if self.owner != fd:
+                raise OSError(13, "Permission denied")
+            self.owner = None
+
+
+class SiwcReviewRound2Tests(unittest.TestCase):
+    """Second Astra review of #114: F4, F6–F10."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.settings_dir = Path(self._tmp.name) / "settings"
+        self.settings_dir.mkdir()
+        self.host_id = ensure_host_id(self.settings_dir)
+        self.env = {"MIMO_API_KEY": "sk-test-key-0123456789", "PNS_API_KEY_NAME": "MIMO_API_KEY"}
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_provider(self, generation: str) -> None:
+        doc = {"version": 2, "cards": {}, "active": {"generation": generation, "judge": {"follow": "generation"}}}
+        (self.settings_dir / "provider.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def _write_raw_profile(self, **overrides) -> None:
+        raw = _sample_profile(host_id=self.host_id).to_file_dict()
+        raw.update(overrides)
+        doc = {"version": 1, "host_id": self.host_id, "profiles": {DEFAULT_PROFILE_ID: raw}}
+        (self.settings_dir / SIWC_PROFILES_FILE).write_text(json.dumps(doc), encoding="utf-8")
+
+    # F4
+    def test_following_judge_uses_the_generation_siwc_line_not_a_second_read(self) -> None:
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        from pns.runtime import provider_settings as ps
+        from pns.runtime import siwc_profile as sp
+
+        base = _sample_profile(host_id=self.host_id)
+        save_profile(self.settings_dir, base, host_id=self.host_id)
+        self._write_provider("siwc")
+        reads = []
+        real = sp.load_profile
+
+        def racing_load(settings_dir, profile_id=DEFAULT_PROFILE_ID):
+            # A login with --model B lands right after the first read.
+            reads.append(1)
+            profile = real(settings_dir, profile_id=profile_id)
+            return replace(profile, model="model-A" if len(reads) == 1 else "model-B")
+
+        with patch.object(sp, "load_profile", racing_load):
+            settings, _ = ps.load_model_settings(self.settings_dir, self.env, ooc_threshold=5.0)
+        self.assertEqual(settings.generation.model, "model-A")
+        self.assertEqual(settings.judge.model, settings.generation.model)
+        self.assertEqual(settings.judge.name, ps.LINE_JUDGE)
+        self.assertEqual(settings.judge.card, "siwc")
+
+    # F6
+    def test_lock_file_owned_by_someone_else_and_read_only_still_locks(self) -> None:
+        import os
+
+        from pns.runtime import siwc_profile as sp
+
+        lock = self.settings_dir / sp.LOCK_FILE_NAME
+        lock.write_bytes(b"")
+        os.chmod(lock, 0o444)
+        if os.access(lock, os.W_OK):
+            self.skipTest("running as a user that ignores file modes (root)")
+        sp.save_login_profile(self.settings_dir, _sample_profile(host_id=self.host_id), host_id=self.host_id)
+        refreshed = refresh_profile(
+            self.settings_dir,
+            force=True,
+            http_post=lambda url, form: (200, {"access_token": "at_after_ro_lock_0001", "expires_in": 3600}),
+        )
+        self.assertEqual(refreshed.access_token.reveal(), "at_after_ro_lock_0001")
+
+    # F7
+    def test_access_token_without_refresh_is_usable_until_it_actually_expires(self) -> None:
+        soon = (datetime.now(timezone.utc) + timedelta(seconds=40)).isoformat()
+        save_profile(
+            self.settings_dir,
+            _sample_profile(host_id=self.host_id, refresh_token="", expires_at=soon),
+            host_id=self.host_id,
+        )
+        self.assertTrue(public_projection(self.settings_dir)["available"])
+        secret = SiwcSecret(self.settings_dir)
+        self.assertTrue(secret)
+        self.assertEqual(secret.reveal(), "at_secret_value_1234567890")
+        # refresh_profile itself agrees: nothing to redeem, nothing posted.
+        posted = []
+        refresh_profile(self.settings_dir, http_post=lambda url, form: posted.append(form) or (500, {}))
+        self.assertEqual(posted, [])
+
+        gone = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+        save_profile(
+            self.settings_dir,
+            _sample_profile(host_id=self.host_id, refresh_token="", expires_at=gone),
+            host_id=self.host_id,
+        )
+        self.assertFalse(public_projection(self.settings_dir)["available"])
+        self.assertFalse(SiwcSecret(self.settings_dir))
+        with self.assertRaises(SiwcRefreshError):
+            SiwcSecret(self.settings_dir).reveal()
+
+    def test_refresh_token_still_refreshes_inside_the_skew_window(self) -> None:
+        soon = (datetime.now(timezone.utc) + timedelta(seconds=40)).isoformat()
+        save_profile(self.settings_dir, _sample_profile(host_id=self.host_id, expires_at=soon), host_id=self.host_id)
+        posted = []
+
+        def post(url, form):
+            posted.append(form["refresh_token"])
+            return 200, {"access_token": "at_skew_refreshed_0001", "expires_in": 3600}
+
+        self.assertEqual(SiwcSecret(self.settings_dir, refresher=lambda d, p, f: refresh_profile(d, profile_id=p, force=f, http_post=post)).reveal(), "at_skew_refreshed_0001")
+        self.assertEqual(posted, ["rt_secret_value_1234567890"])
+
+    # F8
+    def test_out_of_range_times_and_huge_numbers_count_as_a_broken_file(self) -> None:
+        from pns.runtime import provider_settings as ps
+
+        cases = (
+            {"expires_at": "0001-01-01T00:00:00+01:00"},
+            {"saved_at": "0001-01-01T00:00:00+01:00"},
+        )
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                self._write_raw_profile(**overrides)
+                with self.assertRaises(ProviderSettingsError):
+                    read_profiles(self.settings_dir)
+                settings, _ = ps.load_model_settings(self.settings_dir, self.env, ooc_threshold=5.0)
+                self.assertFalse(settings.public_dict()["siwc_card"]["available"])
+
+        (self.settings_dir / SIWC_PROFILES_FILE).write_text('{"version": ' + "9" * 5000 + "}", encoding="utf-8")
+        with self.assertRaises(ProviderSettingsError):
+            read_profiles(self.settings_dir)
+        settings, _ = ps.load_model_settings(self.settings_dir, self.env, ooc_threshold=5.0)
+        self.assertFalse(settings.public_dict()["siwc_card"]["available"])
+
+    # F9
+    def test_windows_backend_is_picked_without_fcntl(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        from pns.runtime import siwc_profile as sp
+
+        fake = _FakeMsvcrt()
+        with patch.dict(sys.modules, {"fcntl": None, "msvcrt": fake}):
+            backend = sp._lock_backend()
+        self.assertIsInstance(backend, sp._WindowsLock)
+        with patch.dict(sys.modules, {"fcntl": None, "msvcrt": None}):
+            self.assertIsNone(sp._lock_backend())
+
+    def test_windows_lock_excludes_another_holder_and_times_out(self) -> None:
+        import os
+        import time
+        from unittest.mock import patch
+
+        from pns.runtime import siwc_profile as sp
+
+        fake = _FakeMsvcrt()
+        backend = sp._WindowsLock(fake)
+        holder = os.open(self.settings_dir / sp.LOCK_FILE_NAME, os.O_RDONLY | os.O_CREAT, 0o644)
+        try:
+            self.assertTrue(backend.try_acquire(holder))
+            with patch.object(sp, "_lock_backend", lambda: backend), patch.object(sp, "FILE_MUTEX_TIMEOUT_SECONDS", 0.3):
+                started = time.monotonic()
+                with self.assertRaises(SiwcRefreshError):
+                    sp.save_login_profile(self.settings_dir, _sample_profile(host_id=self.host_id), host_id=self.host_id)
+                self.assertLess(time.monotonic() - started, 5.0)
+                backend.release(holder)
+                sp.save_login_profile(self.settings_dir, _sample_profile(host_id=self.host_id), host_id=self.host_id)
+                # Re-entrant inside one thread: refresh under logout-style nesting takes it once.
+                with sp._file_mutex(self.settings_dir):
+                    with sp._file_mutex(self.settings_dir):
+                        pass
+        finally:
+            os.close(holder)
+        self.assertIsNone(fake.owner)
+        self.assertTrue(all(n == 1 for _, _, n in fake.calls))
+
+    def test_platform_without_any_lock_fails_closed(self) -> None:
+        from unittest.mock import patch
+
+        from pns.runtime import siwc_profile as sp
+
+        with patch.object(sp, "_lock_backend", lambda: None):
+            with self.assertRaises(SiwcRefreshError):
+                sp.save_login_profile(self.settings_dir, _sample_profile(host_id=self.host_id), host_id=self.host_id)
+        self.assertIsNone(load_profile(self.settings_dir))
+
+    # F10
+    def test_relogin_never_puts_the_id_token_in_the_browser_url(self) -> None:
+        from unittest.mock import patch
+
+        save_profile(self.settings_dir, _sample_profile(host_id=self.host_id), host_id=self.host_id)
+        opened = []
+        with patch.object(siwc_connect.webbrowser, "open", lambda url: opened.append(url)), \
+                patch("builtins.print"):
+            rc = siwc_connect._run_login(self.settings_dir, port=0, model="gpt-4o", no_browser=False, timeout=0.05)
+        self.assertEqual(rc, 2)
+        self.assertEqual(len(opened), 1)
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(opened[0]).query)
+        self.assertNotIn("id_token_hint", query)
+        self.assertNotIn("id_tok_placeholder", opened[0])
+        self.assertEqual(query["client_id"], ["oaiapp_test123"])
+
+
 if __name__ == "__main__":
     unittest.main()
