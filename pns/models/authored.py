@@ -104,11 +104,19 @@ class GenerationAudit:
     dimensions: Mapping = field(default_factory=dict)
     dimensions_complete: bool = False
     review_policy: str = REVIEW_STRICT
+    # WORLD-3 S3 §8.1：仅对需要正文的 Picshare 动作（picshare.post / picshare.reply）
+    # 强制必填并在 binds()/require_binding() 中校验，防止同正文跨账号/跨父帖交叉绑定。
+    action_id: Optional[str] = None
+    target_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         set_ = object.__setattr__
         set_(self, "proposal_id", _require_id(self.proposal_id, "proposal_id"))
         set_(self, "character_id", _require_id(self.character_id, "character_id"))
+        if self.action_id is not None:
+            set_(self, "action_id", _require_id(self.action_id, "action_id"))
+        if self.target_id is not None:
+            set_(self, "target_id", _require_id(self.target_id, "target_id"))
 
         if not isinstance(self.payload, Mapping):
             raise AuthoredTextError("payload 必须是字典")
@@ -256,11 +264,24 @@ class GenerationAudit:
         payload = getattr(proposal, "payload", None)
         if not isinstance(payload, Mapping):
             return False
-        return (
-            getattr(proposal, "proposal_id", None) == self.proposal_id
-            and getattr(proposal, "character_id", None) == self.character_id
-            and thaw_json_value(payload) == thaw_json_value(self.payload)
-        )
+        if (
+            getattr(proposal, "proposal_id", None) != self.proposal_id
+            or getattr(proposal, "character_id", None) != self.character_id
+            or thaw_json_value(payload) != thaw_json_value(self.payload)
+        ):
+            return False
+        raw_action = getattr(proposal, "action_id", None)
+        proposal_action = getattr(raw_action, "value", raw_action)
+        proposal_target = getattr(proposal, "target_id", None)
+        if proposal_action in ("picshare.post", "picshare.reply"):
+            if self.action_id != proposal_action or self.target_id != proposal_target:
+                return False
+        else:
+            if self.action_id is not None and self.action_id != proposal_action:
+                return False
+            if self.target_id is not None and self.target_id != proposal_target:
+                return False
+        return True
 
     def require_binding(self, proposal) -> None:
         if not self.binds(proposal):
@@ -307,6 +328,8 @@ class GenerationAudit:
                 if self.review_policy != REVIEW_STRICT
                 else {}
             ),
+            **({"action_id": self.action_id} if self.action_id is not None else {}),
+            **({"target_id": self.target_id} if self.target_id is not None else {}),
         }
 
     @classmethod
@@ -350,6 +373,8 @@ class GenerationAudit:
             dimensions_complete=payload.get("dimensions_complete", False),
             # 没写策略的旧记录就是 strict：旧存档里被拒的，重新加载仍是被拒。
             review_policy=payload.get("review_policy", REVIEW_STRICT),
+            action_id=payload.get("action_id"),
+            target_id=payload.get("target_id"),
         )
 
 

@@ -466,6 +466,15 @@ class FileWorldStore(WorldStore):
         except (ArchiveError, KeyError, TypeError, ValueError) as e:
             raise StorageError(f"世界 '{archive.world_id}' 的活动段切不开: {e}") from e
         if not chunks:
+            # WORLD-3 S3 F4: if previously sealed segments exist and their history
+            # directory sync has not yet been verified, re-attempt syncing history/
+            # instead of silently inheriting a default history_synced=True.
+            if archive.segments and not archive.history_synced:
+                history = self.history_dir(archive.world_id)
+                if not history.is_dir():
+                    return replace(archive, history_synced=False)
+                synced = self._sync_history(history, archive.world_id)
+                return replace(archive, history_synced=synced)
             return archive
         world_dir = self._world_dir(archive.world_id)
         history = self.history_dir(archive.world_id)
