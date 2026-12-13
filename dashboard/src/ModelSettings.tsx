@@ -20,8 +20,8 @@
 //   * **ChatGPT 套餐（siwc）是内建只读卡片。** 连接在服务器上用 scripts/siwc_connect.py
 //     完成（OAuth 回调只认 127.0.0.1，浏览器里点不出来）；面板只显示状态、负责切换。
 //     切到它时判分强制跟随生成（v1 后端规则），没连上时不发请求、直接说怎么连。
-//     切入前的独立判分设置记在 localStorage（只有卡片 id 和模型名，没有凭据），
-//     从套餐切回时恢复；那张卡片已经删了就不恢复，判分跟随生成并照实说。
+//     原来设了独立判分时，切入前先确认：独立判分不保留，切回后要重新设（浏览器
+//     暂存证明不了"这就是切入前的判分"，多标签页、API 切换、账户退役都会让它说错）。
 //     套餐生效时卡片上显示的是生效线路的模型；登录里的模型被 siwc_connect.py 改过、
 //     还没重新应用时单独提示，点卡片重新应用（同样受"先关世界"的闸门保护）。
 import { useCallback, useEffect, useState } from 'react';
@@ -40,7 +40,6 @@ import {
   type ApiFormat,
   type BillingAccount,
   type EnvCard,
-  type JudgeChoice,
   type JudgeThinking,
   type ModelCard,
   type NewAccountInput,
@@ -148,33 +147,6 @@ function describeError(e: unknown): string {
   return e.message;
 }
 
-const JUDGE_STASH_KEY = 'pns.modelSettings.judgeBeforeSiwc';
-
-/** 切到套餐前记下的独立判分设置；读不出或不像样就当没有。 */
-function readJudgeStash(): { card: string; model?: string } | null {
-  try {
-    const raw = window.localStorage.getItem(JUDGE_STASH_KEY);
-    if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return null;
-    const { card, model } = parsed as { card?: unknown; model?: unknown };
-    if (typeof card !== 'string' || !card || card === 'siwc') return null;
-    if (model !== undefined && typeof model !== 'string') return null;
-    return model === undefined ? { card } : { card, model };
-  } catch {
-    return null;
-  }
-}
-
-function writeJudgeStash(judge: JudgeChoice | null) {
-  try {
-    if (judge === null || 'follow' in judge) window.localStorage.removeItem(JUDGE_STASH_KEY);
-    else window.localStorage.setItem(JUDGE_STASH_KEY, JSON.stringify(judge));
-  } catch {
-    // 存不了就不恢复：切回时判分跟随生成，文案照实说。
-  }
-}
-
 export default function ModelSettings() {
   const [view, setView] = useState<ProviderSettingsView | null>(null);
   const [accounts, setAccounts] = useState<Record<string, BillingAccount>>({});
@@ -195,8 +167,6 @@ export default function ModelSettings() {
   const adopt = useCallback((next: ProviderSettingsView) => {
     setView(next);
     setJudgeDraft(next.settings.active.judge);
-    // 记下的判分只在套餐生效期间有意义；别处（API、另一个标签页）已经切走了就作废。
-    if (next.settings.active.generation !== 'siwc') writeJudgeStash(null);
   }, []);
 
   const load = useCallback(() => {
@@ -235,13 +205,17 @@ export default function ModelSettings() {
   };
 
   /** 跑一次写操作：成功才采用响应；失败重新拉权威状态。返回是否成功。 */
-  const run = async (action: () => Promise<ProviderSettingsView>, done: string): Promise<boolean> => {
+  const run = async (
+    action: () => Promise<ProviderSettingsView>,
+    done: string | ((next: ProviderSettingsView) => string),
+  ): Promise<boolean> => {
     setBusy(true);
     setFeedback(null);
     try {
       const next = await action();
       adopt(next);
-      setFeedback({ kind: 'ok', message: `${done}（配置 revision ${next.config_revision}）` });
+      const message = typeof done === 'function' ? done(next) : done;
+      setFeedback({ kind: 'ok', message: `${message}（配置 revision ${next.config_revision}）` });
       return true;
     } catch (e) {
       setFeedback({ kind: 'error', message: describeError(e) });
@@ -262,8 +236,10 @@ export default function ModelSettings() {
   };
 
   // 套餐生效、但登录里的模型已经被 siwc_connect.py 换掉了：新模型还没生效。
+  // 未连接 / 损坏时投影里的是默认模型名，不算"待应用"，卡片照常显示不可用的原因。
   const siwcDrift =
     settings?.active.generation === 'siwc' &&
+    Boolean(settings.siwc_card?.connected && settings.siwc_card.available) &&
     settings.siwc_card?.model != null &&
     settings.siwc_card.model !== settings.generation.model;
 
@@ -280,40 +256,29 @@ export default function ModelSettings() {
         return;
       }
       if (settings.active.generation === 'siwc') {
-        // 重新应用：换镜像不必，重载一次让线路读到登录里的新模型。
+        // 重新应用：重载一次让线路读到登录里的新模型。后端对 PUT /active 一律做发布校验。
         void run(
           () => switchActiveCards({ generation: 'siwc', judge: { follow: 'generation' } }),
-          `已重新应用「ChatGPT 套餐」，现在用 ${siwc.model}`,
+          (next) => `已重新应用「ChatGPT 套餐」，现在用 ${next.settings.generation.model}`,
         );
         return;
       }
-      // 套餐线路在 v1 只允许判分跟随生成：独立判分的设置先记下，切回时恢复。
+      // 套餐线路在 v1 只允许判分跟随生成。原来设了独立判分的，先说清楚它不会保留。
       const previous = settings.active.judge;
-      const stashed = !('follow' in previous);
+      if (!('follow' in previous)) {
+        const what = `「${nameOf(previous.card)}」${previous.model ? `（模型 ${previous.model}）` : ''}`;
+        if (
+          !window.confirm(
+            `切到 ChatGPT 套餐后判分会改成跟着生成，现在的独立判分${what}不会保留；切回别的卡片后要重新设置。继续？`,
+          )
+        ) {
+          return;
+        }
+      }
       void run(
         () => switchActiveCards({ generation: 'siwc', judge: { follow: 'generation' } }),
-        stashed
-          ? `已切换到「ChatGPT 套餐」，判分也跟着用套餐（原来的判分「${nameOf(previous.card)}」已记下，切回时恢复）`
-          : '已切换到「ChatGPT 套餐」，判分也跟着用套餐',
-      ).then((ok) => {
-        if (ok) writeJudgeStash(stashed ? previous : null);
-      });
-      return;
-    }
-    if (settings.active.generation === 'siwc') {
-      // 从套餐切回：恢复切入前的独立判分；那张卡片已经不在了就跟随生成。
-      const stash = readJudgeStash();
-      const restorable =
-        stash !== null && (stash.card === 'env' || settings.cards.some((card) => card.id === stash.card));
-      const judge: JudgeChoice = restorable && stash ? stash : { follow: 'generation' };
-      const note = restorable && stash
-        ? `，判分恢复为原来的「${nameOf(stash.card)}」`
-        : stash !== null
-          ? '，原来的判分卡片已经不在了，判分跟随生成'
-          : '';
-      void run(() => switchActiveCards({ generation: id, judge }), `已切换到「${nameOf(id)}」${note}`).then((ok) => {
-        if (ok) writeJudgeStash(null);
-      });
+        '已切换到「ChatGPT 套餐」，判分也跟着用套餐',
+      );
       return;
     }
     // 只换生成卡片；独立判分的设置原样带上（审查 F10）。

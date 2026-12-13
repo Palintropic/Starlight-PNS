@@ -1005,6 +1005,58 @@ class SiwcCardStatusTest(ProviderApiTestBase):
         self.activate("env")
         self.assertEqual(self.client.get(URL).json()["settings"]["active"]["generation"], "env")
 
+    def _rewrite_profile(self, **fields):
+        import json
+
+        path = self.dir / "siwc_profiles.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["profiles"]["default"].update(fields)
+        # ensure_ascii keeps a lone surrogate as the "\\ud800" escape json.loads accepts.
+        path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def test_lone_surrogate_in_the_profile_does_not_break_the_response(self):
+        from pns.runtime.provider_settings import SIWC_CARD
+
+        self._connect_siwc()
+        self._rewrite_profile(email="\ud800@example.com")
+        _, card = self._siwc_card()
+        self.assertFalse(card["available"])
+
+        self._connect_siwc_fresh()
+        self.activate(SIWC_CARD)
+        self._rewrite_profile(model="\ud800")
+        response, card = self._siwc_card()
+        self.assertFalse(card["available"])
+        self.assertEqual(response.json()["settings"]["active"]["generation"], SIWC_CARD)
+        self.activate("env")
+
+    def _connect_siwc_fresh(self):
+        (self.dir / "siwc_profiles.json").unlink()
+        self._connect_siwc()
+
+    def test_reapplying_siwc_validates_the_new_login(self):
+        from pns.runtime.provider_settings import SIWC_CARD
+
+        self._connect_siwc()
+        self.activate(SIWC_CARD)
+        live_model = self.client.get(URL).json()["settings"]["generation"]["model"]
+        # A re-login outside the server picked another model but lost the direct scope.
+        self._rewrite_profile(model="model-B", scopes=["openid", "profile"])
+        self.activate(SIWC_CARD, status=400)
+        settings = self.client.get(URL).json()["settings"]
+        self.assertEqual(settings["generation"]["model"], live_model)
+        self.assertEqual(settings["active"]["generation"], SIWC_CARD)
+
+    def test_reapplying_siwc_picks_up_the_new_model(self):
+        from pns.runtime.provider_settings import SIWC_CARD
+
+        self._connect_siwc()
+        self.activate(SIWC_CARD)
+        self._rewrite_profile(model="model-B")
+        self.assertNotEqual(self.client.get(URL).json()["settings"]["generation"]["model"], "model-B")
+        self.activate(SIWC_CARD)
+        self.assertEqual(self.client.get(URL).json()["settings"]["generation"]["model"], "model-B")
+
     def test_broken_profile_file_does_not_break_the_view(self):
         (self.dir / "siwc_profiles.json").write_text("{not json", encoding="utf-8")
         _, card = self._siwc_card()

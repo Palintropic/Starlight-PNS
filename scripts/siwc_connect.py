@@ -98,7 +98,6 @@ def build_authorize_url(
     *,
     code_challenge: str,
     login_hint: Optional[str] = None,
-    id_token_hint: Optional[str] = None,
 ) -> str:
     params: Dict[str, str] = {
         "response_type": "code",
@@ -116,8 +115,6 @@ def build_authorize_url(
         params["agent_name_hint"] = SIWC_AGENT_NAME_HINT
     if login_hint:
         params["login_hint"] = login_hint
-    if id_token_hint:
-        params["id_token_hint"] = id_token_hint
     return f"{SIWC_AUTHORIZE_URL}?{urllib.parse.urlencode(params)}"
 
 
@@ -281,6 +278,10 @@ def _run_login(
     no_browser: bool,
     timeout: float,
 ) -> int:
+    model = model.strip() if isinstance(model, str) else ""
+    if not model:
+        print("--model 不能为空", file=sys.stderr)
+        return 2
     host_id = ensure_host_id(settings_dir)
     existing = load_profile(settings_dir)
     if existing is not None and existing.client_id and existing.client_id != SIWC_DYNAMIC_CLIENT_ID:

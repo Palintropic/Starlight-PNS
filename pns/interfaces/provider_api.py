@@ -122,7 +122,13 @@ def _read_for_write(settings_dir) -> tuple:
     return catalog, (EMPTY_DOCUMENT if document is None else document)
 
 
-def _check(before: ProviderDocument, after: ProviderDocument, catalog: AccountCatalog) -> bool:
+def _check(
+    before: ProviderDocument,
+    after: ProviderDocument,
+    catalog: AccountCatalog,
+    *,
+    activation: bool = False,
+) -> bool:
     """候选的预检；返回这次保存要不要在构建时做发布校验。
 
     预检跟加载用同一套解析和展开，改变了生效线路的（切换、编辑生效中的卡片、
@@ -150,10 +156,16 @@ def _check(before: ProviderDocument, after: ProviderDocument, catalog: AccountCa
             settings_dir=settings_dir,
         )
         lines_change = old is None or (new.generation, new.judge) != (old.generation, old.judge)
-        if lines_change:
+        if lines_change or activation:
             validate_settings(new, catalog)
     except ProviderSettingsError as e:
         raise _error(400, "invalid_settings", str(e)) from None
+    if activation:
+        # PUT /active is an explicit "use these lines now", including re-applying the
+        # active SIWC card after an out-of-process re-login. `before` and `after` are both
+        # expanded from today's credential file, so they can compare equal while the live
+        # snapshot still runs something else: always validate what is being published.
+        return True
     live = BOUNDARY.active()
     if not lines_change and any(line.card == "siwc" for line in (live.models.generation, live.models.judge)):
         # 生效线路是 SIWC 且本次只是编辑备用卡片：不强迫发布校验去刷新可能已过期的 SIWC 令牌。
@@ -195,6 +207,8 @@ def _write(
     request: Request,
     change: Callable[[ProviderDocument, AccountCatalog], ProviderDocument],
     reason: str,
+    *,
+    activation: bool = False,
 ) -> Dict[str, Any]:
     """一次卡片写操作：闸门 → 世界全关 → 读 → 改 → 校验 → 事务。"""
     try:
@@ -211,7 +225,7 @@ def _write(
                 raise _error(409, "card_in_use", str(e)) from None
             except ProviderSettingsError as e:
                 raise _error(400, "invalid_settings", str(e)) from None
-            publish_check = _check(before, after, catalog)
+            publish_check = _check(before, after, catalog, activation=activation)
             return _commit(
                 candidate_payload(after, updated_by=_updated_by(request)), reason, publish_check=publish_check
             )
@@ -225,7 +239,9 @@ def put_active(
     payload: Dict[str, Any] = Body(...),
     plane: WorldControlPlane = Depends(get_control_plane),
 ):
-    return _write(plane, request, lambda doc, _: set_active(doc, payload), "面板切换模型卡片")
+    return _write(
+        plane, request, lambda doc, _: set_active(doc, payload), "面板切换模型卡片", activation=True
+    )
 
 
 @router.put("/cards/{card_id}", dependencies=_admin)

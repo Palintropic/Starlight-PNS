@@ -479,6 +479,12 @@ def read_profiles(settings_dir: Path) -> Optional[SiwcProfilesDocument]:
         # ValueError covers JSONDecodeError, UnicodeDecodeError and integer literals past
         # the int-string conversion limit; RecursionError covers pathological nesting.
         raise ProviderSettingsError("siwc_profiles.json 读不出来或 JSON 已损坏") from None
+    try:
+        # json.loads accepts lone surrogate escapes ("\ud800"); they only fail later when a
+        # response is encoded. Reject them here, keys and nested values included.
+        json.dumps(data, ensure_ascii=False).encode("utf-8")
+    except (UnicodeEncodeError, ValueError, RecursionError):
+        raise ProviderSettingsError("siwc_profiles.json 含有无法编码的字符") from None
 
     if not isinstance(data, dict):
         raise ProviderSettingsError("siwc_profiles.json 顶层必须是对象")
@@ -529,6 +535,8 @@ def save_profile(
                 "返回的账户身份（sub）与当前已连接的 SIWC 账户不一致，请先执行 logout 再重新连接"
             )
     profiles[profile.profile_id] = profile
+    # Never write a file this module cannot read back: same checks as read_profiles().
+    _parse_profile(profile.profile_id, profile.to_file_dict())
     payload_dict = {
         "version": SIWC_PROFILES_VERSION,
         "host_id": host_id,
@@ -569,6 +577,9 @@ class _PosixLock:
         self._fcntl.flock(fd, self._fcntl.LOCK_UN)
 
 
+_WINDOWS_CONTENTION_ERRNOS = frozenset({13, 36})
+
+
 class _WindowsLock:
     """msvcrt byte-range lock on byte 0 of the lock file (a range past EOF is allowed)."""
 
@@ -581,8 +592,12 @@ class _WindowsLock:
         os.lseek(fd, 0, os.SEEK_SET)
         try:
             self._msvcrt.locking(fd, self._msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return False
+        except OSError as e:
+            # Held by someone else: the CRT reports EACCES or EDEADLOCK (36). Anything
+            # else is not contention and must not be retried for the whole budget.
+            if e.errno in _WINDOWS_CONTENTION_ERRNOS:
+                return False
+            raise
         return True
 
     def release(self, fd: int) -> None:
@@ -619,21 +634,43 @@ def _open_lock_file(lock_path: Path) -> int:
     return os.open(lock_path, flags, 0o644)
 
 
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SiwcRefreshError(
+            "等待 siwc_profiles 锁超时（另一个进程或请求长时间占用），已中止本次凭据变更"
+        )
+    return remaining
+
+
 @contextmanager
-def _file_mutex(settings_dir: Path):
+def _acquire(lock: Any, deadline: float):
+    if not lock.acquire(timeout=_remaining(deadline)):
+        raise SiwcRefreshError(
+            "等待 siwc_profiles 锁超时（另一个进程或请求长时间占用），已中止本次凭据变更"
+        )
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+@contextmanager
+def _file_mutex(settings_dir: Path, *, deadline: Optional[float] = None):
     """Cross-process advisory lock (flock on POSIX, msvcrt on Windows) layered under _lock_for.
 
     Re-entrant within a thread: flock() locks per open file description, so a second
     open() of the lock file in a thread that already holds it would block forever.
     Other threads are kept out by the per-path _write_lock_for RLock taken first.
-    A platform with neither backend fails closed rather than refreshing unprotected.
+    A platform with neither backend, or a settings directory that does not exist,
+    fails closed: callers create the directory (login) or return early (refresh,
+    logout) before taking the lock, so no credential change runs unlocked.
     """
     import os
 
+    if deadline is None:
+        deadline = time.monotonic() + FILE_MUTEX_TIMEOUT_SECONDS
     lock_dir = Path(settings_dir)
-    if not lock_dir.exists():
-        yield
-        return
     key = _path_key(lock_dir)
     held = getattr(_FILE_MUTEX_HELD, "paths", None)
     if held is None:
@@ -648,19 +685,22 @@ def _file_mutex(settings_dir: Path):
     backend = _lock_backend()
     if backend is None:
         raise SiwcRefreshError("当前平台不支持跨进程文件锁，已中止本次凭据变更")
+    if not lock_dir.is_dir():
+        raise SiwcRefreshError("siwc 设置目录不存在，已中止本次凭据变更")
     try:
         fd = _open_lock_file(lock_dir / LOCK_FILE_NAME)
     except OSError:
         raise SiwcRefreshError("无法打开 siwc_profiles 锁文件，已中止本次凭据变更") from None
     try:
-        deadline = time.monotonic() + FILE_MUTEX_TIMEOUT_SECONDS
         delay = 0.01
-        while not backend.try_acquire(fd):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise SiwcRefreshError(
-                    "等待 siwc_profiles 锁超时（另一个进程长时间占用），已中止本次凭据变更"
-                ) from None
+        while True:
+            try:
+                acquired = backend.try_acquire(fd)
+            except OSError:
+                raise SiwcRefreshError("siwc_profiles 锁文件无法加锁，已中止本次凭据变更") from None
+            if acquired:
+                break
+            remaining = _remaining(deadline)
             time.sleep(min(delay, remaining))
             delay = min(delay * 2, _FILE_MUTEX_POLL_MAX_SECONDS)
         held[key] = 1
@@ -668,9 +708,33 @@ def _file_mutex(settings_dir: Path):
             yield
         finally:
             held[key] = 0
-            backend.release(fd)
+            try:
+                backend.release(fd)
+            except OSError:
+                pass  # closing the descriptor below drops the lock as well
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _profile_locks(settings_dir: Path, *, serialize_refresh: bool = False):
+    """Every layer guarding a credential change, under ONE deadline.
+
+    Process-local locks used to wait without limit before the file lock's budget even
+    started, so a slow refresh in this process could pin a second caller (and the
+    provider switch gate it holds) forever.
+    """
+    deadline = time.monotonic() + FILE_MUTEX_TIMEOUT_SECONDS
+    if serialize_refresh:
+        with _acquire(_lock_for(settings_dir), deadline), _acquire(
+            _write_lock_for(settings_dir), deadline
+        ), _file_mutex(settings_dir, deadline=deadline):
+            yield
+    else:
+        with _acquire(_write_lock_for(settings_dir), deadline), _file_mutex(
+            settings_dir, deadline=deadline
+        ):
+            yield
 
 
 def save_login_profile(settings_dir: Path, profile: SiwcProfile, *, host_id: str) -> None:
@@ -680,7 +744,8 @@ def save_login_profile(settings_dir: Path, profile: SiwcProfile, *, host_id: str
     login and overwrite the new tokens with ones from the previous token family.
     """
     settings_dir = Path(settings_dir)
-    with _write_lock_for(settings_dir), _file_mutex(settings_dir):
+    settings_dir.mkdir(parents=True, exist_ok=True)
+    with _profile_locks(settings_dir):
         save_profile(settings_dir, profile, host_id=host_id)
 
 
@@ -688,7 +753,9 @@ def delete_profile(settings_dir: Path) -> bool:
     """Delete `siwc_profiles.json` (keeps `siwc_host.id`, does not touch `provider.json`)."""
     settings_dir = Path(settings_dir)
     _bump_logout_epoch(settings_dir)
-    with _write_lock_for(settings_dir), _file_mutex(settings_dir):
+    if not settings_dir.is_dir():
+        return False
+    with _profile_locks(settings_dir):
         path = settings_dir / SIWC_PROFILES_FILE
         existed = path.exists()
         durable_unlink(path)
@@ -814,7 +881,9 @@ def refresh_profile(
     returns it without a second POST.
     """
     settings_dir = Path(settings_dir)
-    with _lock_for(settings_dir), _write_lock_for(settings_dir), _file_mutex(settings_dir):
+    if not settings_dir.is_dir():
+        raise SiwcRefreshError("ChatGPT 套餐未连接，无法刷新令牌")
+    with _profile_locks(settings_dir, serialize_refresh=True):
         epoch_before = _logout_epoch(settings_dir)
         doc = read_profiles(settings_dir)
         if doc is None or profile_id not in doc.profiles:

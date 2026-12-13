@@ -947,5 +947,139 @@ class SiwcReviewRound2Tests(unittest.TestCase):
         self.assertEqual(query["client_id"], ["oaiapp_test123"])
 
 
+class SiwcReviewRound3Tests(unittest.TestCase):
+    """Astra re-review of badf84f: R1, R7–R10."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.settings_dir = Path(self._tmp.name) / "settings"
+        self.settings_dir.mkdir()
+        self.host_id = ensure_host_id(self.settings_dir)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    # R1
+    def test_lone_surrogates_count_as_a_broken_file(self) -> None:
+        raw = _sample_profile(host_id=self.host_id).to_file_dict()
+        for field, value in (("model", "\ud800"), ("email", "\udfff@example.com")):
+            with self.subTest(field=field):
+                doc = {"version": 1, "host_id": self.host_id, "profiles": {"default": dict(raw, **{field: value})}}
+                (self.settings_dir / SIWC_PROFILES_FILE).write_text(json.dumps(doc), encoding="utf-8")
+                with self.assertRaises(ProviderSettingsError):
+                    read_profiles(self.settings_dir)
+        doc = {"version": 1, "host_id": self.host_id, "profiles": {"\ud800": raw}}
+        (self.settings_dir / SIWC_PROFILES_FILE).write_text(json.dumps(doc), encoding="utf-8")
+        with self.assertRaises(ProviderSettingsError):
+            read_profiles(self.settings_dir)
+
+    # R7
+    def test_in_process_wait_shares_the_same_budget(self) -> None:
+        import threading
+        import time
+        from unittest.mock import patch
+
+        from pns.runtime import siwc_profile as sp
+
+        expired = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        save_profile(self.settings_dir, _sample_profile(host_id=self.host_id, expires_at=expired), host_id=self.host_id)
+        entered, finish = threading.Event(), threading.Event()
+
+        def slow(url, form):
+            entered.set()
+            finish.wait(5)
+            return 400, {}
+
+        outcome = {}
+
+        def second():
+            started = time.monotonic()
+            try:
+                refresh_profile(self.settings_dir, force=True, http_post=lambda u, f: (400, {}))
+            except SiwcRefreshError as e:
+                outcome["error"] = str(e)
+            outcome["elapsed"] = time.monotonic() - started
+
+        with patch.object(sp, "FILE_MUTEX_TIMEOUT_SECONDS", 0.2):
+            first = threading.Thread(target=lambda: self.assertRaises(SiwcRefreshError, refresh_profile, self.settings_dir, http_post=slow))
+            first.start()
+            self.assertTrue(entered.wait(5))
+            other = threading.Thread(target=second)
+            other.start()
+            other.join(3)
+            self.assertFalse(other.is_alive())
+            finish.set()
+            first.join(5)
+        self.assertIn("超时", outcome["error"])
+        self.assertLess(outcome["elapsed"], 2.0)
+
+    # R8
+    def test_missing_settings_directory_never_runs_a_change_unlocked(self) -> None:
+        from pns.runtime import siwc_profile as sp
+
+        missing = Path(self._tmp.name) / "nowhere"
+        with self.assertRaises(SiwcRefreshError):
+            refresh_profile(missing, force=True, http_post=lambda u, f: self.fail("must not post"))
+        self.assertFalse(delete_profile(missing))
+        with self.assertRaises(SiwcRefreshError):
+            with sp._file_mutex(missing):
+                self.fail("entered the critical section without a lock")
+        self.assertFalse(missing.exists())
+
+        # Login creates the directory first and then saves under the lock.
+        sp.save_login_profile(missing, _sample_profile(host_id=self.host_id), host_id=self.host_id)
+        self.assertTrue((missing / sp.LOCK_FILE_NAME).exists())
+        self.assertIsNotNone(load_profile(missing))
+
+    # R9
+    def test_permanent_lock_errors_fail_fast(self) -> None:
+        import time
+        from unittest.mock import patch
+
+        from pns.runtime import siwc_profile as sp
+
+        class _BrokenMsvcrt(_FakeMsvcrt):
+            def locking(self, fd, mode, nbytes):
+                raise OSError(22, "Invalid argument")
+
+        class _BrokenFcntl:
+            LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+
+            def flock(self, fd, op):
+                import errno
+
+                raise OSError(errno.ENOLCK, "No locks available")
+
+        for backend in (sp._WindowsLock(_BrokenMsvcrt()), sp._PosixLock(_BrokenFcntl())):
+            with self.subTest(backend=type(backend).__name__):
+                started = time.monotonic()
+                with patch.object(sp, "_lock_backend", lambda: backend):
+                    with self.assertRaises(SiwcRefreshError) as ctx:
+                        sp.save_login_profile(self.settings_dir, _sample_profile(host_id=self.host_id), host_id=self.host_id)
+                self.assertNotIn("超时", str(ctx.exception))
+                self.assertLess(time.monotonic() - started, 1.0)
+
+    # R10
+    def test_blank_model_is_refused_before_login_and_on_save(self) -> None:
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        opened = []
+        with patch.object(siwc_connect.webbrowser, "open", lambda url: opened.append(url)), \
+                patch("builtins.print"):
+            rc = siwc_connect._run_login(self.settings_dir, port=0, model="   ", no_browser=False, timeout=0.05)
+        self.assertEqual(rc, 2)
+        self.assertEqual(opened, [])
+
+        save_profile(self.settings_dir, _sample_profile(host_id=self.host_id), host_id=self.host_id)
+        with self.assertRaises(ProviderSettingsError):
+            save_profile(
+                self.settings_dir,
+                replace(_sample_profile(host_id=self.host_id), model="   "),
+                host_id=self.host_id,
+            )
+        self.assertEqual(load_profile(self.settings_dir).model, "gpt-4o")
+
+
 if __name__ == "__main__":
     unittest.main()
