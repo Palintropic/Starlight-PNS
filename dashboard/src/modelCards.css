@@ -66,6 +66,24 @@
 .mcards-card.on:hover {
   border-color: transparent;
 }
+/* 内建 ChatGPT 套餐还没连上：磁贴整体压暗，提示要先在服务器上连接。 */
+.mcards-card.mcards-unavailable .mcards-name,
+.mcards-card.mcards-unavailable .mcards-meta {
+  color: var(--SystemBaseMediumLow);
+}
+.mcards-siwc-help {
+  margin-top: var(--header-gap);
+}
+.mcards-siwc-help summary {
+  cursor: pointer;
+}
+.mcards-siwc-help ol {
+  margin: 4px 0 0;
+  padding-left: 1.5em;
+}
+.mcards-siwc-help code {
+  overflow-wrap: anywhere;
+}
 .mcards-name {
   font: var(--type-base);
 }

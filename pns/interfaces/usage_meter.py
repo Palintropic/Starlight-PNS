@@ -25,6 +25,7 @@ import threading
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any, Callable, Iterator, List, Mapping, Optional
 
@@ -180,11 +181,17 @@ class UsageMeter:
             return
         outcome = op.outcome if op.outcome is not None else OPERATION_UNUSABLE
         prices = self._prices.get(op.model)
-        at = self._ledger.now()
-        for call in op.calls:
+        base_at = self._ledger.now()
+        for idx, call in enumerate(op.calls):
+            # 同一 operation 内先失败再重试成功时（如 SIWC 401 刷新重试），失败的那一次传输
+            # 必须记作 OPERATION_FAILED，且微秒单调递增保证按 at 排序时重试成功排在失败之后。
+            call_at = base_at + timedelta(microseconds=idx) if idx else base_at
+            call_operation = (
+                OPERATION_FAILED if call.transport == TRANSPORT_ERROR else outcome
+            )
             self._ledger.append(
                 LedgerRecord(
-                    at=at,
+                    at=call_at,
                     world_id=op.world_id,
                     character_id=op.character_id,
                     path=op.path,
@@ -192,7 +199,7 @@ class UsageMeter:
                     protocol=op.protocol,
                     transport=call.transport,
                     failure=call.failure,
-                    operation=outcome,
+                    operation=call_operation,
                     usage=call.usage,
                     prices=prices,
                     # 失败的请求不知道扣没扣钱：null，不是 0。
@@ -206,6 +213,9 @@ class UsageMeter:
             )
 
     def _cost(self, usage: Optional[Usage], prices: Optional[Prices]) -> Optional[float]:
+        # SIWC 计入 ChatGPT 套餐，没有 Platform 单价，账本费用记为 null（SIWC §6.4）。
+        if self._protocol == "openai_siwc":
+            return None
         cost = estimate_cost(usage, prices)
         if cost is None or self._multiplier is None:
             return cost
@@ -216,7 +226,12 @@ class UsageMeter:
         if op is None:
             return
         try:
-            usage = normalize_usage(self._protocol, getattr(response, "usage", None))
+            raw_usage = (
+                response.get("usage")
+                if isinstance(response, Mapping)
+                else getattr(response, "usage", None)
+            )
+            usage = normalize_usage(self._protocol, raw_usage)
         except Exception:  # 读 usage 本身出错也不许影响调用结果
             usage = None
         op.calls.append(_Call(TRANSPORT_RESPONSE, None, usage))
@@ -230,6 +245,68 @@ class UsageMeter:
         except Exception:
             failure = FAILURE_UNKNOWN
         op.calls.append(_Call(TRANSPORT_ERROR, failure, None))
+
+
+class _MeteredResponsesStream:
+    """Wrap an OpenAI Responses SSE stream so usage/errors are recorded upon completion."""
+
+    def __init__(self, stream: Any, meter: UsageMeter) -> None:
+        self._stream = stream
+        self._meter = meter
+        self._recorded = False
+
+    def __iter__(self) -> Iterator[Any]:
+        final_response: Any = None
+        terminal_type: Optional[str] = None
+        try:
+            for event in self._stream:
+                ev_type = (
+                    event.get("type")
+                    if isinstance(event, Mapping)
+                    else getattr(event, "type", "")
+                )
+                if ev_type in ("response.completed", "response.incomplete", "response.failed"):
+                    final_response = (
+                        event.get("response")
+                        if isinstance(event, Mapping)
+                        else getattr(event, "response", None)
+                    )
+                    inner_status = (
+                        final_response.get("status")
+                        if isinstance(final_response, Mapping)
+                        else getattr(final_response, "status", None)
+                    )
+                    if ev_type == "response.completed" and inner_status == "failed":
+                        terminal_type = "response.failed"
+                    elif ev_type == "response.completed" and inner_status == "incomplete":
+                        terminal_type = "response.incomplete"
+                    else:
+                        terminal_type = ev_type
+                yield event
+        except Exception as e:
+            if not self._recorded:
+                self._recorded = True
+                self._meter.record_error(e)
+            raise
+        if not self._recorded:
+            self._recorded = True
+            has_usage = (
+                final_response is not None
+                and (
+                    (isinstance(final_response, Mapping) and final_response.get("usage") is not None)
+                    or getattr(final_response, "usage", None) is not None
+                )
+            )
+            if terminal_type in ("response.completed", "response.incomplete") or (
+                terminal_type == "response.failed" and has_usage
+            ):
+                self._meter.record_response(final_response)
+            else:
+                self._meter.record_error(
+                    RuntimeError(
+                        "SIWC Responses stream ended with failed status or without terminal event"
+                    )
+                )
 
 
 class _MeteredMethod:
@@ -247,6 +324,8 @@ class _MeteredMethod:
         except Exception as e:
             self._meter.record_error(e)
             raise
+        if self._meter.protocol == "openai_siwc" and kwargs.get("stream"):
+            return _MeteredResponsesStream(response, self._meter)
         self._meter.record_response(response)
         return response
 
@@ -269,14 +348,20 @@ class _Namespace:
         return _Namespace(self._meter, value, spec)
 
 
-# 只有这两条路径会真正向 provider 发请求。别的属性原样透传。
+# 只有这三条路径会真正向 provider 发请求。别的属性原样透传。
 _ANTHROPIC = {"messages": {"create": True}}
 _OPENAI = {"chat": {"completions": {"create": True}}}
+_OPENAI_SIWC = {"responses": {"create": True}}
 
 
 class MeteredClient(_Namespace):
     def __init__(self, client: Any, meter: UsageMeter) -> None:
-        spec = _OPENAI if meter.protocol == "openai" else _ANTHROPIC
+        if meter.protocol == "openai_siwc":
+            spec = _OPENAI_SIWC
+        elif meter.protocol == "openai":
+            spec = _OPENAI
+        else:
+            spec = _ANTHROPIC
         super().__init__(meter, client, spec)
 
 

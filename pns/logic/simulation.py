@@ -61,6 +61,25 @@ def call_character(
 
     api_format = registry.models.generation.api_format
 
+    if api_format == "openai_siwc":
+        from pns.logic.openai_responses import ResponsesIncompleteError, complete_text
+        from pns.runtime.siwc_profile import SiwcSecret
+
+        tok = registry.models.generation.token if registry is not None else None
+        secret = tok if isinstance(tok, SiwcSecret) else None
+        try:
+            result = complete_text(
+                client,
+                model=model,
+                instructions=system,
+                input_items=history,
+                secret=secret,
+            )
+        except ResponsesIncompleteError as e:
+            raise GenerationTruncated(str(e)) from e
+        if not result.text.strip():
+            raise ValueError(f"API返回空内容，status: {result.status}")
+        return _strip_prefix(result.text.strip(), char_name)
     if api_format == "openai":
         oai_history = [{"role": "system", "content": system}] + history
         response = client.chat.completions.create(

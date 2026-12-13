@@ -13,11 +13,13 @@
 //   6. **切换生成卡片不动独立判分**；判分的模式、卡片、覆盖模型一次提交。
 //   7. 余额按账户币种和估算状态显示；隔离时卡片点不动；.env 不完整常驻提示；
 //      删掉全部卡片要先确认。
+//   8. **ChatGPT 套餐（siwc）卡片只读**：没连上点了不发请求、只说怎么连；切过去时
+//      判分强制跟随；在套餐线路上不能改成独立判分，判分下拉里也没有它。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import ModelSettings from './ModelSettings';
 import * as api from './api';
-import type { AccountBalance, ModelCard, ProviderLine, ProviderSettingsView, UsageSummary } from './api';
+import type { AccountBalance, ModelCard, ProviderLine, ProviderSettingsView, SiwcCard, UsageSummary } from './api';
 
 const card = (over: Partial<ModelCard> = {}): ModelCard => ({
   id: 'c-relay001',
@@ -66,6 +68,14 @@ const view = (over: Partial<ProviderSettingsView['settings']> = {}, top: Partial
   quarantined: false,
   transaction_pending: false,
   ...top,
+});
+
+const siwcCard = (over: Partial<SiwcCard> = {}): SiwcCard => ({
+  id: 'siwc', name: 'ChatGPT 套餐（Sign in）', account: 'siwc', builtin: true,
+  api_format: 'openai_siwc', base_url: 'https://api.openai.com/v1',
+  connected: true, available: true, has_token: true, token_hint: null,
+  email_hint: 'a***@example.com', expires_at: '2030-01-01T00:00:00+00:00', scopes_ok: true,
+  model: 'gpt-5.6-luna', problem: null, ...over,
 });
 
 const acct = (id: string, over: Partial<api.BillingAccount> = {}): api.BillingAccount => ({
@@ -324,5 +334,136 @@ describe('模型卡片', () => {
     fireEvent.click(screen.getByRole('button', { name: '▸ 高级：计费账户、删掉全部卡片' }));
     fireEvent.click(screen.getByRole('button', { name: '删掉全部卡片，回到 .env' }));
     expect(clear).not.toHaveBeenCalled();
+  });
+});
+
+describe('ChatGPT 套餐卡片', () => {
+  it('没连上：卡片显示原因，点了不发请求，只说怎么连', async () => {
+    stub(view({ siwc_card: siwcCard({ connected: false, available: false, has_token: false, email_hint: null, problem: '未连接 ChatGPT 套餐' }) }));
+    const sw = vi.spyOn(api, 'switchActiveCards');
+    render(<ModelSettings />);
+    await flush();
+    const el = cardEl('ChatGPT 套餐');
+    expect(within(el).getByText('不可用：未连接 ChatGPT 套餐')).toBeTruthy();
+    expect(within(el).getByText('计入 ChatGPT 套餐额度')).toBeTruthy();
+    expect(within(el).queryByRole('button', { name: '编辑' })).toBeNull();
+    fireEvent.click(el);
+    expect(sw).not.toHaveBeenCalled();
+    expect(screen.getByRole('status').textContent).toContain('scripts/siwc_connect.py');
+    expect(el.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('连上了：切过去时判分强制跟随，独立判分这次不带', async () => {
+    const judged = view({
+      siwc_card: siwcCard(),
+      active: { generation: 'c-relay001', judge: { card: 'env', model: 'small' } },
+    });
+    stub(judged);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const sw = vi.spyOn(api, 'switchActiveCards').mockResolvedValue(
+      view({ siwc_card: siwcCard(), active: { generation: 'siwc', judge: { follow: 'generation' } } }),
+    );
+    render(<ModelSettings />);
+    await flush();
+    expect(within(cardEl('ChatGPT 套餐')).getByText('ChatGPT 登录 · a***@example.com · 只读')).toBeTruthy();
+    fireEvent.click(cardEl('ChatGPT 套餐'));
+    expect(confirm.mock.calls[0][0]).toContain('独立判分「.env」（模型 small）不会保留');
+    expect(sw).toHaveBeenCalledWith({ generation: 'siwc', judge: { follow: 'generation' } });
+    await flush();
+    expect(cardEl('ChatGPT 套餐').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('有独立判分时切入套餐要先确认；取消就什么也不发（审查 F3 / R2–R4）', async () => {
+    stub(view({ siwc_card: siwcCard(), active: { generation: 'c-relay001', judge: { card: 'c-ds000002', model: 'small' } } }));
+    vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const sw = vi.spyOn(api, 'switchActiveCards');
+    render(<ModelSettings />);
+    await flush();
+    fireEvent.click(cardEl('ChatGPT 套餐'));
+    expect(sw).not.toHaveBeenCalled();
+    expect(cardEl('ChatGPT 套餐').getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('判分本来就跟随时切入套餐不弹确认', async () => {
+    stub(view({ siwc_card: siwcCard() }));
+    const confirm = vi.spyOn(window, 'confirm');
+    const sw = vi.spyOn(api, 'switchActiveCards').mockResolvedValue(
+      view({ siwc_card: siwcCard(), active: { generation: 'siwc', judge: { follow: 'generation' } } }),
+    );
+    render(<ModelSettings />);
+    await flush();
+    fireEvent.click(cardEl('ChatGPT 套餐'));
+    expect(confirm).not.toHaveBeenCalled();
+    expect(sw).toHaveBeenCalledWith({ generation: 'siwc', judge: { follow: 'generation' } });
+  });
+
+  it('在套餐线路上不能改成独立判分；别的线路上判分下拉里也没有套餐', async () => {
+    stub(view({ siwc_card: siwcCard(), active: { generation: 'siwc', judge: { follow: 'generation' } } }));
+    render(<ModelSettings />);
+    await flush();
+    expect((screen.getByRole('radio', { name: '用指定的卡片' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/判分只能跟着生成/)).toBeTruthy();
+    cleanup();
+
+    stub(view({ siwc_card: siwcCard() }));
+    render(<ModelSettings />);
+    await flush();
+    fireEvent.click(screen.getByRole('radio', { name: '用指定的卡片' }));
+    const options = Array.from((screen.getByLabelText('判分卡片') as HTMLSelectElement).options).map((o) => o.value);
+    expect(options).not.toContain('siwc');
+    expect(options).toContain('env');
+  });
+
+  it('套餐生效时卡片显示生效的模型；登录里换了模型就提示待重新应用（审查 F5）', async () => {
+    const siwcLine = line({ card: 'siwc', account: 'siwc', api_format: 'openai_siwc', model: 'model-A' });
+    const active = { generation: 'siwc', judge: { follow: 'generation' } } as const;
+    stub(view({ siwc_card: siwcCard({ model: 'model-A' }), generation: siwcLine, judge: siwcLine, active }));
+    const sw = vi.spyOn(api, 'switchActiveCards');
+    render(<ModelSettings />);
+    await flush();
+    // 没有漂移：点生效中的卡片什么也不发。
+    fireEvent.click(cardEl('ChatGPT 套餐'));
+    expect(sw).not.toHaveBeenCalled();
+    cleanup();
+
+    stub(view({ siwc_card: siwcCard({ model: 'model-B' }), generation: siwcLine, judge: siwcLine, active }));
+    sw.mockResolvedValue(view({
+      siwc_card: siwcCard({ model: 'model-B' }), generation: { ...siwcLine, model: 'model-B' },
+      judge: { ...siwcLine, model: 'model-B' }, active,
+    }));
+    render(<ModelSettings />);
+    await flush();
+    const el = cardEl('ChatGPT 套餐');
+    expect(within(el).getByText('model-A')).toBeTruthy();
+    expect(within(el).getByText(/登录里的模型已换成 model-B，还没生效/)).toBeTruthy();
+    expect(within(el).getByText('使用中 · 待重新应用')).toBeTruthy();
+    fireEvent.click(el);
+    expect(sw).toHaveBeenCalledWith({ generation: 'siwc', judge: { follow: 'generation' } });
+    await flush();
+    expect(within(cardEl('ChatGPT 套餐')).getByText('model-B')).toBeTruthy();
+    expect(within(cardEl('ChatGPT 套餐')).getByText('使用中')).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toContain('现在用 model-B');
+  });
+
+  it('登出或文件损坏后不误报待重新应用，照常显示不可用原因（审查 R6）', async () => {
+    const siwcLine = line({ card: 'siwc', account: 'siwc', api_format: 'openai_siwc', model: 'model-A' });
+    stub(view({
+      siwc_card: siwcCard({ connected: false, available: false, has_token: false, email_hint: null, model: 'gpt-5.6-luna', problem: '未连接 ChatGPT 套餐' }),
+      generation: siwcLine, judge: siwcLine, active: { generation: 'siwc', judge: { follow: 'generation' } },
+    }));
+    render(<ModelSettings />);
+    await flush();
+    const el = cardEl('ChatGPT 套餐');
+    expect(within(el).queryByText(/还没生效/)).toBeNull();
+    expect(within(el).getByText('不可用：未连接 ChatGPT 套餐')).toBeTruthy();
+    expect(within(el).getByText('使用中')).toBeTruthy();
+  });
+
+  it('旧后端没有 siwc_card：不显示套餐卡片和连接说明', async () => {
+    stub();
+    render(<ModelSettings />);
+    await flush();
+    expect(screen.queryByRole('button', { name: /^ChatGPT 套餐/ })).toBeNull();
+    expect(screen.queryByText('怎么连接 ChatGPT 套餐')).toBeNull();
   });
 });

@@ -224,6 +224,12 @@ p {
   background: var(--SystemAccent);
   color: var(--SystemChromeWhite);
 }
+/* Same disabled treatment as .btn / .command: dimmed text, no hover outline. */
+.toggle:disabled {
+  color: var(--SystemBaseMediumLow);
+  border-color: transparent;
+  cursor: default;
+}
 
 /* Text-only command (app bar buttons, inline links to actions). No fill at rest; BaseLow on
    hover and BaseMediumLow when pressed. By eye: AppBarButton normally carries a glyph. */

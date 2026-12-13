@@ -103,6 +103,8 @@ class SessionRuntime:
         history_dir: Path = _DEFAULT_HISTORY_DIR,
         drift_scores_file: Path = _DEFAULT_DRIFT_SCORES_FILE,
         authorize: Optional[Callable[[], Awaitable[bool]]] = None,
+        generation_meter=None,
+        judge_meter=None,
     ):
         # 本次会话锁定的配置快照。整个生命周期只认这一份 —— 中途重载换掉全局
         # 引用，也影响不到已经开跑的会话。
@@ -123,6 +125,8 @@ class SessionRuntime:
         self.max_turns = max_turns
         self.history_dir = history_dir
         self.drift_scores_file = drift_scores_file
+        self._generation_meter = generation_meter
+        self._judge_meter = judge_meter
 
         self.state = SessionState(
             session_id=session_id, scene=scene["id"], characters=list(character_ids)
@@ -198,6 +202,7 @@ class SessionRuntime:
         history_dir: Path = _DEFAULT_HISTORY_DIR,
         drift_scores_file: Path = _DEFAULT_DRIFT_SCORES_FILE,
         authorize: Optional[Callable[[], Awaitable[bool]]] = None,
+        usage_ledger=None,
     ) -> "SessionRuntime":
         if not isinstance(params, dict):
             raise SessionSetupError("会话参数必须是 JSON 对象")
@@ -242,6 +247,10 @@ class SessionRuntime:
         scene = registry.scene(scene_id)
         lines = (registry.models.generation, registry.models.judge)
         if not all(line.token for line in lines):
+            if any(line.api_format == "openai_siwc" for line in lines):
+                raise SessionSetupError(
+                    "ChatGPT 套餐未连接或已过期，请在这台机器上运行 python scripts/siwc_connect.py，或在模型设置里换回 API Key 线路"
+                )
             raise SessionSetupError("找不到 API Key，请刷新页面完成配置向导，或运行 python oobe.py")
 
         # 遗留 scene 只在这里投影成初始世界状态一次，之后 scene 不再是世界真相。
@@ -269,6 +278,48 @@ class SessionRuntime:
             f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{scene['id']}_{uuid4().hex[:12]}"
         )
 
+        generation_meter = None
+        judge_meter = None
+        if usage_ledger is not None or any(line.api_format == "openai_siwc" for line in lines):
+            from pns.interfaces.usage_meter import MeteredClient, UsageMeter
+            from pns.runtime import content_registry as _cr
+            from pns.runtime.usage_ledger import UsageLedger
+
+            ledger = (
+                usage_ledger
+                if usage_ledger is not None
+                else UsageLedger(_cr.SETTINGS_DIR.parent / "usage")
+            )
+
+            def _multiplier_of(line) -> Optional[str]:
+                account = registry.accounts.get(line.account)
+                return account.multiplier if account is not None else None
+
+            generation_meter = UsageMeter(
+                ledger,
+                world_id=session_id,
+                protocol=lines[0].api_format,
+                prices=registry.price_table(),
+                line=lines[0].name,
+                account=lines[0].account,
+                host=lines[0].host,
+                multiplier=_multiplier_of(lines[0]),
+                card=lines[0].card,
+            )
+            judge_meter = UsageMeter(
+                ledger,
+                world_id=session_id,
+                protocol=lines[1].api_format,
+                prices=registry.price_table(),
+                line=lines[1].name,
+                account=lines[1].account,
+                host=lines[1].host,
+                multiplier=_multiplier_of(lines[1]),
+                card=lines[1].card,
+            )
+            client = MeteredClient(client, generation_meter)
+            judge_client = MeteredClient(judge_client, judge_meter)
+
         runtime = cls(
             session_id=session_id,
             scene=scene,
@@ -287,6 +338,8 @@ class SessionRuntime:
             history_dir=history_dir,
             drift_scores_file=drift_scores_file,
             authorize=authorize,
+            generation_meter=generation_meter,
+            judge_meter=judge_meter,
         )
 
         # 登记是准入的唯一权威判断点：闸门关着就在这里被拒，转成 SessionSetupError
@@ -363,11 +416,27 @@ class SessionRuntime:
                 break
 
             try:
-                reply = await call_character_async(
-                    self.client, current, generation_history, world, self.model,
-                    self.max_tokens, self.temperature, correction_applied,
-                    registry=self.registry,
-                )
+                if self._generation_meter is not None:
+                    from pns.logic.simulation import call_character
+                    from pns.runtime.usage_ledger import PATH_GENERATION
+
+                    def _do_gen() -> str:
+                        with self._generation_meter.operation(PATH_GENERATION, current, self.model) as op:
+                            out = call_character(
+                                self.client, current, generation_history, world, self.model,
+                                self.max_tokens, self.temperature, correction_applied,
+                                registry=self.registry,
+                            )
+                            op.settle(True)
+                            return out
+
+                    reply = await asyncio.to_thread(_do_gen)
+                else:
+                    reply = await call_character_async(
+                        self.client, current, generation_history, world, self.model,
+                        self.max_tokens, self.temperature, correction_applied,
+                        registry=self.registry,
+                    )
             except character_registry.CharacterNotReadyError as e:
                 message = f"角色 '{current}' 尚未准备好：{e.detail}"
                 self.state.record_error(message)
@@ -389,19 +458,54 @@ class SessionRuntime:
                 break
 
             try:
-                result = await judge_async(
-                    self.judge_client,
-                    current,
-                    reply,
-                    turn,
-                    scene,
-                    original_request=original_request,
-                    recent_history=generation_history,
-                    correction_applied=correction_applied,
-                    registry=self.registry,
-                )
+                if self._judge_meter is not None:
+                    from pns.logic import router as _router
+                    from pns.runtime.usage_ledger import PATH_JUDGE
+
+                    judge_model = self.registry.models.judge.model
+
+                    def _do_judge() -> dict:
+                        with self._judge_meter.operation(PATH_JUDGE, current, judge_model) as op:
+                            res = _router.judge(
+                                self.judge_client,
+                                current,
+                                reply,
+                                turn,
+                                scene,
+                                original_request=original_request,
+                                recent_history=generation_history,
+                                correction_applied=correction_applied,
+                                registry=self.registry,
+                            )
+                            op.settle(
+                                res.get("drift_type") not in ("error", "解析失败")
+                                and bool(res.get("dimensions_complete", True))
+                            )
+                            return res
+
+                    result = await asyncio.to_thread(_do_judge)
+                else:
+                    result = await judge_async(
+                        self.judge_client,
+                        current,
+                        reply,
+                        turn,
+                        scene,
+                        original_request=original_request,
+                        recent_history=generation_history,
+                        correction_applied=correction_applied,
+                        registry=self.registry,
+                    )
             except Exception as e:
                 message = _call_failure_message("判分", e, self.max_tokens)
+                self.state.record_error(message)
+                yield {"type": "error", "turn": turn, "message": message}
+                break
+            if self.registry.models.judge.api_format == "openai_siwc" and (
+                result.get("drift_type") in ("error", "解析失败")
+                or not result.get("dimensions_complete", True)
+            ):
+                message = "判分调用失败：ChatGPT 套餐判分未返回完整的有效结果，本轮未提交"
                 self.state.record_error(message)
                 yield {"type": "error", "turn": turn, "message": message}
                 break

@@ -69,7 +69,14 @@ async def run_simulation(ws: WebSocket):
         return
 
     try:
-        runtime = SessionRuntime.create(params, authorize=gate)
+        scope = getattr(ws, "scope", None)
+        app = scope.get("app") if isinstance(scope, dict) else None
+        plane = getattr(getattr(app, "state", None), "control_plane", None)
+        usage_ledger = getattr(plane, "usage_ledger", None)
+        if usage_ledger is not None:
+            runtime = SessionRuntime.create(params, authorize=gate, usage_ledger=usage_ledger)
+        else:
+            runtime = SessionRuntime.create(params, authorize=gate)
     except SessionSetupError as e:
         if await _sent(ws.send_json({"type": "error", "message": str(e)})):
             await _sent(ws.close())

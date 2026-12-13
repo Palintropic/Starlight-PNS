@@ -871,11 +871,14 @@ export type ApiFormat = 'anthropic' | 'openai';
 export type JudgeThinking = 'auto' | 'off' | 'provider';
 
 /** 展开后的一条生效线路：没有 token，只有"有没有"和够长时的末 4 位。 */
+/** 生效线路的协议：面板卡片只能是 ApiFormat，`openai_siwc` 只由内建 siwc 卡片展开出来。 */
+export type LineApiFormat = ApiFormat | 'openai_siwc';
+
 export interface ProviderLine {
-  /** 出自哪张卡片；`env` = .env 派生。 */
+  /** 出自哪张卡片；`env` = .env 派生，`siwc` = 内建 ChatGPT 套餐。 */
   card: string;
   account: string;
-  api_format: ApiFormat;
+  api_format: LineApiFormat;
   base_url: string;
   model: string;
   has_token: boolean;
@@ -914,10 +917,32 @@ export interface EnvCard {
   token_hint?: string | null;
 }
 
+/**
+ * 内建的 ChatGPT 套餐（Sign in with ChatGPT）卡片：只读，连接在服务器上用
+ * scripts/siwc_connect.py 完成。服务端从不下发 OAuth token，也不给末四位。
+ */
+export interface SiwcCard {
+  id: 'siwc';
+  name: string;
+  account: 'siwc';
+  builtin: true;
+  api_format: 'openai_siwc';
+  base_url: string;
+  connected: boolean;
+  available: boolean;
+  has_token: boolean;
+  token_hint: null;
+  email_hint: string | null;
+  expires_at: string | null;
+  scopes_ok: boolean;
+  model: string;
+  problem: string | null;
+}
+
 export type JudgeChoice = { follow: 'generation' } | { card: string; model?: string };
 
 export interface ActiveCards {
-  /** 卡片 id 或 `env`。 */
+  /** 卡片 id、`env` 或 `siwc`。 */
   generation: string;
   judge: JudgeChoice;
 }
@@ -927,6 +952,8 @@ export interface ProviderSettingsView {
     source: 'env' | 'panel';
     cards: ModelCard[];
     env_card: EnvCard;
+    /** 旧后端没有这个字段。 */
+    siwc_card?: SiwcCard;
     active: ActiveCards;
     generation: ProviderLine;
     judge: ProviderLine;

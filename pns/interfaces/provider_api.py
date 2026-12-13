@@ -37,6 +37,7 @@ from pns.runtime.provider_settings import (
     EMPTY_DOCUMENT,
     accounts_in_use,
     candidate_payload,
+    siwc_card_view,
     validate_document_urls,
     clear_cards,
     create_account,
@@ -72,8 +73,12 @@ def _error(status: int, category: str, message: str, **extra: Any) -> HTTPExcept
 
 def _view() -> Dict[str, Any]:
     registry = BOUNDARY.active()
+    settings = registry.models.public_dict()
+    # 内建 ChatGPT 套餐卡片的状态现读，不等下一次重载：凭据是 siwc_connect.py 在进程外
+    # 写的，连完点"刷新"就该看得见。只读公开投影，不含任何 token。
+    settings["siwc_card"] = siwc_card_view(content_registry.SETTINGS_DIR)
     return {
-        "settings": registry.models.public_dict(),
+        "settings": settings,
         "config_revision": registry.revision,
         "quarantined": BOUNDARY.quarantined,
         "transaction_pending": provider_txn.pending(content_registry.SETTINGS_DIR),
@@ -117,7 +122,13 @@ def _read_for_write(settings_dir) -> tuple:
     return catalog, (EMPTY_DOCUMENT if document is None else document)
 
 
-def _check(before: ProviderDocument, after: ProviderDocument, catalog: AccountCatalog) -> bool:
+def _check(
+    before: ProviderDocument,
+    after: ProviderDocument,
+    catalog: AccountCatalog,
+    *,
+    activation: bool = False,
+) -> bool:
     """候选的预检；返回这次保存要不要在构建时做发布校验。
 
     预检跟加载用同一套解析和展开，改变了生效线路的（切换、编辑生效中的卡片、
@@ -130,23 +141,35 @@ def _check(before: ProviderDocument, after: ProviderDocument, catalog: AccountCa
     """
     env = os.environ
     threshold = BOUNDARY.active().models.ooc_threshold
+    settings_dir = content_registry.SETTINGS_DIR
     try:
         old = settings_from_document(
-            None if before.is_default else before, catalog, env, ooc_threshold=threshold
+            None if before.is_default else before, catalog, env, ooc_threshold=threshold,
+            settings_dir=settings_dir,
         )
     except ProviderSettingsError:
         old = None
     try:
         validate_document_urls(after)
         new = settings_from_document(
-            None if after.is_default else after, catalog, env, ooc_threshold=threshold
+            None if after.is_default else after, catalog, env, ooc_threshold=threshold,
+            settings_dir=settings_dir,
         )
         lines_change = old is None or (new.generation, new.judge) != (old.generation, old.judge)
-        if lines_change:
+        if lines_change or activation:
             validate_settings(new, catalog)
     except ProviderSettingsError as e:
         raise _error(400, "invalid_settings", str(e)) from None
+    if activation:
+        # PUT /active is an explicit "use these lines now", including re-applying the
+        # active SIWC card after an out-of-process re-login. `before` and `after` are both
+        # expanded from today's credential file, so they can compare equal while the live
+        # snapshot still runs something else: always validate what is being published.
+        return True
     live = BOUNDARY.active()
+    if not lines_change and any(line.card == "siwc" for line in (live.models.generation, live.models.judge)):
+        # 生效线路是 SIWC 且本次只是编辑备用卡片：不强迫发布校验去刷新可能已过期的 SIWC 令牌。
+        return False
     try:
         validate_settings(live.models, live.accounts)
         live_usable = True
@@ -184,6 +207,8 @@ def _write(
     request: Request,
     change: Callable[[ProviderDocument, AccountCatalog], ProviderDocument],
     reason: str,
+    *,
+    activation: bool = False,
 ) -> Dict[str, Any]:
     """一次卡片写操作：闸门 → 世界全关 → 读 → 改 → 校验 → 事务。"""
     try:
@@ -200,7 +225,7 @@ def _write(
                 raise _error(409, "card_in_use", str(e)) from None
             except ProviderSettingsError as e:
                 raise _error(400, "invalid_settings", str(e)) from None
-            publish_check = _check(before, after, catalog)
+            publish_check = _check(before, after, catalog, activation=activation)
             return _commit(
                 candidate_payload(after, updated_by=_updated_by(request)), reason, publish_check=publish_check
             )
@@ -214,7 +239,9 @@ def put_active(
     payload: Dict[str, Any] = Body(...),
     plane: WorldControlPlane = Depends(get_control_plane),
 ):
-    return _write(plane, request, lambda doc, _: set_active(doc, payload), "面板切换模型卡片")
+    return _write(
+        plane, request, lambda doc, _: set_active(doc, payload), "面板切换模型卡片", activation=True
+    )
 
 
 @router.put("/cards/{card_id}", dependencies=_admin)
