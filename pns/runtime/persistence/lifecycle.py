@@ -56,12 +56,16 @@
 import hashlib
 import json
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Sequence, Tuple
 
 from pns.models.clock_anchor import ClockAnchor, utc_now
 from pns.models.cognition import RENEWAL_POLICIES
+from pns.models.durable_snapshot import (
+    DurableSnapshotHandle,
+    compute_event_prefix_digest,
+)
 from pns.models.session import SessionState, TransactionBoundaryError
 from pns.runtime.event_commit import SPEECH_OCCUPANCY_CHECKED_FROM
 from pns.runtime.agency.engine import AgencyEngine
@@ -451,6 +455,13 @@ class PersistentWorld:
         # 因为文件此刻读得出来就把过去一次未经目录同步的保存重新说成耐久。
         self._durable = durable
         self._directory_synced = directory_synced
+        # Track whether all currently referenced sealed history segments have verified
+        # directory sync (WORLD-3 S3 F4). Empty segments start True; non-empty restored
+        # segments start False until verified via seal().
+        self._history_synced: bool = (not segments) if directory_synced is None else bool(directory_synced)
+        # WORLD-3 S3 §8.1：严格耐久快照句柄。仅在 durable=True 且 directory_synced=True
+        # （含 history_synced=True）的 checkpoint 后签发；恢复初态、未同步或关闭后均为 None。
+        self._durable_handle: Optional[DurableSnapshotHandle] = None
         # 世界时钟 worker（WORLD-1 设计 §7）。按现实时间走的世界才有；由生命周期
         # 服务在句柄登记之后启动，关闭时第一个停。
         self._clock_worker: Optional[ClockWorker] = None
@@ -497,6 +508,22 @@ class PersistentWorld:
         with self._lock:
             count = self._fingerprint[2] if self._fingerprint is not None else None
             return count, self._durable, self._directory_synced
+
+    def durable_snapshot_handle(self) -> Optional[DurableSnapshotHandle]:
+        """签发严格耐久快照句柄（WORLD-3 S3 §8.1）。
+
+        仅当世界未关闭、且最近一次 checkpoint 同时满足 durable=True、
+        directory_synced=True 与全部已封存历史分卷耐久（history_synced=True）时返回；
+        否则返回 None。
+        """
+        with self._lock:
+            if (
+                self._closed
+                or self._durable is not True
+                or self._directory_synced is not True
+            ):
+                return None
+            return self._durable_handle
 
     @property
     def closed(self) -> bool:
@@ -566,7 +593,9 @@ class PersistentWorld:
         # 下一个进程照样能拿到这个世界 —— 那一刻两个进程都以为自己是拥有者。
         # 这一步把"两个写手静静互相覆盖"变成"第二笔就响亮失败"。
         self._ownership.verify()
-        payload, fingerprint, known_event_types = self._snapshot_locked()
+        payload, fingerprint, known_event_types, event_count, prefix_digest = (
+            self._snapshot_locked()
+        )
         # 边界之外：序列化 + 写盘。一次 fsync 不该让停机跟着卡住。
         archive = None
         try:
@@ -577,6 +606,8 @@ class PersistentWorld:
                 segments=self._segments,
                 known_event_types=known_event_types,
             )
+            if self._segments and not self._history_synced:
+                archive = replace(archive, history_synced=False)
             # 先封存已满的整段（分卷先耐久），再写 world.json 让清单生效。
             archive = self._store.seal(archive)
             result = self._store.save(archive)
@@ -588,7 +619,16 @@ class PersistentWorld:
             # checkpoint 会用同一个号写不一样的内容，而修订号本该能认出内容。
             # 话要按"保证不到"说 —— durable 记 False，错误留着，而且照样抛，
             # 于是没有任何人能把这次 checkpoint 当成干净的。
-            self._adopt(archive, fingerprint, reason, durable=False, synced=False)
+            self._adopt(
+                archive,
+                fingerprint,
+                reason,
+                durable=False,
+                synced=False,
+                event_count=event_count,
+                prefix_digest=prefix_digest,
+                history_synced=False,
+            )
             self._last_error = f"{type(e).__name__}: {e}"
             raise CheckpointError(
                 f"世界 '{self._world_id}' 的第 {revision} 版已经写下去了，但它的"
@@ -604,7 +644,16 @@ class PersistentWorld:
             # 意料之外的中断（KeyboardInterrupt 之类）可能落在 replace 之后：先对一下
             # 磁盘，写上去了就按"已经发生、保证不到"记账，再原样抛出。
             if archive is not None and self._disk_holds(archive):
-                self._adopt(archive, fingerprint, reason, durable=False, synced=False)
+                self._adopt(
+                    archive,
+                    fingerprint,
+                    reason,
+                    durable=False,
+                    synced=False,
+                    event_count=event_count,
+                    prefix_digest=prefix_digest,
+                    history_synced=False,
+                )
             self._last_error = f"{type(e).__name__}: {e}"
             raise
         self._adopt(
@@ -613,6 +662,9 @@ class PersistentWorld:
             reason,
             durable=True,
             synced=result.directory_synced and archive.history_synced,
+            event_count=event_count,
+            prefix_digest=prefix_digest,
+            history_synced=archive.history_synced,
         )
         return self._status_locked()
 
@@ -624,7 +676,7 @@ class PersistentWorld:
             return False
         return on_disk.revision == archive.revision and on_disk.saved_at == archive.saved_at
 
-    def _snapshot_locked(self) -> Tuple[Dict, Tuple, Dict[str, str]]:
+    def _snapshot_locked(self) -> Tuple[Dict, Tuple, Dict[str, str], int, str]:
         """在独占边界之内取一份一致快照。调用方持着世界锁。
 
         边界是**互斥**，不是一次检查：进得去就说明没有任何事务在跑，而且块
@@ -638,9 +690,10 @@ class PersistentWorld:
             with self._runtime.lifecycle_boundary(self._snapshot_timeout):
                 sealed = self._segments[-1].last_sequence + 1 if self._segments else 0
                 payload = self._state.to_dict(events_from=sealed)
-                known_event_types = {
-                    e.event_id: e.type.value for e in self._state.events.events()
-                }
+                all_events = self._state.events.events()
+                known_event_types = {e.event_id: e.type.value for e in all_events}
+                event_count = len(all_events)
+                prefix_digest = compute_event_prefix_digest(all_events, event_count)
                 fingerprint = _fingerprint(self._state)
                 if fingerprint is None:
                     # 边界攥着的时候不该发生。真发生了就说明有代码绕过
@@ -649,7 +702,7 @@ class PersistentWorld:
                         f"世界 '{self._world_id}' 在独占边界内仍然读不出一致"
                         "状态：有代码绕过 atomic_commit() 在改它"
                     )
-                return payload, fingerprint, known_event_types
+                return payload, fingerprint, known_event_types, event_count, prefix_digest
         except Exception as e:
             self._last_error = f"{type(e).__name__}: {e}"
             raise CheckpointError(
@@ -665,6 +718,9 @@ class PersistentWorld:
         *,
         durable: bool,
         synced: bool,
+        event_count: Optional[int] = None,
+        prefix_digest: Optional[str] = None,
+        history_synced: Optional[bool] = None,
     ) -> None:
         """把"磁盘上现在是哪一版"记下来。调用方持着世界锁。"""
         self._revision = archive.revision
@@ -677,6 +733,28 @@ class PersistentWorld:
         self._durable = durable
         self._directory_synced = synced
         self._segments = archive.segments
+        hist_ok = archive.history_synced if history_synced is None else history_synced
+        self._history_synced = bool(hist_ok) if self._segments else True
+        if (
+            durable is True
+            and synced is True
+            and hist_ok is True
+            and event_count is not None
+            and prefix_digest
+        ):
+            self._durable_handle = DurableSnapshotHandle(
+                world_id=self._world_id,
+                session_id=self._state.session_id,
+                revision=archive.revision,
+                event_count=event_count,
+                prefix_digest=prefix_digest,
+                saved_at=archive.saved_at,
+                durable=True,
+                directory_synced=True,
+                history_synced=True,
+            )
+        else:
+            self._durable_handle = None
 
     # ── 关闭 ────────────────────────────────────────────────────────────
     def close(self, reason: str = "closed", *, force: bool = False) -> Dict:
@@ -734,6 +812,7 @@ class PersistentWorld:
             # 写方法都会失败，不会跟接手这个世界的下一个进程并行写。
             self._state.fence(f"closed: {reason}")
             self._closed = True
+            self._durable_handle = None
             self._clean = clean
             self._ownership.release()
             if self._service is not None:
@@ -760,6 +839,7 @@ class PersistentWorld:
             self._runtime.stop(reason)
             self._state.fence(f"released: {reason}")
             self._closed = True
+            self._durable_handle = None
             self._clean = False
             self._last_reason = reason
             self._ownership.release()
@@ -840,7 +920,9 @@ class PersistentWorld:
         """创建时的第一份存档（第 1 版）。失败由调用方负责还所有权。"""
         with self._lock:
             self._ownership.verify()
-            payload, fingerprint, known_event_types = self._snapshot_locked()
+            payload, fingerprint, known_event_types, event_count, prefix_digest = (
+                self._snapshot_locked()
+            )
             archive = WorldArchive.from_state_payload(
                 self._world_id,
                 payload,
@@ -856,6 +938,9 @@ class PersistentWorld:
                 "created",
                 durable=True,
                 synced=result.directory_synced and archive.history_synced,
+                event_count=event_count,
+                prefix_digest=prefix_digest,
+                history_synced=archive.history_synced,
             )
 
 
