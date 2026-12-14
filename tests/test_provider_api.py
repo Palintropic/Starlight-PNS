@@ -1063,6 +1063,68 @@ class SiwcCardStatusTest(ProviderApiTestBase):
         self.assertFalse(card["available"])
         self.assertIn("siwc_profiles.json", card["problem"])
 
+    def test_backup_card_writes_cannot_silently_push_drifted_or_unscoped_siwc_live(self):
+        from datetime import datetime, timedelta, timezone
+        from pns.runtime.provider_settings import SIWC_CARD
+        from pns.runtime.siwc_profile import SiwcRefreshError
+
+        backup = self.add(_card(name="Backup"))
+        self._connect_siwc()
+        self._rewrite_profile(model="gpt-5.4")
+        self.activate(SIWC_CARD)
+        self.assertEqual(self.boundary.active().models.generation.model, "gpt-5.4")
+        self.assertTrue(bool(self.boundary.active().models.generation.token))
+
+        # 1) Out-of-process rewrite: new model AND stripped direct scope.
+        self._rewrite_profile(model="gpt-5.5", scopes=["openid", "profile"])
+        self.activate(SIWC_CARD, status=400)
+        before_bytes = self.file.read_bytes()
+        before_snapshot = self.boundary.active()
+
+        for label, call in (
+            ("PUT /cards/{id}", lambda: self.client.put(f"{CARDS}/{backup}", json=_card(name="Backup Renamed", token=""))),
+            ("POST /cards", lambda: self.client.post(CARDS, json=_card(name="Another Backup"))),
+            ("DELETE /cards/{id}", lambda: self.client.delete(f"{CARDS}/{backup}")),
+        ):
+            with self.subTest(label):
+                resp = call()
+                self.assertEqual(resp.status_code, 400, resp.text)
+                self.assert_unchanged(before_bytes, before_snapshot)
+                self.assertEqual(self.boundary.active().models.generation.model, "gpt-5.4")
+
+        # 2) Same model kept, direct scope stripped: still drifted relative to live.
+        self._rewrite_profile(model="gpt-5.4", scopes=["openid", "profile"])
+        resp_same_model = self.client.put(f"{CARDS}/{backup}", json=_card(name="Backup Renamed", token=""))
+        self.assertEqual(resp_same_model.status_code, 400, resp_same_model.text)
+        self.assert_unchanged(before_bytes, before_snapshot)
+
+        # 3) Model drifted to gpt-5.5 with direct scope, but token expired and refresh fails:
+        # must run publish_check (not silently reload with publish_check=False).
+        expired = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        self._rewrite_profile(
+            model="gpt-5.5",
+            scopes=["openid", "profile", "email", "offline_access", "chatgpt.tokens.use.direct"],
+            expires_at=expired,
+        )
+        with patch("pns.runtime.siwc_profile.refresh_profile", side_effect=SiwcRefreshError("refresh denied")):
+            resp_drifted_expired = self.client.put(
+                f"{CARDS}/{backup}", json=_card(name="Backup Renamed", token="")
+            )
+        self.assertEqual(resp_drifted_expired.status_code, 400, resp_drifted_expired.text)
+        self.assert_unchanged(before_bytes, before_snapshot)
+        self.assertEqual(self.boundary.active().models.generation.model, "gpt-5.4")
+
+        # 4) Non-drifted expired SIWC (with refresh_token) still allows backup card edits without forcing refresh.
+        self._rewrite_profile(
+            model="gpt-5.4",
+            scopes=["openid", "profile", "email", "offline_access", "chatgpt.tokens.use.direct"],
+            expires_at=expired,
+        )
+        with patch("pns.runtime.siwc_profile.refresh_profile", side_effect=AssertionError("must not refresh")):
+            resp_ok = self.client.put(f"{CARDS}/{backup}", json=_card(name="Backup Renamed", token=""))
+        self.assertEqual(resp_ok.status_code, 200, resp_ok.text)
+        self.assertEqual(self.boundary.active().models.generation.model, "gpt-5.4")
+
 
 if __name__ == "__main__":
     unittest.main()

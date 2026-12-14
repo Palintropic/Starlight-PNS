@@ -23,7 +23,7 @@
 #
 # 对外文字都是固定措辞或校验的固定文案，不带请求里的值，也不带 token。
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
@@ -122,6 +122,21 @@ def _read_for_write(settings_dir) -> tuple:
     return catalog, (EMPTY_DOCUMENT if document is None else document)
 
 
+_SIWC_DRIFT_KEYS = (
+    "connected",
+    "available",
+    "has_token",
+    "email_hint",
+    "scopes_ok",
+    "model",
+    "problem",
+)
+
+
+def _siwc_snapshot_key(card: Mapping[str, Any]) -> Tuple[Any, ...]:
+    return tuple(card.get(k) for k in _SIWC_DRIFT_KEYS)
+
+
 def _check(
     before: ProviderDocument,
     after: ProviderDocument,
@@ -140,7 +155,8 @@ def _check(
     没改生效线路"（开发机没有 env key 时先存备用卡片）才不开。
     """
     env = os.environ
-    threshold = BOUNDARY.active().models.ooc_threshold
+    live = BOUNDARY.active()
+    threshold = live.models.ooc_threshold
     settings_dir = content_registry.SETTINGS_DIR
     try:
         old = settings_from_document(
@@ -155,7 +171,21 @@ def _check(
             None if after.is_default else after, catalog, env, ooc_threshold=threshold,
             settings_dir=settings_dir,
         )
-        lines_change = old is None or (new.generation, new.judge) != (old.generation, old.judge)
+        live_uses_siwc = any(
+            line.card == "siwc" for line in (live.models.generation, live.models.judge)
+        )
+        new_uses_siwc = any(
+            line.card == "siwc" for line in (new.generation, new.judge)
+        )
+        siwc_drifted = (live_uses_siwc or new_uses_siwc) and (
+            _siwc_snapshot_key(new.siwc_card) != _siwc_snapshot_key(live.models.siwc_card)
+        )
+        lines_change = (
+            old is None
+            or (new.generation, new.judge) != (old.generation, old.judge)
+            or (new.generation, new.judge) != (live.models.generation, live.models.judge)
+            or siwc_drifted
+        )
         if lines_change or activation:
             validate_settings(new, catalog)
     except ProviderSettingsError as e:
@@ -166,9 +196,8 @@ def _check(
         # expanded from today's credential file, so they can compare equal while the live
         # snapshot still runs something else: always validate what is being published.
         return True
-    live = BOUNDARY.active()
-    if not lines_change and any(line.card == "siwc" for line in (live.models.generation, live.models.judge)):
-        # 生效线路是 SIWC 且本次只是编辑备用卡片：不强迫发布校验去刷新可能已过期的 SIWC 令牌。
+    if not lines_change and live_uses_siwc:
+        # 生效线路是 SIWC 且相对 live 未漂移、本次只是编辑备用卡片：不强迫发布校验去刷新可能已过期的 SIWC 令牌。
         return False
     try:
         validate_settings(live.models, live.accounts)
