@@ -1080,6 +1080,107 @@ class SiwcReviewRound3Tests(unittest.TestCase):
             )
         self.assertEqual(load_profile(self.settings_dir).model, "gpt-4o")
 
+    def test_default_http_post_form_translates_timeout_oserror_and_http_exception(self) -> None:
+        import http.client
+        from unittest.mock import patch
+
+        from pns.runtime import provider_settings as ps
+        from pns.runtime.siwc_profile import (
+            SIWC_TOKEN_URL,
+            default_fetch_jwks,
+            default_http_post_form,
+        )
+
+        for exc in (
+            TimeoutError("timed out"),
+            OSError("network unreachable"),
+            http.client.IncompleteRead(b"partial"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                with patch("urllib.request.urlopen", side_effect=exc):
+                    with self.assertRaises(SiwcRefreshError):
+                        default_http_post_form(SIWC_TOKEN_URL, {"grant_type": "refresh_token"})
+
+        # validate_for_publish must translate TimeoutError into ProviderSettingsError, not leak 500.
+        expired = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        save_profile(self.settings_dir, _sample_profile(host_id=self.host_id, expires_at=expired), host_id=self.host_id)
+        catalog = ps.load_accounts(self.settings_dir)
+        doc = ps.set_active(ps.EMPTY_DOCUMENT, {"generation": ps.SIWC_CARD, "judge": {"follow": "generation"}})
+        settings = ps.settings_from_document(doc, catalog, {}, ooc_threshold=5.0, settings_dir=self.settings_dir)
+        with patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            with self.assertRaises(ProviderSettingsError):
+                ps.validate_for_publish(settings, catalog, {})
+
+        with patch("urllib.request.urlopen", side_effect=http.client.IncompleteRead(b"partial")):
+            with self.assertRaises(SiwcAuthError):
+                default_fetch_jwks()
+
+    def test_refresh_and_exchange_reject_bool_and_non_finite_expires_in(self) -> None:
+        now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+        expected_exp = (now + timedelta(seconds=3600)).isoformat()
+        expired = (now - timedelta(minutes=10)).isoformat()
+        jwks = _make_jwks()
+
+        verifier, _ = siwc_connect.generate_pkce_pair()
+        attempt = siwc_connect.PendingAuthAttempt(
+            client_id=SIWC_DYNAMIC_CLIENT_ID,
+            is_dynamic_registration=True,
+            redirect_uri=siwc_connect.make_redirect_uri(1455),
+            state="state_exp",
+            nonce="nonce_exp",
+            code_verifier=verifier,
+            host_id=self.host_id,
+            scopes=SIWC_DEFAULT_SCOPES,
+            model="gpt-5.4",
+        )
+        id_tok = _sign_rs256_jwt(
+            {
+                "iss": SIWC_ISSUER,
+                "aud": "oaiapp_issued_exp",
+                "sub": "user_sub_exp",
+                "email": "ena@example.com",
+                "nonce": attempt.nonce,
+                "exp": int((now + timedelta(hours=1)).timestamp()),
+            }
+        )
+
+        for bad_expires_in in (True, False, float("inf"), float("-inf"), float("nan"), 1e20, 10**400):
+            with self.subTest(expires_in=bad_expires_in):
+                save_profile(
+                    self.settings_dir,
+                    _sample_profile(host_id=self.host_id, expires_at=expired),
+                    host_id=self.host_id,
+                )
+                refreshed = refresh_profile(
+                    self.settings_dir,
+                    http_post=lambda url, form, val=bad_expires_in: (
+                        200,
+                        {"access_token": "at_ok_exp", "expires_in": val},
+                    ),
+                    now=now,
+                )
+                self.assertEqual(refreshed.expires_at, expected_exp)
+
+                exchanged = siwc_connect.exchange_code_for_profile(
+                    code="code_exp",
+                    issued_client_id="oaiapp_issued_exp",
+                    attempt=attempt,
+                    http_post=lambda url, form, val=bad_expires_in: (
+                        200,
+                        {
+                            "access_token": "at_login_exp",
+                            "refresh_token": "rt_login_exp",
+                            "id_token": id_tok,
+                            "expires_in": val,
+                            "scope": " ".join(SIWC_DEFAULT_SCOPES),
+                            "token_type": "Bearer",
+                        },
+                    ),
+                    jwks_fetcher=lambda: jwks,
+                    now=now,
+                )
+                self.assertEqual(exchanged.expires_at, expected_exp)
+
 
 if __name__ == "__main__":
     unittest.main()

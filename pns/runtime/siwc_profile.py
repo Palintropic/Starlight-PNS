@@ -10,6 +10,7 @@ import base64
 from contextlib import contextmanager
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import threading
@@ -826,8 +827,11 @@ def default_http_post_form(url: str, form: Mapping[str, str], timeout: float = 2
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         status = e.code
-        raw = e.read().decode("utf-8", errors="replace") if e.fp is not None else ""
-    except urllib.error.URLError as e:
+        try:
+            raw = e.read().decode("utf-8", errors="replace") if e.fp is not None else ""
+        except (OSError, http.client.HTTPException):
+            raw = ""
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         raise SiwcRefreshError("无法连接到 OpenAI 授权服务器") from e
     try:
         parsed = json.loads(raw) if raw else {}
@@ -841,7 +845,7 @@ def default_fetch_jwks(url: str = SIWC_JWKS_URL, timeout: float = 15.0) -> Dict[
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
-    except (urllib.error.URLError, OSError) as e:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         raise SiwcAuthError("无法获取 OpenAI JWKS 公钥") from e
     try:
         data = json.loads(raw)
@@ -850,6 +854,27 @@ def default_fetch_jwks(url: str = SIWC_JWKS_URL, timeout: float = 15.0) -> Dict[
     if not isinstance(data, dict) or not isinstance(data.get("keys"), list):
         raise SiwcAuthError("OpenAI JWKS 响应格式不合法")
     return data
+
+
+def expires_at_from_payload(
+    ts_now: datetime,
+    raw_expires_in: Any,
+    *,
+    default_seconds: int = 3600,
+) -> str:
+    """Compute an ISO-8601 UTC expiry timestamp from an OAuth `expires_in` field."""
+    seconds: float = float(default_seconds)
+    if not isinstance(raw_expires_in, bool) and isinstance(raw_expires_in, (int, float)):
+        try:
+            candidate = float(raw_expires_in)
+        except OverflowError:
+            candidate = float("nan")
+        if math.isfinite(candidate) and candidate > 0:
+            seconds = candidate
+    try:
+        return _format_utc(ts_now + timedelta(seconds=seconds))
+    except OverflowError:
+        return _format_utc(ts_now + timedelta(seconds=default_seconds))
 
 
 def _parse_scopes(raw_scope: Any, fallback: Tuple[str, ...]) -> Tuple[str, ...]:
@@ -916,11 +941,8 @@ def refresh_profile(
             if isinstance(value, str)
         )
 
-        expires_in = payload.get("expires_in", 3600)
-        if not isinstance(expires_in, (int, float)) or expires_in <= 0:
-            expires_in = 3600
         ts_now = _utc_now(now)
-        new_expires_at = _format_utc(ts_now + timedelta(seconds=float(expires_in)))
+        new_expires_at = expires_at_from_payload(ts_now, payload.get("expires_in", 3600))
 
         new_refresh = payload.get("refresh_token")
         refresh_secret = (
