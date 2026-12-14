@@ -810,6 +810,85 @@ class SiwcProviderSettingsAndMeterTests(unittest.TestCase):
         doc = read_document(self.settings_dir, catalog)
         self.assertIn("c-old", doc.cards)
 
+    def test_corrupt_siwc_profile_raises_session_setup_error_and_ws_sends_error_frame(self):
+        import asyncio
+        import json
+        from unittest.mock import patch
+        from starlette.websockets import WebSocket
+        from pns.interfaces import simulate
+        from pns.runtime.content_registry import build_content_registry
+        from pns.runtime.session_runtime import SessionRuntime, SessionSetupError
+
+        self._save_connected_profile()
+        doc = set_active(EMPTY_DOCUMENT, {"generation": SIWC_CARD, "judge": {"follow": "generation"}})
+        (self.settings_dir / "provider.json").write_text(
+            json.dumps(doc.to_file(updated_by="test")), encoding="utf-8"
+        )
+        with patch("pns.runtime.content_registry.SETTINGS_DIR", self.settings_dir):
+            registry = build_content_registry()
+
+        # Corrupt siwc_profiles.json with a lone surrogate after registry is active.
+        (self.settings_dir / "siwc_profiles.json").write_text(
+            json.dumps({"model": "\ud800"}), encoding="utf-8"
+        )
+        with self.assertRaises(SessionSetupError):
+            SessionRuntime.create(
+                {"scene": "nightcord_chat", "characters": ["kanade", "ena"]},
+                registry=registry,
+            )
+
+        # Public WebSocket entry (/ws/run) must send {"type": "error"} and close cleanly.
+        incoming = [
+            {"type": "websocket.connect"},
+            {
+                "type": "websocket.receive",
+                "text": json.dumps({"scene": "nightcord_chat", "characters": ["kanade", "ena"]}),
+            },
+        ]
+        sent = []
+
+        async def receive():
+            return incoming.pop(0) if incoming else {"type": "websocket.disconnect", "code": 1000}
+
+        async def send(message):
+            sent.append(message)
+
+        ws = WebSocket(
+            {"type": "websocket", "path": "/ws/run", "headers": [], "query_string": b""},
+            receive,
+            send,
+        )
+        with patch("pns.runtime.session_runtime.BOUNDARY.active", return_value=registry):
+            asyncio.run(simulate.run_simulation(ws))
+
+        error_frames = [
+            json.loads(m["text"])
+            for m in sent
+            if m["type"] == "websocket.send" and "text" in m
+        ]
+        self.assertEqual(len(error_frames), 1)
+        self.assertEqual(error_frames[0]["type"], "error")
+        self.assertTrue(any(m["type"] == "websocket.close" for m in sent))
+
+        # Sibling public entrypoints must also handle corrupt siwc_profiles.json cleanly.
+        from pns.interfaces import config as config_api
+        from pns.interfaces.composition import AdaptersUnavailable, WorldControlPlane
+
+        with patch("pns.interfaces.config.BOUNDARY.active", return_value=registry):
+            cfg = config_api.get_config()
+        self.assertFalse(cfg["has_key"])
+
+        plane = WorldControlPlane(
+            root=self.settings_dir.parent / "worlds",
+            registry_provider=lambda: registry,
+        )
+        with self.assertRaises(AdaptersUnavailable):
+            plane.create(
+                world_id="corrupt-probe",
+                scene_id="nightcord_chat",
+                character_ids=["kanade", "ena"],
+            )
+
 
 async def _collect_async(aiter):
     out = []

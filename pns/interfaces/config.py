@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from oobe import ENV_FILE, PROVIDERS, write_env
+from pns.runtime.provider_settings import ProviderSettingsError
 from pns.runtime.reload import BOUNDARY, write_and_reload
 
 from .security import refuse_in_production
@@ -20,8 +21,12 @@ router = APIRouter(prefix="/api/config", tags=["config"])
 def get_config():
     registry = BOUNDARY.active()
     models = registry.models
+    try:
+        has_key = bool(models.generation.token and models.judge.token)
+    except ProviderSettingsError:
+        has_key = False
     return {
-        "has_key": bool(models.generation.token and models.judge.token),
+        "has_key": has_key,
         "model": models.generator_model,
         "generator_model": models.generator_model,
         "evaluator_model": models.evaluator_model,
