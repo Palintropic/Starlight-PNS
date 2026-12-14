@@ -605,7 +605,9 @@ class PersistentWorld:
                 revision=revision,
                 segments=self._segments,
                 known_event_types=known_event_types,
+                _owned_snapshot=True,
             )
+            del payload, known_event_types
             if self._segments and not self._history_synced:
                 archive = replace(archive, history_synced=False)
             # 先封存已满的整段（分卷先耐久），再写 world.json 让清单生效。
@@ -929,7 +931,9 @@ class PersistentWorld:
                 revision=self._revision,
                 segments=self._segments,
                 known_event_types=known_event_types,
+                _owned_snapshot=True,
             )
+            del payload, known_event_types
             archive = self._store.seal(archive)
             result = self._store.save(archive)
             self._adopt(
@@ -1110,6 +1114,8 @@ class WorldLifecycleService:
             archive = self._store.load(name)
             # 数据在前：恢复出一份冷状态，跨段校验全部走既有构造函数。
             state = archive.restore_state()
+            revision, saved_at, segments = archive.revision, archive.saved_at, archive.segments
+            del archive
             # 磁盘那一版的样子，在任何绑定改动它之前记下。
             baseline = _fingerprint(state)
             content_on_disk = state.content
@@ -1138,12 +1144,12 @@ class WorldLifecycleService:
                 state=state,
                 runtime=runtime,
                 ownership=handle,
-                revision=archive.revision,
-                saved_at=archive.saved_at,
+                revision=revision,
+                saved_at=saved_at,
                 checkpoint_policy=policy,
                 service=self,
                 snapshot_timeout=snapshot_timeout,
-                segments=archive.segments,
+                segments=segments,
                 baseline=baseline,
                 content=adapters.content,
                 content_revision=adapters.content_revision,

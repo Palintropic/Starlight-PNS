@@ -19,6 +19,7 @@
 #
 # 运行: python -m unittest tests.test_world_lifecycle -v
 import ast
+import copy
 import errno
 import json
 import os
@@ -29,6 +30,7 @@ import tempfile
 import threading
 import time
 import unittest
+import weakref
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -203,6 +205,101 @@ class WorldTestCase(unittest.TestCase):
 class ArchiveEnvelopeTests(WorldTestCase):
     """信封必须带着身份、版本、修订号和那一刻的世界时钟，而且能原样回来。"""
 
+    def test_payload_dies_before_replay_and_archive_before_publish(self):
+        self.created().close()
+        load, parse = self.store.load, SessionState.from_dict
+        replay, publish = archive_mod.verify_world2_history, SessionState.publish
+        refs = {}
+
+        class Probe:
+            pass
+
+        def tracked_load(*args, **kwargs):
+            archive = load(*args, **kwargs)
+            refs["archive"] = weakref.ref(archive)
+            return archive
+
+        def tracked_parse(payload):
+            state = parse(payload)
+            payload["probe"] = Probe()
+            refs["payload"] = weakref.ref(payload["probe"])
+            return state
+
+        def checked_replay(state):
+            self.assertIsNone(refs["payload"]())
+            return replay(state)
+
+        def checked_publish(state):
+            self.assertIsNone(refs["archive"]())
+            return publish(state)
+
+        with (
+            patch.object(self.store, "load", tracked_load),
+            patch.object(SessionState, "from_dict", tracked_parse),
+            patch.object(archive_mod, "verify_world2_history", checked_replay),
+            patch.object(SessionState, "publish", checked_publish),
+        ):
+            self.service.restore("nightcord", adapters=_adapters(), start=False)
+
+    def test_public_constructors_isolate_input_and_normalize_tuples(self):
+        raw = WorldArchive.capture("nightcord", _cold_state(), revision=1).to_dict()
+        payload = raw["state"]
+        payload["metadata"]["nested"] = ({"x": [1]},)
+        archives = (
+            WorldArchive.from_dict(raw),
+            WorldArchive.from_state_payload("nightcord", payload, revision=1),
+        )
+        payload["metadata"]["nested"][0]["x"].append(2)
+        payload["exposures"]["decisions"].append({})
+        for archive in archives:
+            self.assertEqual(archive.state["metadata"]["nested"], [{"x": [1]}])
+            self.assertEqual(archive.state["exposures"]["decisions"], [])
+
+    def test_restored_logs_do_not_keep_mutable_archive_fields(self):
+        world = self.created()
+        world.runtime.process_due(_due(world.runtime.scheduler))
+        world.checkpoint()
+        archive = self.store.load("nightcord")
+        before = copy.deepcopy(archive.state)
+        restored = archive.restore_state()
+        self.assertEqual(archive.state, before)
+        expected = restored.to_dict()
+        agency = archive.state["agency"]["log"]["records"][0]
+        agency["detail"]["extra"] = [1]
+        agency["arrangements_carried"].append({"extra": 2})
+        agency["proposal"]["payload"].clear()
+        archive.state["scheduler"]["outbox"]["records"][0]["payload"]["extra"] = [3]
+        archive.state["observations"]["observations"][0]["perceived"].clear()
+        self.assertEqual(restored.to_dict(), expected)
+
+    def test_legacy_migration_never_writes_back_even_on_failure(self):
+        world = self.created()
+        for name in ("one", "two"):
+            _due(world.runtime.scheduler, name)
+            world.runtime.process_pending()
+        world.checkpoint()
+        for version in (2, 3):
+            raw = self.archive_json()
+            raw["version"] = version
+            if version == 2:
+                del raw["segments"]
+                del raw["state"]["time_events"]
+            records = raw["state"]["agency"]["log"]["records"]
+            for record in records:
+                del record["arrangements_carried"]
+            for invalid in (False, True):
+                with self.subTest(version=version, invalid=invalid):
+                    if invalid:
+                        records[-1]["arrangements_carried"] = ["forged"]
+                    archive = WorldArchive.from_dict(raw)
+                    before = copy.deepcopy(archive.state)
+                    if invalid:
+                        with self.assertRaisesRegex(ArchiveError, "提供证据"):
+                            archive.restore_state()
+                    else:
+                        archive.restore_state()
+                    self.assertEqual(archive.state, before)
+
     def test_a_captured_envelope_round_trips_through_json(self):
         state = _cold_state()
         captured = WorldArchive.capture("nightcord", state, revision=1)
@@ -359,6 +456,38 @@ class AtomicSaveTests(WorldTestCase):
         return WorldArchive.capture(
             world_id, _cold_state(clock=clock), revision=revision
         )
+
+    def test_store_load_rejects_nonfinite_and_overdeep_json_even_in_unused_fields(self):
+        raw = self._archive(1).to_dict()
+        self.archive_path().parent.mkdir(parents=True)
+        nested = []
+        for _ in range(65):
+            nested = [nested]
+        for value, error in (
+            (float("nan"), "JSON 数字"),
+            (float("inf"), "JSON 数字"),
+            (nested, "嵌套过深"),
+        ):
+            raw["state"]["unused"] = value
+            self.archive_path().write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaisesRegex(ArchiveError, error):
+                self.store.load("nightcord", history=False)
+
+    def test_save_matches_v5_bytes_and_discards_partial_json_on_encoding_error(self):
+        archive = self._archive(1)
+        archive.state["metadata"]["text"] = "中文🌙\n"
+        expected = json.dumps(
+            archive.to_dict(), ensure_ascii=False, sort_keys=True, allow_nan=False
+        ).encode("utf-8")
+        result = self.store.save(archive)
+        self.assertEqual(self.archive_path().read_bytes(), expected)
+        self.assertEqual(result.bytes_written, len(expected))
+        newer = self._archive(2)
+        newer.state["metadata"]["bad"] = float("nan")
+        with self.assertRaises(StorageError):
+            self.store.save(newer)
+        self.assertEqual(self.archive_path().read_bytes(), expected)
+        self.assertEqual(self.store.residue("nightcord"), ())
 
     def test_a_save_writes_through_a_temp_file_and_replaces(self):
         seen = []
@@ -1079,6 +1208,38 @@ class CheckpointBoundaryTests(WorldTestCase):
         restored.checkpoint()
         self.assertTrue(restored.status()["durable"])
         self.assertTrue(restored.status()["directory_synced"])
+
+    def test_checkpoint_validates_snapshot_and_isolates_later_live_changes(self):
+        world = self.created()
+        _due(world.runtime.scheduler)
+        world.runtime.process_pending()
+        state = world.state
+        state.metadata["nested"] = [{"value": (1, 2)}]
+        save = self.store.save
+
+        def mutate_after_snapshot(archive):
+            with state.atomic_commit():
+                state.metadata["nested"][0].clear()
+            state.scheduler.advance_by(1)
+            return save(archive)
+
+        expected = state.to_dict()
+        with patch.object(self.store, "save", mutate_after_snapshot):
+            world.checkpoint()
+        self.assertEqual(self.archive_json()["state"], json.loads(json.dumps(expected)))
+        before = self.archive_path().read_bytes()
+        # 日志走复用路径，也必须检查详情的键，不能靠 JSON 编码器转成字符串。
+        decisions = state.exposures.to_dict()
+        decisions["decisions"][0]["detail"][1] = "bad"
+        with patch.object(state.exposures, "to_dict", return_value=decisions):
+            with self.assertRaisesRegex(CheckpointError, "键必须是字符串"):
+                world.checkpoint()
+        self.assertEqual(self.archive_path().read_bytes(), before)
+        for bad in ({1: "bad"}, object(), float("inf")):
+            state.metadata["invalid"] = bad
+            with self.assertRaises(CheckpointError):
+                world.checkpoint()
+            self.assertEqual(self.archive_path().read_bytes(), before)
 
     def test_a_checkpoint_captures_work_committed_before_it(self):
         world = self.created()

@@ -10,6 +10,7 @@
 #   5. 版本 2 存档原样可读，下一次保存写成版本 3。
 #
 # 运行: python -m unittest discover -s tests -p test_archive_segments.py -v
+import copy
 import json
 import os
 import stat
@@ -67,6 +68,22 @@ class SegmentTestCase(WorldTestCase):
 
 # ── 1. 不丢、不重写 ─────────────────────────────────────────────────────
 class SealingTests(SegmentTestCase):
+    def test_restore_does_not_mutate_or_share_event_and_log_payloads(self):
+        self.sealed_world()
+        archive = self.store.load("nightcord")
+        archive.state["metadata"]["nested"] = [{"key": "value"}]
+        original = copy.deepcopy((archive.state, archive.sealed_events))
+        restored = archive.restore_state()
+        self.assertEqual((archive.state, archive.sealed_events), original)
+        expected = restored.to_dict()
+        self.assertEqual(archive.restore_state().to_dict(), expected)
+        for event in (archive.sealed_events[0], archive.state["events"]["events"][0]):
+            event["payload"].clear()
+            event["provenance"]["extra"] = [1]
+        archive.state["exposures"]["decisions"][0]["detail"]["extra"] = [1]
+        archive.state["metadata"]["nested"][0].clear()
+        self.assertEqual(restored.to_dict(), expected)
+
     def test_a_full_day_is_sealed_and_restores_event_for_event(self):
         world = self.sealed_world()
         before = _ids(world.state)
