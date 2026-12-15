@@ -21,6 +21,7 @@
 import ast
 import copy
 import errno
+import gc
 import json
 import os
 import stat
@@ -205,6 +206,62 @@ class WorldTestCase(unittest.TestCase):
 class ArchiveEnvelopeTests(WorldTestCase):
     """信封必须带着身份、版本、修订号和那一刻的世界时钟，而且能原样回来。"""
 
+    def test_failed_stream_releases_snapshot_before_retry(self):
+        world = self.created()
+        before = self.archive_path().read_bytes()
+        revision = world.revision
+        fdopen, save = os.fdopen, self.store.save
+        probes = []
+
+        class Probe(str):
+            pass
+
+        def tracked_save(archive):
+            probe = Probe("snapshot")
+            archive.state["metadata"]["probe"] = probe
+            probes.append(weakref.ref(probe))
+            return save(archive)
+
+        def failing_file(*args, **kwargs):
+            handle = fdopen(*args, **kwargs)
+            write = handle.write
+
+            def fail_in_state(chunk):
+                if chunk == '"metadata"':
+                    raise OSError(errno.ENOSPC, "full")
+                return write(chunk)
+
+            handle.write = fail_in_state
+            return handle
+
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            with patch.object(self.store, "save", tracked_save), patch.object(
+                store_mod.os, "fdopen", failing_file
+            ):
+                with self.assertRaisesRegex(CheckpointError, "full"):
+                    world.checkpoint()
+            self.assertEqual(len(probes), 1)
+            self.assertIsNone(probes[0]())
+            self.assertEqual(self.archive_path().read_bytes(), before)
+            self.assertEqual(self.store.residue("nightcord"), ())
+            world.checkpoint()
+            self.assertEqual(self.store.load("nightcord").revision, revision + 1)
+        finally:
+            if enabled:
+                gc.enable()
+
+    def test_public_save_rejects_cycle_after_capture(self):
+        self.created()
+        before = self.archive_path().read_bytes()
+        archive = WorldArchive.capture("nightcord", _cold_state(), revision=2)
+        archive.state["metadata"]["loop"] = archive.state
+        with self.assertRaisesRegex(StorageError, "Circular reference"):
+            self.store.save(archive)
+        self.assertEqual(self.archive_path().read_bytes(), before)
+        self.assertEqual(self.store.residue("nightcord"), ())
+
     def test_payload_dies_before_replay_and_archive_before_publish(self):
         self.created().close()
         load, parse = self.store.load, SessionState.from_dict
@@ -240,6 +297,42 @@ class ArchiveEnvelopeTests(WorldTestCase):
             patch.object(SessionState, "publish", checked_publish),
         ):
             self.service.restore("nightcord", adapters=_adapters(), start=False)
+
+    def test_owned_decode_adopts_original_containers(self):
+        raw = WorldArchive.capture("nightcord", _cold_state(), revision=1).to_dict()
+        state = raw["state"]
+        events = state["events"]
+        rows = events["events"]
+        # 去掉 owned 或在校验时重建任一层都会破坏对象身份。
+        archive = WorldArchive.from_dict(raw, _owned=True)
+        self.assertIs(archive.state, state)
+        self.assertIs(archive.state["events"], events)
+        self.assertIs(archive.state["events"]["events"], rows)
+
+    def test_restore_borrows_all_five_logs(self):
+        world = self.created()
+        world.runtime.process_due(_due(world.runtime.scheduler))
+        world.checkpoint()
+        archive = self.store.load("nightcord")
+        parse = SessionState.from_dict
+
+        def check(payload):
+            # 未封卷的 v5 档没有拼接或迁移，整体 deepcopy 会换掉段根。
+            for key in ("events", "observations", "exposures", "scheduler", "agency"):
+                with self.subTest(section=key):
+                    self.assertIs(payload[key], archive.state[key])
+            return parse(payload)
+
+        with patch.object(SessionState, "from_dict", check):
+            archive.restore_state()
+
+    def test_checkpoint_skips_public_archive_copy(self):
+        world = self.created()
+        revision = world.revision
+        # 恢复旧写盘路径会调用公开 to_dict 再复制整棵树。
+        with patch.object(WorldArchive, "to_dict", side_effect=AssertionError("archive copy")):
+            world.checkpoint()
+        self.assertEqual(self.store.load("nightcord").revision, revision + 1)
 
     def test_public_constructors_isolate_input_and_normalize_tuples(self):
         raw = WorldArchive.capture("nightcord", _cold_state(), revision=1).to_dict()

@@ -612,7 +612,7 @@ class PersistentWorld:
                 archive = replace(archive, history_synced=False)
             # 先封存已满的整段（分卷先耐久），再写 world.json 让清单生效。
             archive = self._store.seal(archive)
-            result = self._store.save(archive)
+            result = self._store._save_snapshot(archive)
         except ArchiveNotDurable as e:
             # 特殊的一档，而且方向跟下面那档相反：这一版**已经在磁盘上**、
             # 读者现在读到的就是它，只是那次改名扛不扛得住掉电证实不了。
@@ -935,7 +935,7 @@ class PersistentWorld:
             )
             del payload, known_event_types
             archive = self._store.seal(archive)
-            result = self._store.save(archive)
+            result = self._store._save_snapshot(archive)
             self._adopt(
                 archive,
                 fingerprint,

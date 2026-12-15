@@ -41,6 +41,7 @@ import json
 import os
 import stat
 import tempfile
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -170,6 +171,17 @@ class WorldStore(ABC):
 
         返回的信封还没写下去：调用方接着 save() 它，清单才算生效。
         """
+
+    _saving = threading.local()
+
+    def _save_snapshot(self, archive: WorldArchive) -> SaveResult:
+        """只用于生命周期刚经 _plain 校验、仍独占的快照。保留 save 覆写入口。"""
+        previous = getattr(self._saving, "snapshot", None)
+        self._saving.snapshot = archive
+        try:
+            return self.save(archive)
+        finally:
+            self._saving.snapshot = previous
 
     @abstractmethod
     def save(self, archive: WorldArchive) -> SaveResult:
@@ -419,6 +431,9 @@ class FileWorldStore(WorldStore):
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
                 json.dump(
                     archive._envelope(archive.state), handle,
+                    # 中途写失败时编码器闭包的 markers 会留住整份快照。
+                    # 外部 archive 可在构造后被改成有环，仍须检查。
+                    check_circular=getattr(self._saving, "snapshot", None) is not archive,
                     ensure_ascii=False, sort_keys=True, allow_nan=False,
                 )
                 handle.flush()

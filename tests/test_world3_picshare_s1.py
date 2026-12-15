@@ -963,6 +963,18 @@ class PicshareS1AcceptanceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ArchiveError, "孤儿 Picshare 观察"):
                     WorldArchive.from_dict(bad_archive).restore_state()
 
+    def test_no_picshare_skips_forward_grouping(self):
+        state = self._new_world_with_social_baseline()
+        # 反向孤儿检查各读一次。恢复全量正向分组会再遍历两段日志。
+        with (
+            patch.object(state.exposures, "decisions", wraps=state.exposures.decisions) as decisions,
+            patch.object(state.observations, "observations",
+                         wraps=state.observations.observations) as observations,
+        ):
+            verify_world2_history(state)
+        decisions.assert_called_once_with()
+        observations.assert_called_once_with()
+
     def test_forged_picshare_type_without_picshare_events_still_checked(self):
         state = self._new_world_with_social_baseline()
         for source, error in (("missing", "孤儿 Picshare"), ("w3:social:1", "类型.*不一致")):
