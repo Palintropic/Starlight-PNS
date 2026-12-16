@@ -1648,6 +1648,186 @@ class SiwcReviewRound3Tests(unittest.TestCase):
             refresh_profile(self.settings_dir, http_post=post_while_deleted, now=now)
         self.assertIsNone(load_profile(self.settings_dir))
 
+    def test_refresh_short_ttl_triggers_cooldown_backoff_and_prevents_post_storm(self) -> None:
+        """Kanade round-3 P2 #1: repeated calls after a short-TTL rejection must fail fast
+        during cooldown instead of storming the upstream token endpoint."""
+        from unittest.mock import patch
+        from pns.logic import openai_responses
+        from pns.runtime import siwc_profile as sp
+
+        # 1) Public complete_text() -> SiwcSecret.reveal() -> refresh_profile() storm probe:
+        # 8 consecutive calls while upstream returns expires_in=1 must send ONLY 1 token POST
+        # and 0 inference requests.
+        expired_real = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_storm_old",
+                refresh_token="rt_storm_1",
+                expires_at=expired_real,
+            ),
+            host_id=self.host_id,
+        )
+        post_calls = []
+        inference_calls = []
+
+        import io
+        import urllib.parse
+
+        class _FakeStormResp:
+            status = 200
+
+            def __init__(self, body: bytes):
+                self._buf = io.BytesIO(body)
+
+            def read(self, amt: int = -1) -> bytes:
+                return self._buf.read(amt)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            parsed_form = dict(urllib.parse.parse_qsl(req.data.decode("utf-8")))
+            post_calls.append(parsed_form["refresh_token"])
+            body = json.dumps(
+                {"access_token": "at_storm_short", "refresh_token": "rt_storm_2", "expires_in": 1}
+            ).encode("utf-8")
+            return _FakeStormResp(body)
+
+        class _CountingClient:
+            class _Responses:
+                def create(self, **kw):
+                    inference_calls.append(kw)
+                    return iter([])
+
+            responses = _Responses()
+
+        handle = openai_responses._SiwcClientHandle("at_storm_old", factory=lambda tok, base_url=None: _CountingClient())
+        secret = SiwcSecret(self.settings_dir)
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            for _ in range(8):
+                with self.assertRaises(SiwcRefreshError):
+                    openai_responses.complete_text(
+                        handle,
+                        model="gpt-5.6-luna",
+                        instructions="sys",
+                        input_items=[{"role": "user", "content": "hi"}],
+                        secret=secret,
+                    )
+
+        self.assertEqual(post_calls, ["rt_storm_1"])
+        self.assertEqual(inference_calls, [])
+        self.assertEqual(load_profile(self.settings_dir).refresh_token.reveal(), "rt_storm_2")
+
+        # 2) Exponential backoff with explicit timestamps and recovery once cooldown elapses.
+        t0 = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+        expired_t0 = (t0 - timedelta(minutes=10)).isoformat()
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_exp_old",
+                refresh_token="rt_b1",
+                expires_at=expired_t0,
+            ),
+            host_id=self.host_id,
+        )
+        seq = []
+
+        def backoff_post(url, form):
+            rt = form["refresh_token"]
+            seq.append(rt)
+            if rt == "rt_b1":
+                return 200, {"access_token": "at_s1", "refresh_token": "rt_b2", "expires_in": 1}
+            if rt == "rt_b2":
+                return 200, {"access_token": "at_s2", "refresh_token": "rt_b3", "expires_in": 1}
+            if rt == "rt_b3":
+                return 200, {"access_token": "at_ok", "refresh_token": "rt_b4", "expires_in": 3600}
+            return 400, {"error": "invalid_grant"}
+
+        # t0: 1st POST fails with short TTL -> base cooldown (15s).
+        with self.assertRaises(SiwcRefreshError):
+            refresh_profile(self.settings_dir, http_post=backoff_post, now=t0)
+        self.assertEqual(seq, ["rt_b1"])
+
+        # t0 + 14s: still inside 1st cooldown -> NO POST.
+        with self.assertRaises(SiwcRefreshError) as cd1:
+            refresh_profile(self.settings_dir, http_post=backoff_post, now=t0 + timedelta(seconds=14))
+        self.assertIn("冷却", str(cd1.exception))
+        self.assertEqual(seq, ["rt_b1"])
+
+        # t0 + 15s: 1st cooldown elapsed -> 2nd POST submits rt_b2 -> fails again -> 30s cooldown.
+        with self.assertRaises(SiwcRefreshError):
+            refresh_profile(
+                self.settings_dir,
+                http_post=backoff_post,
+                now=t0 + timedelta(seconds=sp.REFRESH_BACKOFF_BASE_SECONDS),
+            )
+        self.assertEqual(seq, ["rt_b1", "rt_b2"])
+
+        # t0 + 44s: still inside 2nd doubled cooldown (15 + 30 = 45s) -> NO POST.
+        with self.assertRaises(SiwcRefreshError) as cd2:
+            refresh_profile(
+                self.settings_dir,
+                http_post=backoff_post,
+                now=t0 + timedelta(seconds=sp.REFRESH_BACKOFF_BASE_SECONDS * 3 - 1),
+            )
+        self.assertIn("冷却", str(cd2.exception))
+        self.assertEqual(seq, ["rt_b1", "rt_b2"])
+
+        # t0 + 45s: 2nd cooldown elapsed -> 3rd POST submits rt_b3 -> recovers!
+        recovered = refresh_profile(
+            self.settings_dir,
+            http_post=backoff_post,
+            now=t0 + timedelta(seconds=sp.REFRESH_BACKOFF_BASE_SECONDS * 3),
+        )
+        self.assertEqual(seq, ["rt_b1", "rt_b2", "rt_b3"])
+        self.assertEqual(recovered.access_token.reveal(), "at_ok")
+        self.assertEqual(recovered.refresh_token.reveal(), "rt_b4")
+
+        # 3) Out-of-process profile replacement (new saved_at) bypasses stale cooldown immediately.
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_oop_old",
+                refresh_token="rt_oop_1",
+                expires_at=expired_t0,
+            ),
+            host_id=self.host_id,
+        )
+        with self.assertRaises(SiwcRefreshError):
+            refresh_profile(
+                self.settings_dir,
+                http_post=lambda url, form: (200, {"access_token": "at_short", "expires_in": 1}),
+                now=t0,
+            )
+        # Simulate another process rewriting siwc_profiles.json directly on disk with new saved_at.
+        path = self.settings_dir / SIWC_PROFILES_FILE
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["profiles"]["default"]["saved_at"] = (t0 + timedelta(seconds=1)).isoformat()
+        raw["profiles"]["default"]["refresh_token"] = "rt_oop_relogin"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+
+        oop_redeemed = []
+
+        def post_after_relogin(url, form):
+            oop_redeemed.append(form["refresh_token"])
+            return 200, {"access_token": "at_oop_ok", "refresh_token": "rt_oop_2", "expires_in": 3600}
+
+        refreshed = refresh_profile(
+            self.settings_dir,
+            http_post=post_after_relogin,
+            now=t0 + timedelta(seconds=2),
+        )
+        self.assertEqual(oop_redeemed, ["rt_oop_relogin"])
+        self.assertEqual(refreshed.access_token.reveal(), "at_oop_ok")
+
+
 
 
 
