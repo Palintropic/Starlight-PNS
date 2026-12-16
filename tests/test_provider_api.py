@@ -1358,6 +1358,70 @@ class SiwcCardStatusTest(ProviderApiTestBase):
         self.assert_unchanged(tampered, before_snapshot)
         self.assertEqual(self.boundary.active().models.generation.card, card_a)
 
+    def test_publish_validation_binds_to_candidate_profile_version(self):
+        """Kanade round-2 #2 (P2-1 remaining window): healthy profile A on disk must NOT vouch
+        for a candidate built from a different/broken profile B."""
+        from datetime import datetime, timedelta, timezone
+        from pns.runtime.provider_settings import SIWC_CARD
+        from pns.runtime import siwc_profile as sp
+
+        backup = self.add(_card(name="Backup"))
+        self._connect_siwc()
+        self._rewrite_profile(model="model-A", subject="sub_A", email="airi@example.com")
+        self.activate(SIWC_CARD)
+        self.assertEqual(self.boundary.active().models.generation.model, "model-A")
+
+        expired = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        cases = (
+            (
+                "candidate_B_unscoped_swapped_back_to_healthy_A",
+                {
+                    "model": "model-B",
+                    "subject": "sub_B",
+                    "email": "beta@example.com",
+                    "scopes": ["openid", "profile"],
+                },
+            ),
+            (
+                "candidate_B_expired_swapped_back_to_healthy_A",
+                {
+                    "model": "model-B",
+                    "subject": "sub_B",
+                    "email": "beta@example.com",
+                    "scopes": list(sp.SIWC_DEFAULT_SCOPES),
+                    "expires_at": expired,
+                },
+            ),
+        )
+
+        real_load_model_settings = content_registry.load_model_settings
+        for label, candidate_b in cases:
+            with self.subTest(case=label):
+                self._connect_siwc_fresh()
+                self._rewrite_profile(model="model-A", subject="sub_A", email="airi@example.com")
+                healthy_a_bytes = (self.dir / "siwc_profiles.json").read_bytes()
+                before_bytes = self.file.read_bytes()
+                before_snapshot = self.boundary.active()
+
+                def build_from_b_then_restore_a(*args, **kwargs):
+                    # Candidate is built while disk holds B; right before validate_for_publish
+                    # runs, disk is swapped back to healthy A.
+                    self._rewrite_profile(**candidate_b)
+                    result = real_load_model_settings(*args, **kwargs)
+                    (self.dir / "siwc_profiles.json").write_bytes(healthy_a_bytes)
+                    return result
+
+                with patch.object(
+                    content_registry, "load_model_settings", side_effect=build_from_b_then_restore_a
+                ):
+                    resp = self.client.put(f"{CARDS}/{backup}", json=_card(name=f"Swap-{label}", token=""))
+
+                self.assertEqual(resp.status_code, 400, (label, resp.text))
+                self.assert_unchanged(before_bytes, before_snapshot)
+                self.assertEqual(self.boundary.active().models.generation.model, "model-A")
+                self.assertTrue(self.boundary.active().models.siwc_card["scopes_ok"])
+
+
 
 
 

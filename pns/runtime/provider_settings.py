@@ -1055,7 +1055,11 @@ def validate_for_publish(settings: "ModelSettings", catalog: AccountCatalog, env
 
     env 卡片的 key 按这份环境判断，不靠 EnvSecret 懒读进程环境 —— 构建时 .env
     还没落进进程环境，懒读看到的是旧值，会替一份新的、缺 key 的候选作证明。
+
+    SIWC 线路同理：必须校验候选自身捕获的 `siwc_card` 投影，并核对用于证明的
+    磁盘凭据与候选的模型及账户身份一致，防止另一版本的健康凭据替坏候选作证明。
     """
+    from pns.runtime import siwc_profile
     from pns.runtime.siwc_profile import SiwcAuthError, SiwcRefreshError, SiwcSecret
 
     validate_document_urls(settings.document)
@@ -1066,12 +1070,57 @@ def validate_for_publish(settings: "ModelSettings", catalog: AccountCatalog, env
                 label = "生成线路" if line.name == LINE_GENERATION else "判分线路"
                 raise ProviderSettingsError(f"{label} 没有可用的 token")
         elif isinstance(line.token, SiwcSecret):
-            validate_line(line, catalog)
-            try:
-                revealed = line.token.reveal()
-            except (SiwcAuthError, SiwcRefreshError) as e:
-                raise ProviderSettingsError(str(e)) from None
-            if not revealed:
+            validate_line(line, catalog, require_token=False)
+            card = settings.siwc_card
+            if not (card.get("connected") and card.get("available") and card.get("scopes_ok")):
+                raise ProviderSettingsError(
+                    "ChatGPT 套餐未连接、缺少直接调用权限或已过期，请先运行 python scripts/siwc_connect.py"
+                )
+            expected_model = card.get("model")
+            expected_subject_fp = card.get("subject_fingerprint")
+            live_profile = siwc_profile.load_profile(
+                line.token.settings_dir, profile_id=line.token.profile_id
+            )
+            if live_profile is None or not live_profile.can_infer():
+                raise ProviderSettingsError(
+                    "ChatGPT 套餐未连接、缺少直接调用权限或已过期，请先运行 python scripts/siwc_connect.py"
+                )
+            if (
+                live_profile.model != expected_model
+                or live_profile.subject_fingerprint != expected_subject_fp
+            ):
+                raise ProviderSettingsError(
+                    "ChatGPT 套餐凭据在发布校验期间发生变化，请重试"
+                )
+            if live_profile.needs_refresh():
+                try:
+                    if line.token._refresher is not None:
+                        live_profile = line.token._refresher(
+                            line.token.settings_dir, line.token.profile_id, False
+                        )
+                    else:
+                        live_profile = siwc_profile.refresh_profile(
+                            line.token.settings_dir,
+                            profile_id=line.token.profile_id,
+                            force=False,
+                        )
+                except (SiwcAuthError, SiwcRefreshError) as e:
+                    raise ProviderSettingsError(str(e)) from None
+                if (
+                    not live_profile.has_direct_scope
+                    or not live_profile.access_token.reveal()
+                ):
+                    raise ProviderSettingsError(
+                        "ChatGPT 套餐未连接、缺少直接调用权限或已过期，请先运行 python scripts/siwc_connect.py"
+                    )
+                if (
+                    live_profile.model != expected_model
+                    or live_profile.subject_fingerprint != expected_subject_fp
+                ):
+                    raise ProviderSettingsError(
+                        "ChatGPT 套餐凭据在发布校验期间发生变化，请重试"
+                    )
+            elif not live_profile.access_token.reveal():
                 raise ProviderSettingsError(
                     "ChatGPT 套餐未连接、缺少直接调用权限或已过期，请先运行 python scripts/siwc_connect.py"
                 )
