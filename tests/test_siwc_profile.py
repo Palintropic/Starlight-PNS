@@ -1349,6 +1349,68 @@ class SiwcReviewRound3Tests(unittest.TestCase):
         after_bad_sub = load_profile(self.settings_dir)
         self.assertEqual(after_bad_sub.refresh_token.reveal(), "rt_sec_old")
 
+    def test_oauth_http_helpers_catch_huge_int_non_utf8_recursion_and_oversized_bodies(self) -> None:
+        """Kanade P2-4: huge integers, non-UTF-8 JWKS, deep JSON RecursionError, and oversized
+        bodies must translate to fixed domain errors rather than leaking raw exceptions."""
+        import io
+        from unittest.mock import patch
+
+        from pns.runtime import siwc_profile as sp
+
+        class _FakeResp:
+            def __init__(self, body: bytes, status: int = 200):
+                self._buf = io.BytesIO(body)
+                self.status = status
+
+            def read(self, amt: int = -1) -> bytes:
+                return self._buf.read(amt)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        huge_int_body = b'{"expires_in":' + (b"9" * 5000) + b"}"
+        with patch("urllib.request.urlopen", return_value=_FakeResp(huge_int_body)):
+            status, parsed = sp.default_http_post_form(sp.SIWC_TOKEN_URL, {"grant_type": "refresh_token"})
+        self.assertEqual((status, parsed), (200, {}))
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp(b"{}")):
+            with patch.object(sp.json, "loads", side_effect=RecursionError("deep")):
+                status, parsed = sp.default_http_post_form(sp.SIWC_TOKEN_URL, {"grant_type": "refresh_token"})
+        self.assertEqual((status, parsed), (200, {}))
+
+        oversized = b" " * (sp.MAX_OAUTH_RESPONSE_BYTES + 16)
+        with patch("urllib.request.urlopen", return_value=_FakeResp(oversized)):
+            with self.assertRaises(SiwcRefreshError) as ctx:
+                sp.default_http_post_form(sp.SIWC_TOKEN_URL, {"grant_type": "refresh_token"})
+        self.assertEqual(str(ctx.exception), "OpenAI 授权服务器响应过大")
+
+        # JWKS: non-UTF-8 bytes, huge int, RecursionError, oversized body.
+        with patch("urllib.request.urlopen", return_value=_FakeResp(b"\xff\xfe")):
+            with self.assertRaises(SiwcAuthError) as ctx:
+                sp.default_fetch_jwks()
+        self.assertEqual(str(ctx.exception), "OpenAI JWKS 响应不是合法 JSON")
+
+        huge_jwks = b'{"keys":[],"x":' + (b"9" * 5000) + b"}"
+        with patch("urllib.request.urlopen", return_value=_FakeResp(huge_jwks)):
+            with self.assertRaises(SiwcAuthError) as ctx:
+                sp.default_fetch_jwks()
+        self.assertEqual(str(ctx.exception), "OpenAI JWKS 响应不是合法 JSON")
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp(b"{}")):
+            with patch.object(sp.json, "loads", side_effect=RecursionError("deep")):
+                with self.assertRaises(SiwcAuthError) as ctx:
+                    sp.default_fetch_jwks()
+        self.assertEqual(str(ctx.exception), "OpenAI JWKS 响应不是合法 JSON")
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp(oversized)):
+            with self.assertRaises(SiwcAuthError) as ctx:
+                sp.default_fetch_jwks()
+        self.assertEqual(str(ctx.exception), "OpenAI JWKS 响应过大")
+
+
 
 
 if __name__ == "__main__":

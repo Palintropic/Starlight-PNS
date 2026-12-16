@@ -54,6 +54,7 @@ SIWC_DEFAULT_MODEL = "gpt-5.6-luna"
 
 REFRESH_SKEW_SECONDS = 60
 ID_TOKEN_CLOCK_SKEW_SECONDS = 60
+MAX_OAUTH_RESPONSE_BYTES = 1024 * 1024
 
 # ASN.1 DER DigestInfo prefix for SHA-256 (RFC 8017 §9.2)
 _SHA256_DIGEST_INFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
@@ -819,6 +820,17 @@ def public_projection(
 # ── HTTP Helpers & Token Refresh ─────────────────────────────────────────
 
 
+class _ResponseTooLarge(Exception):
+    """Internal signal that an OAuth/JWKS HTTP body exceeded MAX_OAUTH_RESPONSE_BYTES."""
+
+
+def _read_bounded_bytes(stream: Any, max_bytes: int = MAX_OAUTH_RESPONSE_BYTES) -> bytes:
+    data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise _ResponseTooLarge()
+    return bytes(data)
+
+
 def default_http_post_form(url: str, form: Mapping[str, str], timeout: float = 20.0) -> Tuple[int, Dict[str, Any]]:
     body = urllib.parse.urlencode(form).encode("utf-8")
     req = urllib.request.Request(
@@ -833,18 +845,22 @@ def default_http_post_form(url: str, form: Mapping[str, str], timeout: float = 2
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = resp.status
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw = _read_bounded_bytes(resp).decode("utf-8", errors="replace")
+    except _ResponseTooLarge:
+        raise SiwcRefreshError("OpenAI 授权服务器响应过大") from None
     except urllib.error.HTTPError as e:
         status = e.code
         try:
-            raw = e.read().decode("utf-8", errors="replace") if e.fp is not None else ""
-        except (OSError, http.client.HTTPException):
+            raw = _read_bounded_bytes(e).decode("utf-8", errors="replace") if e.fp is not None else ""
+        except (_ResponseTooLarge, OSError, http.client.HTTPException):
             raw = ""
     except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         raise SiwcRefreshError("无法连接到 OpenAI 授权服务器") from e
     try:
         parsed = json.loads(raw) if raw else {}
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # ValueError covers JSONDecodeError and integer literals past int_max_str_digits;
+        # RecursionError covers pathologically deep JSON.
         parsed = {}
     return status, parsed if isinstance(parsed, dict) else {}
 
@@ -853,12 +869,16 @@ def default_fetch_jwks(url: str = SIWC_JWKS_URL, timeout: float = 15.0) -> Dict[
     req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
+            raw_bytes = _read_bounded_bytes(resp)
+    except _ResponseTooLarge:
+        raise SiwcAuthError("OpenAI JWKS 响应过大") from None
     except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         raise SiwcAuthError("无法获取 OpenAI JWKS 公钥") from e
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (ValueError, RecursionError):
+        # ValueError covers UnicodeDecodeError, JSONDecodeError, and huge integer literals;
+        # RecursionError covers pathologically deep JSON.
         raise SiwcAuthError("OpenAI JWKS 响应不是合法 JSON") from None
     if not isinstance(data, dict) or not isinstance(data.get("keys"), list):
         raise SiwcAuthError("OpenAI JWKS 响应格式不合法")
