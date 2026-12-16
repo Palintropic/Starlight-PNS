@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from pns.runtime import settings_files
-from pns.runtime.provider_settings import PROVIDER_FILE, ProviderSettingsError, validate_settings
+from pns.runtime.provider_settings import PROVIDER_FILE
 from pns.runtime.reload import ConfigBoundary, ProviderTransaction, ReloadResult
 from pns.runtime.settings_files import NotPublished, PublishedNotDurable, SettingsWriteError
 
@@ -269,16 +269,13 @@ def resolve(boundary: ConfigBoundary, settings_dir: Path, keep: str, *, reason: 
         except SettingsWriteError:
             return SaveOutcome(OUTCOME_QUARANTINED)
         try:
-            result = tx.swap(reason)
+            # 恢复候选走与显式 PUT /active 一致的发布校验（validate_for_publish），
+            # 确认两条生效线路按这份环境真实可用（含 SIWC 过期时的实际刷新），
+            # 不通过就保持隔离、不切换快照也不清事务。
+            result = tx.swap(reason, publish_check=True)
         except Exception:
             return SaveOutcome(OUTCOME_QUARANTINED)
         if result.status != "ok":
-            return SaveOutcome(OUTCOME_QUARANTINED, result)
-        active = boundary.active()
-        try:
-            validate_settings(active.models, active.accounts)
-        except ProviderSettingsError:
-            # 选中的这一份线路不可用：事务记录留着、继续隔离，等操作员换个选择或补 .env。
             return SaveOutcome(OUTCOME_QUARANTINED, result)
         try:
             files.clear_record()

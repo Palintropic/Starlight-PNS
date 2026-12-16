@@ -416,6 +416,88 @@ class ResolveTests(TxnTestBase):
             self.resolve(provider_txn.KEEP_CURRENT)
         self.assertTrue(self.supervisor.accepting)
 
+    def test_resolve_validates_siwc_refresh_before_clearing_quarantine(self):
+        """Kanade P2-2: resolve must run publish_check so an expired SIWC with a revoked
+        refresh token cannot be declared recovered."""
+        from datetime import datetime, timedelta, timezone
+        from pns.runtime.provider_settings import SIWC_CARD, Secret
+        from pns.runtime import siwc_profile as sp
+
+        siwc_doc = _bytes({
+            "version": 2,
+            "cards": {},
+            "active": {"generation": SIWC_CARD, "judge": {"follow": "generation"}},
+            "updated_at": "2026-12-16T00:00:00+00:00",
+            "updated_by": "test",
+        })
+        self.fresh(A)
+        # Leave a pending .txn where current=siwc_doc and previous=A.
+        with self.assertRaises(_Crash), _Faults(2, "crash_after").active():
+            provider_txn.save(self.boundary, self.dir, siwc_doc, reason="测试切到 SIWC")
+        self.assertTrue(self.txn.exists())
+        self.boundary = ConfigBoundary(SessionSupervisor(), stop_timeout=1.0)
+        self.supervisor = self.boundary.supervisor
+
+        host_id = sp.ensure_host_id(self.dir)
+        expired = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        expired_prof = sp.SiwcProfile(
+            profile_id=sp.DEFAULT_PROFILE_ID,
+            email="ena@example.com",
+            issuer=sp.SIWC_ISSUER,
+            subject="sub_txn_1",
+            client_id="oaiapp_txn_1",
+            ext_agent_host_id=host_id,
+            id_token=Secret("id_tok"),
+            access_token=Secret("at_expired_txn"),
+            refresh_token=Secret("rt_revoked_txn"),
+            token_type="Bearer",
+            expires_at=expired,
+            scopes=sp.SIWC_DEFAULT_SCOPES,
+            model=sp.SIWC_DEFAULT_MODEL,
+            saved_at="2026-12-09T00:00:00+00:00",
+        )
+        sp.save_profile(self.dir, expired_prof, host_id=host_id)
+
+        refresh_calls = []
+
+        def fail_refresh(*args, **kwargs):
+            refresh_calls.append(args)
+            raise sp.SiwcRefreshError("refresh token revoked")
+
+        # 1) Expired SIWC whose refresh fails MUST stay quarantined and keep .txn.
+        with patch.object(sp, "refresh_profile", side_effect=fail_refresh):
+            outcome = self.resolve(provider_txn.KEEP_CURRENT)
+        self.assertEqual(outcome.status, OUTCOME_QUARANTINED)
+        self.assertTrue(refresh_calls, "resolve must actually attempt SIWC refresh")
+        self.assertTrue(self.txn.exists())
+        self.assertTrue(self.boundary.quarantined)
+        self.assertFalse(self.supervisor.accepting)
+
+        # 2) Once refresh succeeds, KEEP_CURRENT resolves cleanly.
+        fresh_prof = sp.SiwcProfile(
+            profile_id=sp.DEFAULT_PROFILE_ID,
+            email="ena@example.com",
+            issuer=sp.SIWC_ISSUER,
+            subject="sub_txn_1",
+            client_id="oaiapp_txn_1",
+            ext_agent_host_id=host_id,
+            id_token=Secret("id_tok"),
+            access_token=Secret("at_refreshed_txn"),
+            refresh_token=Secret("rt_refreshed_txn"),
+            token_type="Bearer",
+            expires_at="2099-01-01T00:00:00+00:00",
+            scopes=sp.SIWC_DEFAULT_SCOPES,
+            model=sp.SIWC_DEFAULT_MODEL,
+            saved_at="2026-12-16T00:00:00+00:00",
+        )
+        with patch.object(sp, "refresh_profile", return_value=fresh_prof):
+            outcome_ok = self.resolve(provider_txn.KEEP_CURRENT)
+        self.assertEqual(outcome_ok.status, OUTCOME_OK, outcome_ok)
+        self.assertFalse(self.txn.exists())
+        self.assertFalse(self.boundary.quarantined)
+        self.assertTrue(self.supervisor.accepting)
+
+
 
 class StartupAndScriptTests(TxnTestBase):
     def leave_a_transaction(self):
