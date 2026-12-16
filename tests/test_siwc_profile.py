@@ -1193,6 +1193,163 @@ class SiwcReviewRound3Tests(unittest.TestCase):
                 )
                 self.assertEqual(exchanged.expires_at, expected_exp)
 
+    def test_refresh_preserves_rotated_refresh_token_when_jwks_fails_without_enabling_unverified_tokens(self) -> None:
+        """Kanade P2-3: if refresh rotates refresh_token and JWKS fetch fails, persist the rotated
+        refresh_token while keeping the profile expired/unverified so the next attempt recovers."""
+        now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+        expired = (now - timedelta(minutes=10)).isoformat()
+        jwks = _make_jwks()
+        id_tok_ok = _sign_rs256_jwt(
+            {
+                "iss": SIWC_ISSUER,
+                "aud": "oaiapp_test123",
+                "sub": "user_sub_1",
+                "email": "airi@example.com",
+                "exp": int((now + timedelta(hours=1)).timestamp()),
+            }
+        )
+
+        # Case 1: expired profile -> token rotation succeeds -> JWKS fetch fails transiently.
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_old",
+                refresh_token="rt_old",
+                expires_at=expired,
+            ),
+            host_id=self.host_id,
+        )
+        redeemed = []
+
+        def post_step1(url, form):
+            redeemed.append(form["refresh_token"])
+            return (
+                200,
+                {
+                    "access_token": "at_unverified_1",
+                    "refresh_token": "rt_rotated_1",
+                    "id_token": id_tok_ok,
+                    "expires_in": 3600,
+                },
+            )
+
+        with self.assertRaises(SiwcAuthError):
+            refresh_profile(
+                self.settings_dir,
+                http_post=post_step1,
+                jwks_fetcher=lambda: (_ for _ in ()).throw(SiwcAuthError("无法获取 OpenAI JWKS 公钥")),
+                now=now,
+            )
+        self.assertEqual(redeemed, ["rt_old"])
+
+        mid = load_profile(self.settings_dir)
+        self.assertIsNotNone(mid)
+        self.assertEqual(mid.refresh_token.reveal(), "rt_rotated_1")
+        self.assertEqual(mid.access_token.reveal(), "at_old")
+        self.assertEqual(mid.id_token.reveal(), "id_tok_placeholder")
+        self.assertTrue(mid.is_expired(now=now))
+        self.assertTrue(mid.needs_refresh(now=now))
+
+        # Second attempt (JWKS recovered) redeems rt_rotated_1 and recovers fully.
+        def post_step2(url, form):
+            redeemed.append(form["refresh_token"])
+            return (
+                200,
+                {
+                    "access_token": "at_verified_2",
+                    "refresh_token": "rt_rotated_2",
+                    "id_token": id_tok_ok,
+                    "expires_in": 3600,
+                },
+            )
+
+        recovered = refresh_profile(
+            self.settings_dir,
+            http_post=post_step2,
+            jwks_fetcher=lambda: jwks,
+            now=now,
+        )
+        self.assertEqual(redeemed, ["rt_old", "rt_rotated_1"])
+        self.assertEqual(recovered.access_token.reveal(), "at_verified_2")
+        self.assertEqual(recovered.refresh_token.reveal(), "rt_rotated_2")
+        self.assertEqual(recovered.id_token.reveal(), id_tok_ok)
+        self.assertFalse(recovered.is_expired(now=now))
+
+        # Case 2: force=True on an unexpired profile -> JWKS fails -> rotated RT saved AND
+        # expires_at clamped <= now so the unverified/stale access_token cannot be reused.
+        future = (now + timedelta(minutes=30)).isoformat()
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_force_old",
+                refresh_token="rt_force_old",
+                expires_at=future,
+            ),
+            host_id=self.host_id,
+        )
+        with self.assertRaises(SiwcAuthError):
+            refresh_profile(
+                self.settings_dir,
+                force=True,
+                http_post=lambda url, form: (
+                    200,
+                    {
+                        "access_token": "at_force_unverified",
+                        "refresh_token": "rt_force_rotated",
+                        "id_token": id_tok_ok,
+                        "expires_in": 3600,
+                    },
+                ),
+                jwks_fetcher=lambda: (_ for _ in ()).throw(SiwcAuthError("无法获取 OpenAI JWKS 公钥")),
+                now=now,
+            )
+        mid_force = load_profile(self.settings_dir)
+        self.assertEqual(mid_force.refresh_token.reveal(), "rt_force_rotated")
+        self.assertEqual(mid_force.access_token.reveal(), "at_force_old")
+        self.assertTrue(mid_force.is_expired(now=now))
+        self.assertTrue(mid_force.needs_refresh(now=now))
+
+        # Case 3: JWKS succeeds, ID token fails sub verification -> do NOT persist rotated RT.
+        id_tok_wrong_sub = _sign_rs256_jwt(
+            {
+                "iss": SIWC_ISSUER,
+                "aud": "oaiapp_test123",
+                "sub": "user_sub_DIFFERENT",
+                "email": "other@example.com",
+                "exp": int((now + timedelta(hours=1)).timestamp()),
+            }
+        )
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_sec_old",
+                refresh_token="rt_sec_old",
+                expires_at=expired,
+            ),
+            host_id=self.host_id,
+        )
+        with self.assertRaises(SiwcRefreshError):
+            refresh_profile(
+                self.settings_dir,
+                http_post=lambda url, form: (
+                    200,
+                    {
+                        "access_token": "at_sec_new",
+                        "refresh_token": "rt_sec_rotated_evil",
+                        "id_token": id_tok_wrong_sub,
+                        "expires_in": 3600,
+                    },
+                ),
+                jwks_fetcher=lambda: jwks,
+                now=now,
+            )
+        after_bad_sub = load_profile(self.settings_dir)
+        self.assertEqual(after_bad_sub.refresh_token.reveal(), "rt_sec_old")
+
+
 
 if __name__ == "__main__":
     unittest.main()

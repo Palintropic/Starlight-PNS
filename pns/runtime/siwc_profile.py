@@ -960,11 +960,48 @@ def refresh_profile(
             else current.refresh_token
         )
 
+        def _check_commit_preconditions() -> None:
+            # The locks above are still held, so no other writer can have touched the file since
+            # `doc` was read. These checks guard same-process logout (epoch) and a file removed
+            # or replaced by a writer that does not take the lock.
+            if _logout_epoch(settings_dir) != epoch_before:
+                raise SiwcRefreshError("刷新期间凭据已登出，放弃写入")
+            live_doc = read_profiles(settings_dir)
+            if live_doc is None or profile_id not in live_doc.profiles:
+                raise SiwcRefreshError("刷新期间凭据已被删除，放弃写入")
+            if live_doc.profiles[profile_id].subject != current.subject:
+                raise SiwcRefreshError("刷新期间本地账户已变更，放弃写入")
+
         new_id_token = payload.get("id_token")
         id_secret = current.id_token
         email = current.email
         if isinstance(new_id_token, str) and new_id_token:
-            jwks = jwks_fetcher()
+            try:
+                jwks = jwks_fetcher()
+            except Exception:
+                # Upstream has already redeemed `refresh_tok` and may have invalidated it.
+                # If a rotated refresh_token was returned, durably preserve ONLY that rotated
+                # refresh_token while keeping the profile expired/unverified so the next
+                # refresh attempt can recover once JWKS is reachable again. Never persist the
+                # unverified access_token, id_token, email, or scopes.
+                if isinstance(new_refresh, str) and new_refresh and new_refresh != refresh_tok:
+                    try:
+                        _check_commit_preconditions()
+                        preserved_expires_at = (
+                            current.expires_at
+                            if current.is_expired(now=ts_now)
+                            else _format_utc(ts_now)
+                        )
+                        preserved = replace(
+                            current,
+                            refresh_token=refresh_secret,
+                            expires_at=preserved_expires_at,
+                            saved_at=_format_utc(ts_now),
+                        )
+                        save_profile(settings_dir, preserved, host_id=doc.host_id)
+                    except Exception:
+                        pass
+                raise
             claims = verify_id_token(
                 new_id_token,
                 expected_issuer=current.issuer,
@@ -984,16 +1021,7 @@ def refresh_profile(
             new_token_type if isinstance(new_token_type, str) and new_token_type else current.token_type
         )
 
-        # The locks above are still held, so no other writer can have touched the file since
-        # `doc` was read. These checks guard same-process logout (epoch) and a file removed
-        # or replaced by a writer that does not take the lock.
-        if _logout_epoch(settings_dir) != epoch_before:
-            raise SiwcRefreshError("刷新期间凭据已登出，放弃写入")
-        live_doc = read_profiles(settings_dir)
-        if live_doc is None or profile_id not in live_doc.profiles:
-            raise SiwcRefreshError("刷新期间凭据已被删除，放弃写入")
-        if live_doc.profiles[profile_id].subject != current.subject:
-            raise SiwcRefreshError("刷新期间本地账户已变更，放弃写入")
+        _check_commit_preconditions()
 
         updated = replace(
             current,
