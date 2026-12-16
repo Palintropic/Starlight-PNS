@@ -1156,20 +1156,17 @@ class SiwcReviewRound3Tests(unittest.TestCase):
             }
         )
 
-        from pns.runtime.siwc_profile import MAX_EXPIRES_IN_SECONDS, MIN_EXPIRES_IN_SECONDS
+        from pns.runtime.siwc_profile import MAX_EXPIRES_IN_SECONDS
 
         cases = (
             (True, expected_exp),
             (False, expected_exp),
-            (0, expected_exp),
-            (-10, expected_exp),
             ("3600", expected_exp),
             (None, expected_exp),
             (float("inf"), expected_exp),
             (float("-inf"), expected_exp),
             (float("nan"), expected_exp),
             (10**400, expected_exp),
-            (1, (now + timedelta(seconds=MIN_EXPIRES_IN_SECONDS)).isoformat()),
             (1e20, (now + timedelta(seconds=MAX_EXPIRES_IN_SECONDS)).isoformat()),
         )
         for bad_expires_in, want_exp in cases:
@@ -1208,6 +1205,53 @@ class SiwcReviewRound3Tests(unittest.TestCase):
                     now=now,
                 )
                 self.assertEqual(exchanged.expires_at, want_exp)
+
+        # Abnormally short or non-positive finite numeric expires_in MUST be rejected rather
+        # than extended past the token's real lifetime.
+        for short_val in (-10, 0, 1, 30, 60):
+            with self.subTest(short_expires_in=short_val):
+                save_profile(
+                    self.settings_dir,
+                    _sample_profile(
+                        host_id=self.host_id,
+                        access_token="at_before_short_ttl",
+                        expires_at=expired,
+                    ),
+                    host_id=self.host_id,
+                )
+                with self.assertRaises(SiwcRefreshError) as refresh_ctx:
+                    refresh_profile(
+                        self.settings_dir,
+                        http_post=lambda url, form, val=short_val: (
+                            200,
+                            {"access_token": "at_short_exp", "expires_in": val},
+                        ),
+                        now=now,
+                    )
+                self.assertEqual(str(refresh_ctx.exception), "令牌响应的 expires_in 过短，已拒绝")
+                # Rejected short TTL must not overwrite the stored profile.
+                self.assertEqual(load_profile(self.settings_dir).access_token.reveal(), "at_before_short_ttl")
+
+                with self.assertRaises(SiwcAuthError) as exchange_ctx:
+                    siwc_connect.exchange_code_for_profile(
+                        code="code_exp",
+                        issued_client_id="oaiapp_issued_exp",
+                        attempt=attempt,
+                        http_post=lambda url, form, val=short_val: (
+                            200,
+                            {
+                                "access_token": "at_short_login",
+                                "refresh_token": "",
+                                "id_token": id_tok,
+                                "expires_in": val,
+                                "scope": " ".join(SIWC_DEFAULT_SCOPES),
+                                "token_type": "Bearer",
+                            },
+                        ),
+                        jwks_fetcher=lambda: jwks,
+                        now=now,
+                    )
+                self.assertEqual(str(exchange_ctx.exception), "令牌响应的 expires_in 过短，已拒绝")
 
     def test_refresh_preserves_rotated_refresh_token_when_jwks_fails_without_enabling_unverified_tokens(self) -> None:
         """Kanade P2-3: if refresh rotates refresh_token and JWKS fetch fails, persist the rotated
@@ -1426,25 +1470,26 @@ class SiwcReviewRound3Tests(unittest.TestCase):
                 sp.default_fetch_jwks()
         self.assertEqual(str(ctx.exception), "OpenAI JWKS 响应过大")
 
-    def test_expires_at_from_payload_clamps_bounds_and_defaults_invalid_values(self) -> None:
-        """Opus/Kanade P3: clamp finite positive expires_in to [MIN_EXPIRES_IN_SECONDS, MAX_EXPIRES_IN_SECONDS]
-        and default non-positive / non-numeric / non-finite values to 3600s."""
+    def test_expires_at_from_payload_rejects_short_ttl_and_clamps_upper_bound(self) -> None:
+        """Kanade round-2 #8: never extend a short/non-positive finite expires_in past its real
+        lifetime; reject < MIN_EXPIRES_IN_SECONDS while still clamping > MAX_EXPIRES_IN_SECONDS."""
         from pns.runtime import siwc_profile as sp
 
         now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
-        min_exp = (now + timedelta(seconds=sp.MIN_EXPIRES_IN_SECONDS)).isoformat()
         max_exp = (now + timedelta(seconds=sp.MAX_EXPIRES_IN_SECONDS)).isoformat()
         default_exp = (now + timedelta(seconds=3600)).isoformat()
 
-        for small in (0.5, 1, 30, sp.REFRESH_SKEW_SECONDS, sp.MIN_EXPIRES_IN_SECONDS - 1):
-            with self.subTest(small=small):
-                self.assertEqual(sp.expires_at_from_payload(now, small), min_exp)
+        for short in (-3600, -1, 0, 0.5, 1, 30, sp.REFRESH_SKEW_SECONDS, sp.MIN_EXPIRES_IN_SECONDS - 1):
+            with self.subTest(short=short):
+                with self.assertRaises(SiwcAuthError) as ctx:
+                    sp.expires_at_from_payload(now, short)
+                self.assertEqual(str(ctx.exception), "令牌响应的 expires_in 过短，已拒绝")
 
         for huge in (sp.MAX_EXPIRES_IN_SECONDS + 1, 1e11, 1e20):
             with self.subTest(huge=huge):
                 self.assertEqual(sp.expires_at_from_payload(now, huge), max_exp)
 
-        for invalid in (True, False, 0, -1, -3600, "3600", None, float("inf"), float("-inf"), float("nan"), 10**400):
+        for invalid in (True, False, "3600", None, float("inf"), float("-inf"), float("nan"), 10**400):
             with self.subTest(invalid=invalid):
                 self.assertEqual(sp.expires_at_from_payload(now, invalid), default_exp)
 

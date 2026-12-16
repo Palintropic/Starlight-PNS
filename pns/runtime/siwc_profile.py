@@ -892,11 +892,13 @@ def expires_at_from_payload(
     raw_expires_in: Any,
     *,
     default_seconds: int = 3600,
+    error_cls: type[Exception] = SiwcAuthError,
 ) -> str:
     """Compute an ISO-8601 UTC expiry timestamp from an OAuth `expires_in` field.
 
-    Valid finite positive values are clamped to `[MIN_EXPIRES_IN_SECONDS, MAX_EXPIRES_IN_SECONDS]`
-    so tiny values cannot trigger refresh storms and huge finite values cannot disable expiry.
+    Abnormally short or non-positive finite numeric values (< `MIN_EXPIRES_IN_SECONDS`)
+    are rejected rather than extended past their real lifetime. Excessively large finite
+    values are clamped down to `MAX_EXPIRES_IN_SECONDS`.
     """
     seconds: float = float(default_seconds)
     if not isinstance(raw_expires_in, bool) and isinstance(raw_expires_in, (int, float)):
@@ -904,8 +906,10 @@ def expires_at_from_payload(
             candidate = float(raw_expires_in)
         except OverflowError:
             candidate = float("nan")
-        if math.isfinite(candidate) and candidate > 0:
-            seconds = max(float(MIN_EXPIRES_IN_SECONDS), min(candidate, float(MAX_EXPIRES_IN_SECONDS)))
+        if math.isfinite(candidate):
+            if candidate < MIN_EXPIRES_IN_SECONDS:
+                raise error_cls("令牌响应的 expires_in 过短，已拒绝")
+            seconds = min(candidate, float(MAX_EXPIRES_IN_SECONDS))
     try:
         return _format_utc(ts_now + timedelta(seconds=seconds))
     except OverflowError:
@@ -977,7 +981,11 @@ def refresh_profile(
         )
 
         ts_now = _utc_now(now)
-        new_expires_at = expires_at_from_payload(ts_now, payload.get("expires_in", 3600))
+        new_expires_at = expires_at_from_payload(
+            ts_now,
+            payload.get("expires_in", 3600),
+            error_cls=SiwcRefreshError,
+        )
 
         new_refresh = payload.get("refresh_token")
         refresh_secret = (
