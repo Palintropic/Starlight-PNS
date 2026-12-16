@@ -9,6 +9,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from oobe import ENV_FILE, PROVIDERS, write_env
+from pns.runtime import content_registry
+from pns.runtime.provider_settings import (
+    API_FORMAT_SIWC,
+    SOURCE_PANEL,
+    ProviderSettingsError,
+    siwc_card_view,
+)
 from pns.runtime.reload import BOUNDARY, write_and_reload
 
 from .security import refuse_in_production
@@ -20,8 +27,35 @@ router = APIRouter(prefix="/api/config", tags=["config"])
 def get_config():
     registry = BOUNDARY.active()
     models = registry.models
+    try:
+        lines_usable = bool(models.generation.token and models.judge.token)
+    except ProviderSettingsError:
+        lines_usable = False
+    is_siwc = any(
+        line.api_format == API_FORMAT_SIWC
+        for line in (models.generation, models.judge)
+    )
+    # `has_key` controls whether the dashboard falls back to the first-run `.env`
+    # SetupWizard. Once configured via the panel or whenever SIWC is active, the
+    # operator must still be able to enter the dashboard to switch back to `.env` or
+    # another card (especially in production, where POST /api/config is refused).
+    has_key = lines_usable or models.source == SOURCE_PANEL or is_siwc
+    siwc_problem = None
+    if is_siwc and not lines_usable:
+        siwc_dir = next(
+            (
+                getattr(line.token, "settings_dir", None)
+                for line in (models.generation, models.judge)
+                if getattr(line.token, "settings_dir", None) is not None
+            ),
+            content_registry.SETTINGS_DIR,
+        )
+        siwc_problem = siwc_card_view(siwc_dir).get("problem")
     return {
-        "has_key": bool(models.generation.token and models.judge.token),
+        "has_key": has_key,
+        "lines_usable": lines_usable,
+        "source": models.source,
+        "siwc_problem": siwc_problem,
         "model": models.generator_model,
         "generator_model": models.generator_model,
         "evaluator_model": models.evaluator_model,

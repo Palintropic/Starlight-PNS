@@ -108,7 +108,7 @@ CFG-1 的权威在 `pns/runtime/provider_settings.py`。下游从不看卡片，
 | `data/settings/siwc_profiles.json` | SIWC 凭据的唯一权威 | **新文件，version 1** |
 | `data/settings/siwc_host.id` | 本机 `ext_agent_host_id`（稳定 UUID） | 纯文本一行 |
 
-`siwc_profiles.json` 走与 `settings_files.durable_write` 相同的合同：POSIX 下临时文件创建即 `0600` → fsync → rename → 目录 fsync（Windows 下 `chmod` 不收紧 NTFS ACL，需依靠用户目录权限保护）。Docker 部署时容器以 UID `10001` 运行（见 `Dockerfile`），宿主机写入挂载卷的 `0600` 文件需 `chown 10001:10001` 使容器可读；最省事是登录后对整个 `settings/` 目录执行 `chown -R 10001:10001`，连同 `siwc_profiles.json`、`siwc_host.id` 和隐藏的 `.siwc_profiles.lock`。锁文件以只读方式打开加锁（本地文件系统上 `flock` 不需要写权限；NFS 例外，NFS 本来也不受支持，见 DEPLOY_UBUNTU_DOCKER.md），所以别的用户创建的锁文件只要容器可读就不会卡住后续刷新；`settings/` 目录本身必须对容器可写（原子替换要在目录里建临时文件）。对外投影、日志、异常消息**从不**带 token 原文（与 `Secret` 纪律一致）。
+`siwc_profiles.json` 走与 `settings_files.durable_write` 相同的合同：POSIX 下临时文件创建即 `0600` → fsync → rename → 目录 fsync（Windows 下 `chmod` 不收紧 NTFS ACL，需依靠用户目录权限保护）。Docker 部署时容器以 UID `10001` 运行（见 `Dockerfile`）：由于每次 `login` / `refresh` 都是先建新临时文件再原子替换，**即使之前改过属主，以 root 或普通宿主机 UID 再次运行 `siwc_connect.py` 仍会把新 `siwc_profiles.json` 写成该宿主 UID 所有的 `0600` 文件，容器 UID `10001` 将无法读取**。因此建议直接以 UID `10001` 对同一数据卷运行登录与刷新（`settings/` 目录对 UID `10001` 可写），或者在**每一次**宿主机侧 `login` / `refresh` 之后立刻对整个 `settings/` 目录执行 `sudo chown -R 10001:10001 <settings_dir>` 并用 `ls -la` 核对属主，**不要**放宽 `0600` 权限。锁文件以只读方式打开加锁（本地文件系统上 `flock` 不需要写权限；NFS 例外，NFS 本来也不受支持，见 DEPLOY_UBUNTU_DOCKER.md），所以别的用户创建的锁文件只要容器可读就不会卡住后续刷新；`settings/` 目录本身必须对容器可写（原子替换要在目录里建临时文件）。对外投影、日志、异常消息**从不**带 token 原文（与 `Secret` 纪律一致）。
 
 `provider.json` 的 `version` 保持 2：active 多认一个保留名，形状校验向后兼容。旧镜像读到 `active.generation = "siwc"` 会当「生成用的卡片不存在」失败 —— 这是预期；回滚前先把 active 切回 `env` 或普通卡片（与 CFG-1 §9 回滚纪律同类：新功能依赖新代码）。
 
@@ -231,9 +231,9 @@ v1 只支持一个 profile，id 固定为 `default`（文件仍做成 map，免�
 | `validate_for_publish`（PUT active 切到 siwc） | 必须已连接、scope 含 `chatgpt.tokens.use.direct`、能 refresh 或 access 未过期 |
 | `SessionRuntime.create` / `build_adapters` | `line.token` 为空 → 现有固定文案路径，SIWC 用更明确的一句（§9） |
 
-这样：连过又过期、或文件被删，服务还能起来，操作者能从面板切回 `env`。不会出现「SIWC 坏了整台生产起不来，而 API Key 其实还在」。
+这样：连过又过期、被登出、或者文件损坏，服务仍然能起来，面板也能进（且可新建/编辑备用救援卡），操作者能从面板切回 `env` 或其它卡片。不会出现「SIWC 坏了整台生产起不来，而 API Key 其实还在」。
 
-**例外**：`siwc_profiles.json` **存在但损坏**时 fail-closed（读不出就不能瞎写）。与 `provider.json` 损坏同一档。
+**严格 fail-closed 边界**：`siwc_profiles.json` 存在但损坏时，所有**推理入口**（`SiwcSecret.reveal()` / 会话 / 持久世界）、**发布校验**（`PUT /active` 切到 `siwc`、`.txn` 恢复）以及**写盘入口**（`save_profile` / `siwc_connect.py`）仍然一律 fail-closed，绝不把坏文件当空文件覆盖，也不静默回落到 API Key。
 
 ### 4.6 重载边界
 

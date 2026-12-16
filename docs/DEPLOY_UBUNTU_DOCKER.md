@@ -704,6 +704,12 @@ access token、判分时 thinking），挂在一个**计费账户**下：余额�
 
   不要直接删 `provider.txn`。
 - **`.env` 凭据不完整时**，「模型」页常驻"当前不可直接回滚"：旧镜像只认 `.env`，见第 11 节。
+- **使用 ChatGPT 套餐（SIWC，`scripts/siwc_connect.py`）时的权限与属主**：容器以 UID `10001` 运行，而 `siwc_profiles.json` 每次写入（包括 `login` 与 `refresh`）都会先建新的 `0600` 临时文件再原子替换。若在宿主机以 root 或普通用户运行过 `siwc_connect.py`，即使以前 `chown` 过旧文件，新替换上去的 `0600` 文件仍归宿主机该用户所有，容器 UID `10001` 会读不到。请确保登录与刷新使用 UID `10001` 对同一数据卷的可写 `settings/` 目录执行，或者在**每次**宿主机执行 `siwc_connect.py login` / `refresh` 后立即执行并核对属主（不要放宽 `0600` 权限）：
+
+  ```bash
+  sudo chown -R 10001:10001 /srv/pns/data/settings
+  ls -la /srv/pns/data/settings/siwc_profiles.json
+  ```
 
 ## 10. 升级
 

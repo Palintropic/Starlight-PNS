@@ -25,6 +25,7 @@ from pns.runtime.event_commit import (
     dialogue_event_for_turn,
     project_turn_message,
 )
+from pns.runtime.provider_settings import ProviderSettingsError
 from pns.runtime.reload import BOUNDARY, SessionAdmissionClosed, SessionSupervisor
 from pns.runtime.scheduler import PersistentScheduler
 from pns.runtime.usage_ledger import (
@@ -246,7 +247,15 @@ class SessionRuntime:
 
         scene = registry.scene(scene_id)
         lines = (registry.models.generation, registry.models.judge)
-        if not all(line.token for line in lines):
+        try:
+            has_tokens = all(line.token for line in lines)
+        except ProviderSettingsError as e:
+            if any(line.api_format == "openai_siwc" for line in lines):
+                raise SessionSetupError(
+                    "ChatGPT 套餐凭据文件损坏或不可读，请在服务器上核对 siwc_profiles.json，或在模型设置里换回 API Key 线路"
+                ) from e
+            raise SessionSetupError("模型凭据配置损坏或不可读，请检查服务器侧的模型设置") from e
+        if not has_tokens:
             if any(line.api_format == "openai_siwc" for line in lines):
                 raise SessionSetupError(
                     "ChatGPT 套餐未连接或已过期，请在这台机器上运行 python scripts/siwc_connect.py，或在模型设置里换回 API Key 线路"

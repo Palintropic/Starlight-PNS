@@ -23,7 +23,7 @@
 #
 # 对外文字都是固定措辞或校验的固定文案，不带请求里的值，也不带 token。
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
@@ -32,9 +32,11 @@ from pns.runtime.provider_settings import (
     AccountCatalog,
     AccountInUse,
     CardInUse,
+    ModelSettings,
     ProviderDocument,
     ProviderSettingsError,
     EMPTY_DOCUMENT,
+    SIWC_CARD,
     accounts_in_use,
     candidate_payload,
     siwc_card_view,
@@ -122,6 +124,57 @@ def _read_for_write(settings_dir) -> tuple:
     return catalog, (EMPTY_DOCUMENT if document is None else document)
 
 
+def _siwc_drifted(live_models: ModelSettings, new_models: ModelSettings) -> bool:
+    """Whether `new_models` would silently adopt a different SIWC model, account identity,
+    or new connection relative to `live_models`.
+
+    When SIWC is already active and breaks on disk (logged out, corrupt file, expired
+    without refresh token, or direct scope stripped on the same model and account), the
+    live SIWC line is already unusable. Treating that degradation as drift would reject
+    creating/editing backup rescue cards with HTTP 400 and block recovery.
+    """
+    live_uses_siwc = any(
+        line.card == SIWC_CARD for line in (live_models.generation, live_models.judge)
+    )
+    new_uses_siwc = any(
+        line.card == SIWC_CARD for line in (new_models.generation, new_models.judge)
+    )
+    if not (live_uses_siwc or new_uses_siwc):
+        return False
+    if live_uses_siwc != new_uses_siwc:
+        return True
+    new_card = new_models.siwc_card
+    live_card = live_models.siwc_card
+    if not new_card.get("connected"):
+        return False
+    if not live_card.get("connected"):
+        return True
+    if new_card.get("model") != live_models.generation.model:
+        return True
+    if new_card.get("subject_fingerprint") != live_card.get("subject_fingerprint"):
+        return True
+    return False
+
+
+def _lines_differ_from_live(new_models: ModelSettings, live_models: ModelSettings) -> bool:
+    live_uses_siwc = any(
+        line.card == SIWC_CARD for line in (live_models.generation, live_models.judge)
+    )
+    new_uses_siwc = any(
+        line.card == SIWC_CARD for line in (new_models.generation, new_models.judge)
+    )
+    if live_uses_siwc and new_uses_siwc:
+        if (
+            new_models.generation.card != live_models.generation.card
+            or new_models.judge.card != live_models.judge.card
+        ):
+            return True
+        return _siwc_drifted(live_models, new_models)
+    return (new_models.generation, new_models.judge) != (
+        live_models.generation, live_models.judge
+    ) or _siwc_drifted(live_models, new_models)
+
+
 def _check(
     before: ProviderDocument,
     after: ProviderDocument,
@@ -137,10 +190,12 @@ def _check(
     预检看的是进程环境，构建读的是进程环境 + 磁盘 .env，两者可能不一样，所以
     真正把关的是构建时的发布校验（见 load_models）：规则是**保存不许把能用的
     线路变成不能用、切到的新线路必须能用**。只有"当前线路本来就不能用、这次也
-    没改生效线路"（开发机没有 env key 时先存备用卡片）才不开。
+    没改生效线路"（开发机没有 env key 时先存备用卡片，或 SIWC 已坏时新建救援
+    卡片）才不开。
     """
     env = os.environ
-    threshold = BOUNDARY.active().models.ooc_threshold
+    live = BOUNDARY.active()
+    threshold = live.models.ooc_threshold
     settings_dir = content_registry.SETTINGS_DIR
     try:
         old = settings_from_document(
@@ -155,7 +210,14 @@ def _check(
             None if after.is_default else after, catalog, env, ooc_threshold=threshold,
             settings_dir=settings_dir,
         )
-        lines_change = old is None or (new.generation, new.judge) != (old.generation, old.judge)
+        live_uses_siwc = any(
+            line.card == SIWC_CARD for line in (live.models.generation, live.models.judge)
+        )
+        lines_change = (
+            old is None
+            or (new.generation, new.judge) != (old.generation, old.judge)
+            or _lines_differ_from_live(new, live.models)
+        )
         if lines_change or activation:
             validate_settings(new, catalog)
     except ProviderSettingsError as e:
@@ -166,9 +228,9 @@ def _check(
         # expanded from today's credential file, so they can compare equal while the live
         # snapshot still runs something else: always validate what is being published.
         return True
-    live = BOUNDARY.active()
-    if not lines_change and any(line.card == "siwc" for line in (live.models.generation, live.models.judge)):
-        # 生效线路是 SIWC 且本次只是编辑备用卡片：不强迫发布校验去刷新可能已过期的 SIWC 令牌。
+    if not lines_change and live_uses_siwc:
+        # 生效线路是 SIWC 且相对 live 未发生模型/身份漂移、本次只是编辑备用卡片：
+        # 不强迫发布校验去刷新可能已过期的 SIWC 令牌，也不在 SIWC 已坏时挡住新建救援卡片。
         return False
     try:
         validate_settings(live.models, live.accounts)
@@ -178,11 +240,22 @@ def _check(
     return lines_change or live_usable
 
 
-def _commit(candidate: Optional[bytes], reason: str, *, publish_check: bool) -> Dict[str, Any]:
+def _commit(
+    candidate: Optional[bytes],
+    reason: str,
+    *,
+    publish_check: bool,
+    require_publish_check: Optional[Callable[[ModelSettings], bool]] = None,
+) -> Dict[str, Any]:
     """在 P7 持锁入口里发布并切换；把结局翻译成 HTTP。调用方已持闸门。"""
     try:
         outcome = provider_txn.save(
-            BOUNDARY, content_registry.SETTINGS_DIR, candidate, reason=reason, publish_check=publish_check
+            BOUNDARY,
+            content_registry.SETTINGS_DIR,
+            candidate,
+            reason=reason,
+            publish_check=publish_check,
+            require_publish_check=require_publish_check,
         )
     except ReloadBusy:
         raise _error(409, "reload_in_progress", "配置正在重新加载，本次保存未写入任何内容，请稍后重试") from None
@@ -225,9 +298,15 @@ def _write(
                 raise _error(409, "card_in_use", str(e)) from None
             except ProviderSettingsError as e:
                 raise _error(400, "invalid_settings", str(e)) from None
+            live_models = BOUNDARY.active().models
             publish_check = _check(before, after, catalog, activation=activation)
             return _commit(
-                candidate_payload(after, updated_by=_updated_by(request)), reason, publish_check=publish_check
+                candidate_payload(after, updated_by=_updated_by(request)),
+                reason,
+                publish_check=publish_check,
+                require_publish_check=lambda candidate_models: _lines_differ_from_live(
+                    candidate_models, live_models
+                ),
             )
     except ProviderSwitchBusy as e:
         raise _error(409, "provider_switch_in_progress", str(e)) from None
@@ -335,11 +414,16 @@ def post_card(
                 # 用刚写下的那个账户，不再回读目录：账户建好之后的每一步失败都要带回它的 id。
                 catalog = AccountCatalog(accounts={**catalog.accounts, created: written})
             try:
+                live_models = BOUNDARY.active().models
                 after = put_card(before, card_id, body, catalog, create=True)
                 publish_check = _check(before, after, catalog)
                 result = _commit(
                     candidate_payload(after, updated_by=_updated_by(request)),
-                    "面板新建模型卡片", publish_check=publish_check,
+                    "面板新建模型卡片",
+                    publish_check=publish_check,
+                    require_publish_check=lambda candidate_models: _lines_differ_from_live(
+                        candidate_models, live_models
+                    ),
                 )
             except HTTPException as e:
                 if created is None:

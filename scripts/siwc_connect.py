@@ -24,7 +24,7 @@ import threading
 import urllib.parse
 import webbrowser
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
@@ -52,6 +52,7 @@ from pns.runtime.siwc_profile import (  # noqa: E402
     default_http_post_form,
     delete_profile,
     ensure_host_id,
+    expires_at_from_payload,
     load_profile,
     public_projection,
     refresh_profile,
@@ -218,10 +219,7 @@ def exchange_code_for_profile(
         now=ts_now,
     )
 
-    expires_in = payload.get("expires_in", 3600)
-    if not isinstance(expires_in, (int, float)) or expires_in <= 0:
-        expires_in = 3600
-    expires_at = (ts_now + timedelta(seconds=float(expires_in))).isoformat()
+    expires_at = expires_at_from_payload(ts_now, payload.get("expires_in", 3600))
 
     raw_scope = payload.get("scope")
     if isinstance(raw_scope, str) and raw_scope.strip():

@@ -25,10 +25,10 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from pns.runtime import settings_files
-from pns.runtime.provider_settings import PROVIDER_FILE, ProviderSettingsError, validate_settings
+from pns.runtime.provider_settings import PROVIDER_FILE
 from pns.runtime.reload import ConfigBoundary, ProviderTransaction, ReloadResult
 from pns.runtime.settings_files import NotPublished, PublishedNotDurable, SettingsWriteError
 
@@ -121,6 +121,7 @@ def save(
     *,
     reason: str,
     publish_check: bool = False,
+    require_publish_check: Optional[Callable[[object], bool]] = None,
 ) -> SaveOutcome:
     """发布一份候选（None = 恢复默认，即删除 provider.json）并切换。
 
@@ -130,7 +131,15 @@ def save(
     此时什么都没写。
     """
     with boundary.provider_transaction() as tx:
-        return _save(tx, boundary, _Files(settings_dir), candidate, reason, publish_check)
+        return _save(
+            tx,
+            boundary,
+            _Files(settings_dir),
+            candidate,
+            reason,
+            publish_check,
+            require_publish_check=require_publish_check,
+        )
 
 
 def _save(
@@ -140,6 +149,8 @@ def _save(
     candidate: Optional[bytes],
     reason: str,
     publish_check: bool = False,
+    *,
+    require_publish_check: Optional[Callable[[object], bool]] = None,
 ) -> SaveOutcome:
     if files.txn.exists():
         # 遗留事务不该出现在这里（启动会拦、失败会隔离）；绝不在上面再叠一层。
@@ -178,7 +189,11 @@ def _save(
     # 3. 构建并切换。
     before = boundary.active_or_none()
     try:
-        result = tx.swap(reason, publish_check=publish_check)
+        result = tx.swap(
+            reason,
+            publish_check=publish_check,
+            require_publish_check=require_publish_check,
+        )
     except Exception:
         if boundary.active_or_none() is not before:
             # 快照已经换了却没拿到结果：说不清磁盘该是哪一份。
@@ -254,16 +269,13 @@ def resolve(boundary: ConfigBoundary, settings_dir: Path, keep: str, *, reason: 
         except SettingsWriteError:
             return SaveOutcome(OUTCOME_QUARANTINED)
         try:
-            result = tx.swap(reason)
+            # 恢复候选走与显式 PUT /active 一致的发布校验（validate_for_publish），
+            # 确认两条生效线路按这份环境真实可用（含 SIWC 过期时的实际刷新），
+            # 不通过就保持隔离、不切换快照也不清事务。
+            result = tx.swap(reason, publish_check=True)
         except Exception:
             return SaveOutcome(OUTCOME_QUARANTINED)
         if result.status != "ok":
-            return SaveOutcome(OUTCOME_QUARANTINED, result)
-        active = boundary.active()
-        try:
-            validate_settings(active.models, active.accounts)
-        except ProviderSettingsError:
-            # 选中的这一份线路不可用：事务记录留着、继续隔离，等操作员换个选择或补 .env。
             return SaveOutcome(OUTCOME_QUARANTINED, result)
         try:
             files.clear_record()

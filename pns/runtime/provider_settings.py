@@ -849,23 +849,12 @@ def _card_line(name: str, card: Card, catalog: AccountCatalog, model: str) -> Li
     )
 
 
-def siwc_card_view(settings_dir: Optional[Path]) -> Dict[str, Any]:
-    """内建 siwc 卡片的公开投影。文件不存在 = 未连接；文件损坏 = 不可用并说明原因。
+_UNSET = object()
 
-    这份投影对每份设置都会算，不管 siwc 是不是生效线路。损坏的凭据文件只能
-    否决用到它的线路（`_siwc_line` 会照常抛出），不能连带否决 env 或普通卡片 ——
-    否则操作者连面板都进不去，没法切回 API Key（§4.5）。写盘的路径（登录、刷新）
-    仍然严格读文件，不会把损坏的文件当成空的覆盖掉。
-    """
+
+def _siwc_card_from_proj(proj: Mapping[str, Any]) -> Dict[str, Any]:
     from pns.runtime import siwc_profile
 
-    if settings_dir is None:
-        proj = siwc_profile.disconnected_public_dict()
-    else:
-        try:
-            proj = siwc_profile.public_projection(settings_dir)
-        except ProviderSettingsError:
-            proj = siwc_profile.broken_public_dict()
     return {
         "id": SIWC_CARD,
         "name": "ChatGPT 套餐（Sign in）",
@@ -877,10 +866,56 @@ def siwc_card_view(settings_dir: Optional[Path]) -> Dict[str, Any]:
     }
 
 
-def _siwc_line(name: str, settings_dir: Optional[Path], model: Optional[str]) -> Line:
+def _read_siwc_state(settings_dir: Optional[Path]) -> Tuple[Any, Dict[str, Any]]:
+    """Read `siwc_profiles.json` ONCE and return `(profile_or_none, siwc_card_dict)`.
+
+    Corrupt files degrade to `(None, broken_card)` so normal cold start and panel views
+    remain operational even when SIWC is active, letting the operator switch back to env
+    or another card. Inference (`SiwcSecret`), `validate_settings`, `validate_for_publish`,
+    and profile writers still read strictly and fail closed.
+    """
     from pns.runtime import siwc_profile
 
-    profile = siwc_profile.load_profile(settings_dir) if settings_dir is not None else None
+    if settings_dir is None:
+        return None, _siwc_card_from_proj(siwc_profile.disconnected_public_dict())
+    try:
+        profile = siwc_profile.load_profile(settings_dir)
+    except ProviderSettingsError:
+        return None, _siwc_card_from_proj(siwc_profile.broken_public_dict())
+    if profile is None:
+        return None, _siwc_card_from_proj(siwc_profile.disconnected_public_dict())
+    return profile, _siwc_card_from_proj(profile.public_dict())
+
+
+def siwc_card_view(settings_dir: Optional[Path]) -> Dict[str, Any]:
+    """内建 siwc 卡片的公开投影。文件不存在 = 未连接；文件损坏 = 不可用并说明原因。
+
+    这份投影对每份设置都会算，不管 siwc 是不是生效线路。损坏的凭据文件只能
+    否决用到它的推理与发布，不能连带阻止服务启动或进面板 —— 否则操作者没法切回
+    API Key（§4.5）。写盘的路径（登录、刷新）仍然严格读文件，不会把损坏的文件
+    当成空的覆盖掉。
+    """
+    _, card = _read_siwc_state(settings_dir)
+    return card
+
+
+def _siwc_line(
+    name: str,
+    settings_dir: Optional[Path],
+    model: Optional[str],
+    *,
+    profile: Any = _UNSET,
+) -> Line:
+    from pns.runtime import siwc_profile
+
+    if profile is _UNSET:
+        if settings_dir is not None:
+            try:
+                profile = siwc_profile.load_profile(settings_dir)
+            except ProviderSettingsError:
+                profile = None
+        else:
+            profile = None
     resolved_model = model or (profile.model if profile is not None else siwc_profile.SIWC_DEFAULT_MODEL)
     token: Secret = (
         siwc_profile.SiwcSecret(settings_dir)
@@ -907,6 +942,7 @@ def expand(
     env: Mapping[str, str],
     *,
     settings_dir: Optional[Path] = None,
+    _siwc_profile: Any = _UNSET,
 ) -> Tuple[Line, Line]:
     """生效的卡片 → 两条线路。判分模型的取法（审查 F3）：
 
@@ -928,7 +964,7 @@ def expand(
             default = generation_model if name == LINE_GENERATION else judge_model
             return _env_line(name, env, model or default)
         if card_id == SIWC_CARD:
-            return _siwc_line(name, settings_dir, model)
+            return _siwc_line(name, settings_dir, model, profile=_siwc_profile)
         card = document.cards[card_id]
         return _card_line(name, card, catalog, model or card.model)
 
@@ -1019,7 +1055,11 @@ def validate_for_publish(settings: "ModelSettings", catalog: AccountCatalog, env
 
     env 卡片的 key 按这份环境判断，不靠 EnvSecret 懒读进程环境 —— 构建时 .env
     还没落进进程环境，懒读看到的是旧值，会替一份新的、缺 key 的候选作证明。
+
+    SIWC 线路同理：必须校验候选自身捕获的 `siwc_card` 投影，并核对用于证明的
+    磁盘凭据与候选的模型及账户身份一致，防止另一版本的健康凭据替坏候选作证明。
     """
+    from pns.runtime import siwc_profile
     from pns.runtime.siwc_profile import SiwcAuthError, SiwcRefreshError, SiwcSecret
 
     validate_document_urls(settings.document)
@@ -1030,12 +1070,57 @@ def validate_for_publish(settings: "ModelSettings", catalog: AccountCatalog, env
                 label = "生成线路" if line.name == LINE_GENERATION else "判分线路"
                 raise ProviderSettingsError(f"{label} 没有可用的 token")
         elif isinstance(line.token, SiwcSecret):
-            validate_line(line, catalog)
-            try:
-                revealed = line.token.reveal()
-            except (SiwcAuthError, SiwcRefreshError) as e:
-                raise ProviderSettingsError(str(e)) from None
-            if not revealed:
+            validate_line(line, catalog, require_token=False)
+            card = settings.siwc_card
+            if not (card.get("connected") and card.get("available") and card.get("scopes_ok")):
+                raise ProviderSettingsError(
+                    "ChatGPT 套餐未连接、缺少直接调用权限或已过期，请先运行 python scripts/siwc_connect.py"
+                )
+            expected_model = card.get("model")
+            expected_subject_fp = card.get("subject_fingerprint")
+            live_profile = siwc_profile.load_profile(
+                line.token.settings_dir, profile_id=line.token.profile_id
+            )
+            if live_profile is None or not live_profile.can_infer():
+                raise ProviderSettingsError(
+                    "ChatGPT 套餐未连接、缺少直接调用权限或已过期，请先运行 python scripts/siwc_connect.py"
+                )
+            if (
+                live_profile.model != expected_model
+                or live_profile.subject_fingerprint != expected_subject_fp
+            ):
+                raise ProviderSettingsError(
+                    "ChatGPT 套餐凭据在发布校验期间发生变化，请重试"
+                )
+            if live_profile.needs_refresh():
+                try:
+                    if line.token._refresher is not None:
+                        live_profile = line.token._refresher(
+                            line.token.settings_dir, line.token.profile_id, False
+                        )
+                    else:
+                        live_profile = siwc_profile.refresh_profile(
+                            line.token.settings_dir,
+                            profile_id=line.token.profile_id,
+                            force=False,
+                        )
+                except (SiwcAuthError, SiwcRefreshError) as e:
+                    raise ProviderSettingsError(str(e)) from None
+                if (
+                    not live_profile.has_direct_scope
+                    or not live_profile.access_token.reveal()
+                ):
+                    raise ProviderSettingsError(
+                        "ChatGPT 套餐未连接、缺少直接调用权限或已过期，请先运行 python scripts/siwc_connect.py"
+                    )
+                if (
+                    live_profile.model != expected_model
+                    or live_profile.subject_fingerprint != expected_subject_fp
+                ):
+                    raise ProviderSettingsError(
+                        "ChatGPT 套餐凭据在发布校验期间发生变化，请重试"
+                    )
+            elif not live_profile.access_token.reveal():
                 raise ProviderSettingsError(
                     "ChatGPT 套餐未连接、缺少直接调用权限或已过期，请先运行 python scripts/siwc_connect.py"
                 )
@@ -1147,7 +1232,10 @@ def settings_from_document(
             ModelSettings.from_env(env, ooc_threshold=ooc_threshold, settings_dir=settings_dir),
             document=document,
         )
-    generation, judge = expand(document, catalog, env, settings_dir=settings_dir)
+    siwc_profile_obj, siwc_card = _read_siwc_state(settings_dir)
+    generation, judge = expand(
+        document, catalog, env, settings_dir=settings_dir, _siwc_profile=siwc_profile_obj
+    )
     settings = ModelSettings(
         generation=generation, judge=judge, source=SOURCE_PANEL, ooc_threshold=ooc_threshold,
         # 旧 env 不完整只影响能不能回滚，不否决当前合法的卡片。
@@ -1155,7 +1243,7 @@ def settings_from_document(
         env_key_name=env.get("PNS_API_KEY_NAME", "MIMO_API_KEY"),
         document=document,
         env_card=env_card_view(env),
-        siwc_card=siwc_card_view(settings_dir),
+        siwc_card=siwc_card,
     )
     for line in (generation, judge):
         # 出自 env 卡片的线路跟文件不存在时一样，只做 env_settings 那几项检查；

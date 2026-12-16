@@ -810,6 +810,119 @@ class SiwcProviderSettingsAndMeterTests(unittest.TestCase):
         doc = read_document(self.settings_dir, catalog)
         self.assertIn("c-old", doc.cards)
 
+    def _build_active_siwc_registry_then_corrupt(self, payload: str = "{not json"):
+        import json
+        from unittest.mock import patch
+        from pns.runtime.content_registry import build_content_registry
+
+        (self.settings_dir / "siwc_profiles.json").unlink(missing_ok=True)
+        self._save_connected_profile()
+        doc = set_active(EMPTY_DOCUMENT, {"generation": SIWC_CARD, "judge": {"follow": "generation"}})
+        (self.settings_dir / "provider.json").write_text(
+            json.dumps(doc.to_file(updated_by="test")), encoding="utf-8"
+        )
+        with patch("pns.runtime.content_registry.SETTINGS_DIR", self.settings_dir):
+            registry = build_content_registry()
+        (self.settings_dir / "siwc_profiles.json").write_text(payload, encoding="utf-8")
+        return registry
+
+    def test_corrupt_siwc_profile_session_runtime_raises_fixed_error(self):
+        import json
+        from pns.runtime.session_runtime import SessionRuntime, SessionSetupError
+
+        expected = (
+            "ChatGPT 套餐凭据文件损坏或不可读，请在服务器上核对 siwc_profiles.json，"
+            "或在模型设置里换回 API Key 线路"
+        )
+        for label, payload in (("invalid_json", "{not json"), ("lone_surrogate", json.dumps({"model": "\ud800"}))):
+            with self.subTest(case=label):
+                registry = self._build_active_siwc_registry_then_corrupt(payload)
+                with self.assertRaises(SessionSetupError) as ctx:
+                    SessionRuntime.create(
+                        {"scene": "nightcord_chat", "characters": ["kanade", "ena"]},
+                        registry=registry,
+                    )
+                self.assertEqual(str(ctx.exception), expected)
+
+    def test_corrupt_siwc_profile_ws_run_sends_fixed_error_frame_and_closes(self):
+        import asyncio
+        import json
+        from unittest.mock import patch
+        from starlette.websockets import WebSocket
+        from pns.interfaces import simulate
+
+        expected = (
+            "ChatGPT 套餐凭据文件损坏或不可读，请在服务器上核对 siwc_profiles.json，"
+            "或在模型设置里换回 API Key 线路"
+        )
+        registry = self._build_active_siwc_registry_then_corrupt(json.dumps({"model": "\ud800"}))
+        incoming = [
+            {"type": "websocket.connect"},
+            {
+                "type": "websocket.receive",
+                "text": json.dumps({"scene": "nightcord_chat", "characters": ["kanade", "ena"]}),
+            },
+        ]
+        sent = []
+
+        async def receive():
+            return incoming.pop(0) if incoming else {"type": "websocket.disconnect", "code": 1000}
+
+        async def send(message):
+            sent.append(message)
+
+        ws = WebSocket(
+            {"type": "websocket", "path": "/ws/run", "headers": [], "query_string": b""},
+            receive,
+            send,
+        )
+        with patch("pns.runtime.session_runtime.BOUNDARY.active", return_value=registry):
+            asyncio.run(simulate.run_simulation(ws))
+
+        error_frames = [
+            json.loads(m["text"])
+            for m in sent
+            if m["type"] == "websocket.send" and "text" in m
+        ]
+        self.assertEqual(len(error_frames), 1)
+        self.assertEqual(error_frames[0]["type"], "error")
+        self.assertEqual(error_frames[0]["message"], expected)
+        self.assertTrue(any(m["type"] == "websocket.close" for m in sent))
+
+    def test_corrupt_siwc_profile_get_config_keeps_dashboard_accessible_and_reports_problem(self):
+        from unittest.mock import patch
+        from pns.interfaces import config as config_api
+        from pns.runtime.siwc_profile import broken_public_dict
+
+        registry = self._build_active_siwc_registry_then_corrupt("{not json")
+        with patch("pns.interfaces.config.BOUNDARY.active", return_value=registry):
+            cfg = config_api.get_config()
+        self.assertTrue(cfg["has_key"])
+        self.assertFalse(cfg["lines_usable"])
+        self.assertEqual(cfg["source"], "panel")
+        self.assertEqual(cfg["api_format"], API_FORMAT_SIWC)
+        self.assertEqual(cfg["siwc_problem"], broken_public_dict()["problem"])
+
+    def test_corrupt_siwc_profile_world_create_raises_fixed_adapters_unavailable(self):
+        from pns.interfaces.composition import AdaptersUnavailable, WorldControlPlane
+
+        expected = (
+            "ChatGPT 套餐凭据文件损坏或不可读，请在服务器上核对 siwc_profiles.json，"
+            "或在模型设置里换回 API Key 线路"
+        )
+        registry = self._build_active_siwc_registry_then_corrupt("{not json")
+        plane = WorldControlPlane(
+            root=self.settings_dir.parent / "worlds",
+            registry_provider=lambda: registry,
+        )
+        with self.assertRaises(AdaptersUnavailable) as ctx:
+            plane.create(
+                world_id="corrupt-probe",
+                scene_id="nightcord_chat",
+                character_ids=["kanade", "ena"],
+            )
+        self.assertEqual(str(ctx.exception), expected)
+
 
 async def _collect_async(aiter):
     out = []

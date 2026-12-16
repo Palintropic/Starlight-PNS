@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Dict, Mapping, Optional, Tuple
+from typing import Callable, Dict, Mapping, Optional, Tuple
 
 import yaml
 from dotenv import dotenv_values
@@ -173,19 +173,31 @@ def _ooc_threshold(env: Mapping) -> float:
     return ooc_threshold
 
 
-def load_models(env: Mapping, settings_dir: Path = None, *, publish_check: bool = False):
+def load_models(
+    env: Mapping,
+    settings_dir: Path = None,
+    *,
+    publish_check: bool = False,
+    require_publish_check: Optional[Callable[[ModelSettings], bool]] = None,
+):
     """(ModelSettings, AccountCatalog)。面板文件存在以它为准，否则 env 派生。
 
     publish_check：模型设置保存时打开 —— 生效的两条线路必须按**这份** env 完整
     有效（含 env 卡片的 key），否则这份配置不通过、保存回退。普通加载不要求，
     开发环境没有 key 也要能起来。
+
+    require_publish_check：在拿到实际待发布候选 `models` 后动态决定是否强制开启
+    发布校验（消除预检与构建之间的 SIWC 漂移 TOCTOU）。
     """
     settings_dir = SETTINGS_DIR if settings_dir is None else settings_dir
     try:
         models, accounts = load_model_settings(
             settings_dir, env, ooc_threshold=_ooc_threshold(env)
         )
-        if publish_check:
+        effective_publish_check = publish_check or (
+            require_publish_check is not None and bool(require_publish_check(models))
+        )
+        if effective_publish_check:
             validate_for_publish(models, accounts, env)
     except ProviderSettingsError as e:
         raise ConfigValidationError(str(e)) from e
@@ -542,7 +554,12 @@ def _validate_scenes(scenes: Dict, default_scene: str, locations, channels) -> N
         )
 
 
-def build_content_registry(revision: int = 0, *, publish_check: bool = False) -> ContentRegistry:
+def build_content_registry(
+    revision: int = 0,
+    *,
+    publish_check: bool = False,
+    require_publish_check: Optional[Callable[[ModelSettings], bool]] = None,
+) -> ContentRegistry:
     """从磁盘完整构建一份新的内容注册表。
 
     这是**唯一**的配置构建入口。任何一步失败都抛 ConfigValidationError，
@@ -557,7 +574,11 @@ def build_content_registry(revision: int = 0, *, publish_check: bool = False) ->
         k: v for k, v in dotenv_values(ENV_PATH).items() if v is not None
     } if ENV_PATH.exists() else {}
     # .env 覆盖进程环境（同 load_dotenv(override=True)）；值为 None 的行不算。
-    models, accounts = load_models({**os.environ, **env_file}, publish_check=publish_check)
+    models, accounts = load_models(
+        {**os.environ, **env_file},
+        publish_check=publish_check,
+        require_publish_check=require_publish_check,
+    )
     settings = _load_settings(CONFIG_PATH)
     # 价目表写错了要让这份配置不通过，而不是让用量账本按错价记一个月。
     try:

@@ -80,6 +80,7 @@ from pns.runtime.persistence import (
     WorldLifecycleService,
     validate_world_id,
 )
+from pns.runtime.provider_settings import ProviderSettingsError
 from pns.runtime.provider_switch import SWITCH_GATE, ProviderSwitchGate
 from pns.runtime.reload import BOUNDARY
 from pns.runtime.rhythm import RhythmDirector
@@ -529,7 +530,17 @@ class WorldControlPlane:
         """
         models = registry.models
         generation, judge_line = models.generation, models.judge
-        if not (generation.token and judge_line.token):
+        try:
+            has_tokens = bool(generation.token and judge_line.token)
+        except ProviderSettingsError as e:
+            if generation.api_format == "openai_siwc" or judge_line.api_format == "openai_siwc":
+                raise AdaptersUnavailable(
+                    "ChatGPT 套餐凭据文件损坏或不可读，请在服务器上核对 siwc_profiles.json，或在模型设置里换回 API Key 线路"
+                ) from e
+            raise AdaptersUnavailable(
+                "模型凭据配置损坏或不可读，请检查服务器侧的模型设置"
+            ) from e
+        if not has_tokens:
             if generation.api_format == "openai_siwc" or judge_line.api_format == "openai_siwc":
                 raise AdaptersUnavailable(
                     "ChatGPT 套餐未连接或已过期，请在这台机器上运行 python scripts/siwc_connect.py，或在模型设置里换回 API Key 线路"

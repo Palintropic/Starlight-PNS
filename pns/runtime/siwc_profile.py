@@ -10,6 +10,7 @@ import base64
 from contextlib import contextmanager
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import threading
@@ -52,7 +53,12 @@ SIWC_DEFAULT_SCOPES = (
 SIWC_DEFAULT_MODEL = "gpt-5.6-luna"
 
 REFRESH_SKEW_SECONDS = 60
+MIN_EXPIRES_IN_SECONDS = REFRESH_SKEW_SECONDS + 60
+MAX_EXPIRES_IN_SECONDS = 30 * 24 * 3600
+REFRESH_BACKOFF_BASE_SECONDS = 15.0
+REFRESH_BACKOFF_MAX_SECONDS = 300.0
 ID_TOKEN_CLOCK_SKEW_SECONDS = 60
+MAX_OAUTH_RESPONSE_BYTES = 1024 * 1024
 
 # ASN.1 DER DigestInfo prefix for SHA-256 (RFC 8017 §9.2)
 _SHA256_DIGEST_INFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
@@ -109,6 +115,11 @@ def _bump_logout_epoch(settings_dir: Path) -> int:
         val = _LOGOUT_EPOCHS.get(key, 0) + 1
         _LOGOUT_EPOCHS[key] = val
         return val
+
+
+def _token_fingerprint(token: str) -> str:
+    """Irreversible short fingerprint of a refresh token for binding persisted backoff."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
 
 
 def _utc_now(now: Optional[datetime] = None) -> datetime:
@@ -325,6 +336,9 @@ class SiwcProfile:
     scopes: Tuple[str, ...]
     model: str
     saved_at: str
+    refresh_backoff_until: Optional[str] = None
+    refresh_backoff_failures: int = 0
+    refresh_backoff_token_fp: Optional[str] = None
 
     @property
     def has_direct_scope(self) -> bool:
@@ -333,6 +347,12 @@ class SiwcProfile:
     @property
     def email_hint(self) -> Optional[str]:
         return mask_email(self.email)
+
+    @property
+    def subject_fingerprint(self) -> str:
+        """Irreversible short fingerprint of (issuer, subject) for drift comparison."""
+        raw = f"{self.issuer}\x00{self.subject}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:16]
 
     def is_expired(
         self,
@@ -380,6 +400,7 @@ class SiwcProfile:
             "has_token": bool(self.access_token),
             "token_hint": None,
             "email_hint": self.email_hint,
+            "subject_fingerprint": self.subject_fingerprint,
             "expires_at": self.expires_at,
             "scopes_ok": scopes_ok,
             "model": self.model,
@@ -387,7 +408,7 @@ class SiwcProfile:
         }
 
     def to_file_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "email": self.email,
             "issuer": self.issuer,
             "subject": self.subject,
@@ -402,6 +423,15 @@ class SiwcProfile:
             "model": self.model,
             "saved_at": self.saved_at,
         }
+        if (
+            self.refresh_backoff_until is not None
+            or self.refresh_backoff_failures > 0
+            or self.refresh_backoff_token_fp is not None
+        ):
+            payload["refresh_backoff_until"] = self.refresh_backoff_until
+            payload["refresh_backoff_failures"] = self.refresh_backoff_failures
+            payload["refresh_backoff_token_fp"] = self.refresh_backoff_token_fp
+        return payload
 
 
 @dataclass(frozen=True)
@@ -445,6 +475,18 @@ def _parse_profile(profile_id: str, raw: Any) -> SiwcProfile:
     if not isinstance(model, str) or not model.strip():
         raise ProviderSettingsError("siwc_profiles.json 字段 model 不合法")
 
+    backoff_until = raw.get("refresh_backoff_until")
+    if backoff_until is not None:
+        _parse_utc(backoff_until, field_name="refresh_backoff_until")
+
+    backoff_failures = raw.get("refresh_backoff_failures", 0)
+    if isinstance(backoff_failures, bool) or not isinstance(backoff_failures, int) or backoff_failures < 0:
+        raise ProviderSettingsError("siwc_profiles.json 字段 refresh_backoff_failures 不合法")
+
+    backoff_token_fp = raw.get("refresh_backoff_token_fp")
+    if backoff_token_fp is not None and (not isinstance(backoff_token_fp, str) or not backoff_token_fp):
+        raise ProviderSettingsError("siwc_profiles.json 字段 refresh_backoff_token_fp 不合法")
+
     # Same contract as panel card keys: every token read from disk joins the process
     # log redactor before it can reach a client, an exception or a log line.
     register_values((raw["access_token"], refresh_raw, id_token_raw))
@@ -464,6 +506,9 @@ def _parse_profile(profile_id: str, raw: Any) -> SiwcProfile:
         scopes=tuple(scopes_raw),
         model=model.strip(),
         saved_at=saved_at,
+        refresh_backoff_until=backoff_until,
+        refresh_backoff_failures=backoff_failures,
+        refresh_backoff_token_fp=backoff_token_fp,
     )
 
 
@@ -742,11 +787,18 @@ def save_login_profile(settings_dir: Path, profile: SiwcProfile, *, host_id: str
 
     Without the lock, a refresh already in flight in the server could commit after the
     login and overwrite the new tokens with ones from the previous token family.
+    Formal re-login always clears any persisted refresh cooldown.
     """
     settings_dir = Path(settings_dir)
     settings_dir.mkdir(parents=True, exist_ok=True)
+    clean_profile = replace(
+        profile,
+        refresh_backoff_until=None,
+        refresh_backoff_failures=0,
+        refresh_backoff_token_fp=None,
+    )
     with _profile_locks(settings_dir):
-        save_profile(settings_dir, profile, host_id=host_id)
+        save_profile(settings_dir, clean_profile, host_id=host_id)
 
 
 def delete_profile(settings_dir: Path) -> bool:
@@ -769,6 +821,7 @@ def disconnected_public_dict(*, model: str = SIWC_DEFAULT_MODEL) -> Dict[str, An
         "has_token": False,
         "token_hint": None,
         "email_hint": None,
+        "subject_fingerprint": None,
         "expires_at": None,
         "scopes_ok": False,
         "model": model,
@@ -784,6 +837,7 @@ def broken_public_dict(*, model: str = SIWC_DEFAULT_MODEL) -> Dict[str, Any]:
         "has_token": False,
         "token_hint": None,
         "email_hint": None,
+        "subject_fingerprint": None,
         "expires_at": None,
         "scopes_ok": False,
         "model": model,
@@ -809,6 +863,17 @@ def public_projection(
 # ── HTTP Helpers & Token Refresh ─────────────────────────────────────────
 
 
+class _ResponseTooLarge(Exception):
+    """Internal signal that an OAuth/JWKS HTTP body exceeded MAX_OAUTH_RESPONSE_BYTES."""
+
+
+def _read_bounded_bytes(stream: Any, max_bytes: int = MAX_OAUTH_RESPONSE_BYTES) -> bytes:
+    data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise _ResponseTooLarge()
+    return bytes(data)
+
+
 def default_http_post_form(url: str, form: Mapping[str, str], timeout: float = 20.0) -> Tuple[int, Dict[str, Any]]:
     body = urllib.parse.urlencode(form).encode("utf-8")
     req = urllib.request.Request(
@@ -823,15 +888,22 @@ def default_http_post_form(url: str, form: Mapping[str, str], timeout: float = 2
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = resp.status
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw = _read_bounded_bytes(resp).decode("utf-8", errors="replace")
+    except _ResponseTooLarge:
+        raise SiwcRefreshError("OpenAI 授权服务器响应过大") from None
     except urllib.error.HTTPError as e:
         status = e.code
-        raw = e.read().decode("utf-8", errors="replace") if e.fp is not None else ""
-    except urllib.error.URLError as e:
+        try:
+            raw = _read_bounded_bytes(e).decode("utf-8", errors="replace") if e.fp is not None else ""
+        except (_ResponseTooLarge, OSError, http.client.HTTPException):
+            raw = ""
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         raise SiwcRefreshError("无法连接到 OpenAI 授权服务器") from e
     try:
         parsed = json.loads(raw) if raw else {}
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # ValueError covers JSONDecodeError and integer literals past int_max_str_digits;
+        # RecursionError covers pathologically deep JSON.
         parsed = {}
     return status, parsed if isinstance(parsed, dict) else {}
 
@@ -840,16 +912,49 @@ def default_fetch_jwks(url: str = SIWC_JWKS_URL, timeout: float = 15.0) -> Dict[
     req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-    except (urllib.error.URLError, OSError) as e:
+            raw_bytes = _read_bounded_bytes(resp)
+    except _ResponseTooLarge:
+        raise SiwcAuthError("OpenAI JWKS 响应过大") from None
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         raise SiwcAuthError("无法获取 OpenAI JWKS 公钥") from e
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (ValueError, RecursionError):
+        # ValueError covers UnicodeDecodeError, JSONDecodeError, and huge integer literals;
+        # RecursionError covers pathologically deep JSON.
         raise SiwcAuthError("OpenAI JWKS 响应不是合法 JSON") from None
     if not isinstance(data, dict) or not isinstance(data.get("keys"), list):
         raise SiwcAuthError("OpenAI JWKS 响应格式不合法")
     return data
+
+
+def expires_at_from_payload(
+    ts_now: datetime,
+    raw_expires_in: Any,
+    *,
+    default_seconds: int = 3600,
+    error_cls: type[Exception] = SiwcAuthError,
+) -> str:
+    """Compute an ISO-8601 UTC expiry timestamp from an OAuth `expires_in` field.
+
+    Abnormally short or non-positive finite numeric values (< `MIN_EXPIRES_IN_SECONDS`)
+    are rejected rather than extended past their real lifetime. Excessively large finite
+    values are clamped down to `MAX_EXPIRES_IN_SECONDS`.
+    """
+    seconds: float = float(default_seconds)
+    if not isinstance(raw_expires_in, bool) and isinstance(raw_expires_in, (int, float)):
+        try:
+            candidate = float(raw_expires_in)
+        except OverflowError:
+            candidate = float("nan")
+        if math.isfinite(candidate):
+            if candidate < MIN_EXPIRES_IN_SECONDS:
+                raise error_cls("令牌响应的 expires_in 过短，已拒绝")
+            seconds = min(candidate, float(MAX_EXPIRES_IN_SECONDS))
+    try:
+        return _format_utc(ts_now + timedelta(seconds=seconds))
+    except OverflowError:
+        return _format_utc(ts_now + timedelta(seconds=default_seconds))
 
 
 def _parse_scopes(raw_scope: Any, fallback: Tuple[str, ...]) -> Tuple[str, ...]:
@@ -895,32 +1000,105 @@ def refresh_profile(
         if not refresh_tok:
             raise SiwcRefreshError("缺少 refresh_token，请重新运行 scripts/siwc_connect.py")
 
-        status, payload = http_post(
-            SIWC_TOKEN_URL,
-            {
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_tok,
-                "client_id": current.client_id,
-                "resource": SIWC_RESOURCE,
-            },
+        ts_start = _utc_now(now)
+        current_rt_fp = _token_fingerprint(refresh_tok)
+        backoff_applies = (
+            current.refresh_backoff_token_fp is None
+            or current.refresh_backoff_token_fp == current_rt_fp
         )
+        if current.refresh_backoff_until is not None and backoff_applies:
+            backoff_until = _parse_utc(
+                current.refresh_backoff_until, field_name="refresh_backoff_until"
+            )
+            if ts_start < backoff_until:
+                raise SiwcRefreshError("令牌刷新正处于冷却期，请稍后重试")
+
+        def _check_commit_preconditions() -> None:
+            # The locks above are still held, so no other writer can have touched the file since
+            # `doc` was read. These checks guard same-process logout (epoch) and a file removed
+            # or replaced by a writer that does not take the lock.
+            if _logout_epoch(settings_dir) != epoch_before:
+                raise SiwcRefreshError("刷新期间凭据已登出，放弃写入")
+            live_doc = read_profiles(settings_dir)
+            if live_doc is None or profile_id not in live_doc.profiles:
+                raise SiwcRefreshError("刷新期间凭据已被删除，放弃写入")
+            if live_doc.profiles[profile_id].subject != current.subject:
+                raise SiwcRefreshError("刷新期间本地账户已变更，放弃写入")
+
+        def _persist_failure_backoff(
+            *,
+            rotated_refresh: Optional[str] = None,
+            preserve_rt: bool = False,
+        ) -> None:
+            """Record cross-process exponential cooldown on disk starting from failure
+            completion time, optionally preserving ONLY a rotated refresh_token while
+            keeping old access_token/id_token/scopes and expired state."""
+            try:
+                _check_commit_preconditions()
+                ts_done = _utc_now(now)
+                prev_failures = current.refresh_backoff_failures if backoff_applies else 0
+                failures = prev_failures + 1
+                delay = min(
+                    REFRESH_BACKOFF_BASE_SECONDS * (2 ** (failures - 1)),
+                    REFRESH_BACKOFF_MAX_SECONDS,
+                )
+                next_allowed = _format_utc(ts_done + timedelta(seconds=delay))
+                if (
+                    preserve_rt
+                    and isinstance(rotated_refresh, str)
+                    and rotated_refresh
+                    and rotated_refresh != refresh_tok
+                ):
+                    effective_rt_secret = Secret(rotated_refresh)
+                    effective_rt_fp = _token_fingerprint(rotated_refresh)
+                    effective_expires_at = (
+                        current.expires_at
+                        if current.is_expired(now=ts_done)
+                        else _format_utc(ts_done)
+                    )
+                else:
+                    effective_rt_secret = current.refresh_token
+                    effective_rt_fp = current_rt_fp
+                    effective_expires_at = current.expires_at
+                failed_state = replace(
+                    current,
+                    refresh_token=effective_rt_secret,
+                    expires_at=effective_expires_at,
+                    saved_at=_format_utc(ts_done),
+                    refresh_backoff_until=next_allowed,
+                    refresh_backoff_failures=failures,
+                    refresh_backoff_token_fp=effective_rt_fp,
+                )
+                save_profile(settings_dir, failed_state, host_id=doc.host_id)
+            except Exception:
+                pass
+
+        try:
+            status, payload = http_post(
+                SIWC_TOKEN_URL,
+                {
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_tok,
+                    "client_id": current.client_id,
+                    "resource": SIWC_RESOURCE,
+                },
+            )
+        except Exception:
+            _persist_failure_backoff(preserve_rt=False)
+            raise
         if status != 200:
+            _persist_failure_backoff(preserve_rt=False)
             raise SiwcRefreshError("ChatGPT 套餐令牌刷新被拒绝，请重新运行 scripts/siwc_connect.py")
 
         new_access = payload.get("access_token")
         if not isinstance(new_access, str) or not new_access:
+            _persist_failure_backoff(preserve_rt=False)
             raise SiwcRefreshError("令牌刷新响应缺少 access_token")
         register_values(
             value
             for value in (new_access, payload.get("refresh_token"), payload.get("id_token"))
             if isinstance(value, str)
         )
-
-        expires_in = payload.get("expires_in", 3600)
-        if not isinstance(expires_in, (int, float)) or expires_in <= 0:
-            expires_in = 3600
-        ts_now = _utc_now(now)
-        new_expires_at = _format_utc(ts_now + timedelta(seconds=float(expires_in)))
 
         new_refresh = payload.get("refresh_token")
         refresh_secret = (
@@ -933,19 +1111,46 @@ def refresh_profile(
         id_secret = current.id_token
         email = current.email
         if isinstance(new_id_token, str) and new_id_token:
-            jwks = jwks_fetcher()
-            claims = verify_id_token(
-                new_id_token,
-                expected_issuer=current.issuer,
-                expected_audience=current.client_id,
-                jwks=jwks,
-                now=ts_now,
-            )
+            try:
+                jwks = jwks_fetcher()
+            except Exception:
+                # Upstream has already redeemed `refresh_tok` and may have invalidated it.
+                # Durably preserve ONLY a rotated refresh_token AND persist cross-process
+                # cooldown from completion time while keeping the profile expired/unverified.
+                _persist_failure_backoff(rotated_refresh=new_refresh, preserve_rt=True)
+                raise
+            try:
+                claims = verify_id_token(
+                    new_id_token,
+                    expected_issuer=current.issuer,
+                    expected_audience=current.client_id,
+                    jwks=jwks,
+                    now=_utc_now(now),
+                )
+            except Exception:
+                _persist_failure_backoff(preserve_rt=False)
+                raise
             if claims.get("sub") != current.subject:
+                _persist_failure_backoff(preserve_rt=False)
                 raise SiwcRefreshError("刷新返回的账户身份不一致")
             if isinstance(claims.get("email"), str) and claims["email"]:
                 email = claims["email"]
             id_secret = Secret(new_id_token)
+
+        try:
+            # Compute expiry conservatively from request start (`ts_start`), never extending
+            # lifetime across a slow token POST.
+            new_expires_at = expires_at_from_payload(
+                ts_start,
+                payload.get("expires_in", 3600),
+                error_cls=SiwcRefreshError,
+            )
+        except SiwcRefreshError:
+            # Identity verification (if id_token was present) has already succeeded.
+            # Preserve any rotated refresh_token and persist cross-process cooldown from
+            # failure completion time, while rejecting the short-TTL access token.
+            _persist_failure_backoff(rotated_refresh=new_refresh, preserve_rt=True)
+            raise
 
         new_scopes = _parse_scopes(payload.get("scope"), current.scopes)
         new_token_type = payload.get("token_type")
@@ -953,17 +1158,9 @@ def refresh_profile(
             new_token_type if isinstance(new_token_type, str) and new_token_type else current.token_type
         )
 
-        # The locks above are still held, so no other writer can have touched the file since
-        # `doc` was read. These checks guard same-process logout (epoch) and a file removed
-        # or replaced by a writer that does not take the lock.
-        if _logout_epoch(settings_dir) != epoch_before:
-            raise SiwcRefreshError("刷新期间凭据已登出，放弃写入")
-        live_doc = read_profiles(settings_dir)
-        if live_doc is None or profile_id not in live_doc.profiles:
-            raise SiwcRefreshError("刷新期间凭据已被删除，放弃写入")
-        if live_doc.profiles[profile_id].subject != current.subject:
-            raise SiwcRefreshError("刷新期间本地账户已变更，放弃写入")
+        _check_commit_preconditions()
 
+        ts_commit = _utc_now(now)
         updated = replace(
             current,
             email=email,
@@ -973,7 +1170,10 @@ def refresh_profile(
             token_type=token_type,
             expires_at=new_expires_at,
             scopes=new_scopes,
-            saved_at=_format_utc(ts_now),
+            saved_at=_format_utc(ts_commit),
+            refresh_backoff_until=None,
+            refresh_backoff_failures=0,
+            refresh_backoff_token_fp=None,
         )
         save_profile(settings_dir, updated, host_id=doc.host_id)
         return updated

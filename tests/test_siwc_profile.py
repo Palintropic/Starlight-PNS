@@ -618,10 +618,22 @@ class SiwcReviewFixTests(unittest.TestCase):
             self.assertFalse(card["connected"])
             self.assertIn("siwc_profiles.json", card["problem"])
 
-        # The SIWC line itself still fails closed on the broken file.
+        # When SIWC is active, cold load degrades cleanly so the server can start and the
+        # operator can switch back to env/cards, while validation, publish, token access,
+        # and writers still fail closed on the broken file.
         self._write_provider("siwc")
+        siwc_settings, catalog = ps.load_model_settings(self.settings_dir, env, ooc_threshold=5.0)
+        self.assertEqual(siwc_settings.generation.card, ps.SIWC_CARD)
+        self.assertFalse(siwc_settings.public_dict()["siwc_card"]["available"])
+        self.assertIn("siwc_profiles.json", siwc_settings.public_dict()["siwc_card"]["problem"])
         with self.assertRaises(ProviderSettingsError):
-            ps.load_model_settings(self.settings_dir, env, ooc_threshold=5.0)
+            bool(siwc_settings.generation.token)
+        with self.assertRaises(ProviderSettingsError):
+            siwc_settings.generation.token.reveal()
+        with self.assertRaises(ProviderSettingsError):
+            ps.validate_settings(siwc_settings, catalog)
+        with self.assertRaises(ProviderSettingsError):
+            ps.validate_for_publish(siwc_settings, catalog, env)
 
         # Writers keep refusing to treat the broken file as empty.
         with self.assertRaises(ProviderSettingsError):
@@ -1079,6 +1091,1024 @@ class SiwcReviewRound3Tests(unittest.TestCase):
                 host_id=self.host_id,
             )
         self.assertEqual(load_profile(self.settings_dir).model, "gpt-4o")
+
+    def test_default_http_post_form_translates_timeout_oserror_and_http_exception(self) -> None:
+        import http.client
+        from unittest.mock import patch
+
+        from pns.runtime import provider_settings as ps
+        from pns.runtime.siwc_profile import (
+            SIWC_TOKEN_URL,
+            default_fetch_jwks,
+            default_http_post_form,
+        )
+
+        for exc in (
+            TimeoutError("timed out"),
+            OSError("network unreachable"),
+            http.client.IncompleteRead(b"partial"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                with patch("urllib.request.urlopen", side_effect=exc):
+                    with self.assertRaises(SiwcRefreshError):
+                        default_http_post_form(SIWC_TOKEN_URL, {"grant_type": "refresh_token"})
+
+        # validate_for_publish must translate TimeoutError into ProviderSettingsError, not leak 500.
+        expired = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        save_profile(self.settings_dir, _sample_profile(host_id=self.host_id, expires_at=expired), host_id=self.host_id)
+        catalog = ps.load_accounts(self.settings_dir)
+        doc = ps.set_active(ps.EMPTY_DOCUMENT, {"generation": ps.SIWC_CARD, "judge": {"follow": "generation"}})
+        settings = ps.settings_from_document(doc, catalog, {}, ooc_threshold=5.0, settings_dir=self.settings_dir)
+        with patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            with self.assertRaises(ProviderSettingsError):
+                ps.validate_for_publish(settings, catalog, {})
+
+        with patch("urllib.request.urlopen", side_effect=http.client.IncompleteRead(b"partial")):
+            with self.assertRaises(SiwcAuthError):
+                default_fetch_jwks()
+
+    def test_refresh_and_exchange_reject_bool_and_non_finite_expires_in(self) -> None:
+        now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+        expected_exp = (now + timedelta(seconds=3600)).isoformat()
+        expired = (now - timedelta(minutes=10)).isoformat()
+        jwks = _make_jwks()
+
+        verifier, _ = siwc_connect.generate_pkce_pair()
+        attempt = siwc_connect.PendingAuthAttempt(
+            client_id=SIWC_DYNAMIC_CLIENT_ID,
+            is_dynamic_registration=True,
+            redirect_uri=siwc_connect.make_redirect_uri(1455),
+            state="state_exp",
+            nonce="nonce_exp",
+            code_verifier=verifier,
+            host_id=self.host_id,
+            scopes=SIWC_DEFAULT_SCOPES,
+            model="gpt-5.4",
+        )
+        id_tok = _sign_rs256_jwt(
+            {
+                "iss": SIWC_ISSUER,
+                "aud": "oaiapp_issued_exp",
+                "sub": "user_sub_exp",
+                "email": "ena@example.com",
+                "nonce": attempt.nonce,
+                "exp": int((now + timedelta(hours=1)).timestamp()),
+            }
+        )
+
+        from pns.runtime.siwc_profile import MAX_EXPIRES_IN_SECONDS
+
+        cases = (
+            (True, expected_exp),
+            (False, expected_exp),
+            ("3600", expected_exp),
+            (None, expected_exp),
+            (float("inf"), expected_exp),
+            (float("-inf"), expected_exp),
+            (float("nan"), expected_exp),
+            (10**400, expected_exp),
+            (1e20, (now + timedelta(seconds=MAX_EXPIRES_IN_SECONDS)).isoformat()),
+        )
+        for bad_expires_in, want_exp in cases:
+            with self.subTest(expires_in=bad_expires_in):
+                save_profile(
+                    self.settings_dir,
+                    _sample_profile(host_id=self.host_id, expires_at=expired),
+                    host_id=self.host_id,
+                )
+                refreshed = refresh_profile(
+                    self.settings_dir,
+                    http_post=lambda url, form, val=bad_expires_in: (
+                        200,
+                        {"access_token": "at_ok_exp", "expires_in": val},
+                    ),
+                    now=now,
+                )
+                self.assertEqual(refreshed.expires_at, want_exp)
+
+                exchanged = siwc_connect.exchange_code_for_profile(
+                    code="code_exp",
+                    issued_client_id="oaiapp_issued_exp",
+                    attempt=attempt,
+                    http_post=lambda url, form, val=bad_expires_in: (
+                        200,
+                        {
+                            "access_token": "at_login_exp",
+                            "refresh_token": "rt_login_exp",
+                            "id_token": id_tok,
+                            "expires_in": val,
+                            "scope": " ".join(SIWC_DEFAULT_SCOPES),
+                            "token_type": "Bearer",
+                        },
+                    ),
+                    jwks_fetcher=lambda: jwks,
+                    now=now,
+                )
+                self.assertEqual(exchanged.expires_at, want_exp)
+
+        # Abnormally short or non-positive finite numeric expires_in MUST be rejected rather
+        # than extended past the token's real lifetime.
+        for short_val in (-10, 0, 1, 30, 60):
+            with self.subTest(short_expires_in=short_val):
+                save_profile(
+                    self.settings_dir,
+                    _sample_profile(
+                        host_id=self.host_id,
+                        access_token="at_before_short_ttl",
+                        expires_at=expired,
+                    ),
+                    host_id=self.host_id,
+                )
+                with self.assertRaises(SiwcRefreshError) as refresh_ctx:
+                    refresh_profile(
+                        self.settings_dir,
+                        http_post=lambda url, form, val=short_val: (
+                            200,
+                            {"access_token": "at_short_exp", "expires_in": val},
+                        ),
+                        now=now,
+                    )
+                self.assertEqual(str(refresh_ctx.exception), "令牌响应的 expires_in 过短，已拒绝")
+                # Rejected short TTL must not overwrite the stored profile.
+                self.assertEqual(load_profile(self.settings_dir).access_token.reveal(), "at_before_short_ttl")
+
+                with self.assertRaises(SiwcAuthError) as exchange_ctx:
+                    siwc_connect.exchange_code_for_profile(
+                        code="code_exp",
+                        issued_client_id="oaiapp_issued_exp",
+                        attempt=attempt,
+                        http_post=lambda url, form, val=short_val: (
+                            200,
+                            {
+                                "access_token": "at_short_login",
+                                "refresh_token": "",
+                                "id_token": id_tok,
+                                "expires_in": val,
+                                "scope": " ".join(SIWC_DEFAULT_SCOPES),
+                                "token_type": "Bearer",
+                            },
+                        ),
+                        jwks_fetcher=lambda: jwks,
+                        now=now,
+                    )
+                self.assertEqual(str(exchange_ctx.exception), "令牌响应的 expires_in 过短，已拒绝")
+
+    def test_refresh_preserves_rotated_refresh_token_when_jwks_fails_without_enabling_unverified_tokens(self) -> None:
+        """Kanade P2-3: if refresh rotates refresh_token and JWKS fetch fails, persist the rotated
+        refresh_token while keeping the profile expired/unverified so the next attempt recovers."""
+        now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+        expired = (now - timedelta(minutes=10)).isoformat()
+        jwks = _make_jwks()
+        id_tok_ok = _sign_rs256_jwt(
+            {
+                "iss": SIWC_ISSUER,
+                "aud": "oaiapp_test123",
+                "sub": "user_sub_1",
+                "email": "airi@example.com",
+                "exp": int((now + timedelta(hours=1)).timestamp()),
+            }
+        )
+
+        # Case 1: expired profile -> token rotation succeeds -> JWKS fetch fails transiently.
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_old",
+                refresh_token="rt_old",
+                expires_at=expired,
+            ),
+            host_id=self.host_id,
+        )
+        redeemed = []
+
+        def post_step1(url, form):
+            redeemed.append(form["refresh_token"])
+            return (
+                200,
+                {
+                    "access_token": "at_unverified_1",
+                    "refresh_token": "rt_rotated_1",
+                    "id_token": id_tok_ok,
+                    "expires_in": 3600,
+                },
+            )
+
+        with self.assertRaises(SiwcAuthError):
+            refresh_profile(
+                self.settings_dir,
+                http_post=post_step1,
+                jwks_fetcher=lambda: (_ for _ in ()).throw(SiwcAuthError("无法获取 OpenAI JWKS 公钥")),
+                now=now,
+            )
+        self.assertEqual(redeemed, ["rt_old"])
+
+        mid = load_profile(self.settings_dir)
+        self.assertIsNotNone(mid)
+        self.assertEqual(mid.refresh_token.reveal(), "rt_rotated_1")
+        self.assertEqual(mid.access_token.reveal(), "at_old")
+        self.assertEqual(mid.id_token.reveal(), "id_tok_placeholder")
+        self.assertTrue(mid.is_expired(now=now))
+        self.assertTrue(mid.needs_refresh(now=now))
+
+        # Second attempt (after cooldown elapses & JWKS recovered) redeems rt_rotated_1 and recovers fully.
+        from pns.runtime.siwc_profile import REFRESH_BACKOFF_BASE_SECONDS
+
+        def post_step2(url, form):
+            redeemed.append(form["refresh_token"])
+            return (
+                200,
+                {
+                    "access_token": "at_verified_2",
+                    "refresh_token": "rt_rotated_2",
+                    "id_token": id_tok_ok,
+                    "expires_in": 3600,
+                },
+            )
+
+        recovered = refresh_profile(
+            self.settings_dir,
+            http_post=post_step2,
+            jwks_fetcher=lambda: jwks,
+            now=now + timedelta(seconds=REFRESH_BACKOFF_BASE_SECONDS),
+        )
+        self.assertEqual(redeemed, ["rt_old", "rt_rotated_1"])
+        self.assertEqual(recovered.access_token.reveal(), "at_verified_2")
+        self.assertEqual(recovered.refresh_token.reveal(), "rt_rotated_2")
+        self.assertEqual(recovered.id_token.reveal(), id_tok_ok)
+        self.assertFalse(recovered.is_expired(now=now + timedelta(seconds=REFRESH_BACKOFF_BASE_SECONDS)))
+
+        # Case 2: force=True on an unexpired profile -> JWKS fails -> rotated RT saved AND
+        # expires_at clamped <= now so the unverified/stale access_token cannot be reused.
+        future = (now + timedelta(minutes=30)).isoformat()
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_force_old",
+                refresh_token="rt_force_old",
+                expires_at=future,
+            ),
+            host_id=self.host_id,
+        )
+        with self.assertRaises(SiwcAuthError):
+            refresh_profile(
+                self.settings_dir,
+                force=True,
+                http_post=lambda url, form: (
+                    200,
+                    {
+                        "access_token": "at_force_unverified",
+                        "refresh_token": "rt_force_rotated",
+                        "id_token": id_tok_ok,
+                        "expires_in": 3600,
+                    },
+                ),
+                jwks_fetcher=lambda: (_ for _ in ()).throw(SiwcAuthError("无法获取 OpenAI JWKS 公钥")),
+                now=now,
+            )
+        mid_force = load_profile(self.settings_dir)
+        self.assertEqual(mid_force.refresh_token.reveal(), "rt_force_rotated")
+        self.assertEqual(mid_force.access_token.reveal(), "at_force_old")
+        self.assertTrue(mid_force.is_expired(now=now))
+        self.assertTrue(mid_force.needs_refresh(now=now))
+
+        # Case 3: JWKS succeeds, ID token fails sub verification -> do NOT persist rotated RT.
+        id_tok_wrong_sub = _sign_rs256_jwt(
+            {
+                "iss": SIWC_ISSUER,
+                "aud": "oaiapp_test123",
+                "sub": "user_sub_DIFFERENT",
+                "email": "other@example.com",
+                "exp": int((now + timedelta(hours=1)).timestamp()),
+            }
+        )
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_sec_old",
+                refresh_token="rt_sec_old",
+                expires_at=expired,
+            ),
+            host_id=self.host_id,
+        )
+        with self.assertRaises(SiwcRefreshError):
+            refresh_profile(
+                self.settings_dir,
+                http_post=lambda url, form: (
+                    200,
+                    {
+                        "access_token": "at_sec_new",
+                        "refresh_token": "rt_sec_rotated_evil",
+                        "id_token": id_tok_wrong_sub,
+                        "expires_in": 3600,
+                    },
+                ),
+                jwks_fetcher=lambda: jwks,
+                now=now,
+            )
+        after_bad_sub = load_profile(self.settings_dir)
+        self.assertEqual(after_bad_sub.refresh_token.reveal(), "rt_sec_old")
+
+    def test_oauth_http_helpers_catch_huge_int_non_utf8_recursion_and_oversized_bodies(self) -> None:
+        """Kanade P2-4: huge integers, non-UTF-8 JWKS, deep JSON RecursionError, and oversized
+        bodies must translate to fixed domain errors rather than leaking raw exceptions."""
+        import io
+        from unittest.mock import patch
+
+        from pns.runtime import siwc_profile as sp
+
+        class _FakeResp:
+            def __init__(self, body: bytes, status: int = 200):
+                self._buf = io.BytesIO(body)
+                self.status = status
+
+            def read(self, amt: int = -1) -> bytes:
+                return self._buf.read(amt)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        huge_int_body = b'{"expires_in":' + (b"9" * 5000) + b"}"
+        with patch("urllib.request.urlopen", return_value=_FakeResp(huge_int_body)):
+            status, parsed = sp.default_http_post_form(sp.SIWC_TOKEN_URL, {"grant_type": "refresh_token"})
+        self.assertEqual((status, parsed), (200, {}))
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp(b"{}")):
+            with patch.object(sp.json, "loads", side_effect=RecursionError("deep")):
+                status, parsed = sp.default_http_post_form(sp.SIWC_TOKEN_URL, {"grant_type": "refresh_token"})
+        self.assertEqual((status, parsed), (200, {}))
+
+        oversized = b" " * (sp.MAX_OAUTH_RESPONSE_BYTES + 16)
+        with patch("urllib.request.urlopen", return_value=_FakeResp(oversized)):
+            with self.assertRaises(SiwcRefreshError) as ctx:
+                sp.default_http_post_form(sp.SIWC_TOKEN_URL, {"grant_type": "refresh_token"})
+        self.assertEqual(str(ctx.exception), "OpenAI 授权服务器响应过大")
+
+        # JWKS: non-UTF-8 bytes, huge int, RecursionError, oversized body.
+        with patch("urllib.request.urlopen", return_value=_FakeResp(b"\xff\xfe")):
+            with self.assertRaises(SiwcAuthError) as ctx:
+                sp.default_fetch_jwks()
+        self.assertEqual(str(ctx.exception), "OpenAI JWKS 响应不是合法 JSON")
+
+        huge_jwks = b'{"keys":[],"x":' + (b"9" * 5000) + b"}"
+        with patch("urllib.request.urlopen", return_value=_FakeResp(huge_jwks)):
+            with self.assertRaises(SiwcAuthError) as ctx:
+                sp.default_fetch_jwks()
+        self.assertEqual(str(ctx.exception), "OpenAI JWKS 响应不是合法 JSON")
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp(b"{}")):
+            with patch.object(sp.json, "loads", side_effect=RecursionError("deep")):
+                with self.assertRaises(SiwcAuthError) as ctx:
+                    sp.default_fetch_jwks()
+        self.assertEqual(str(ctx.exception), "OpenAI JWKS 响应不是合法 JSON")
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp(oversized)):
+            with self.assertRaises(SiwcAuthError) as ctx:
+                sp.default_fetch_jwks()
+        self.assertEqual(str(ctx.exception), "OpenAI JWKS 响应过大")
+
+    def test_expires_at_from_payload_rejects_short_ttl_and_clamps_upper_bound(self) -> None:
+        """Kanade round-2 #8: never extend a short/non-positive finite expires_in past its real
+        lifetime; reject < MIN_EXPIRES_IN_SECONDS while still clamping > MAX_EXPIRES_IN_SECONDS."""
+        from pns.runtime import siwc_profile as sp
+
+        now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+        max_exp = (now + timedelta(seconds=sp.MAX_EXPIRES_IN_SECONDS)).isoformat()
+        default_exp = (now + timedelta(seconds=3600)).isoformat()
+
+        for short in (-3600, -1, 0, 0.5, 1, 30, sp.REFRESH_SKEW_SECONDS, sp.MIN_EXPIRES_IN_SECONDS - 1):
+            with self.subTest(short=short):
+                with self.assertRaises(SiwcAuthError) as ctx:
+                    sp.expires_at_from_payload(now, short)
+                self.assertEqual(str(ctx.exception), "令牌响应的 expires_in 过短，已拒绝")
+
+        for huge in (sp.MAX_EXPIRES_IN_SECONDS + 1, 1e11, 1e20):
+            with self.subTest(huge=huge):
+                self.assertEqual(sp.expires_at_from_payload(now, huge), max_exp)
+
+        for invalid in (True, False, "3600", None, float("inf"), float("-inf"), float("nan"), 10**400):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(sp.expires_at_from_payload(now, invalid), default_exp)
+
+        for normal in (sp.MIN_EXPIRES_IN_SECONDS, 600, 3600, 86400, sp.MAX_EXPIRES_IN_SECONDS):
+            with self.subTest(normal=normal):
+                self.assertEqual(
+                    sp.expires_at_from_payload(now, normal),
+                    (now + timedelta(seconds=normal)).isoformat(),
+                )
+
+    def test_refresh_short_ttl_preserves_rotated_refresh_token_after_identity_and_commit_checks(self) -> None:
+        """Kanade round-3 P2 #2: short-TTL rejection must preserve a rotated refresh_token
+        after identity and concurrent-write checks pass, without adopting the short-TTL AT."""
+        now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+        expired = (now - timedelta(minutes=10)).isoformat()
+        jwks = _make_jwks()
+        id_tok_ok = _sign_rs256_jwt(
+            {
+                "iss": SIWC_ISSUER,
+                "aud": "oaiapp_test123",
+                "sub": "user_sub_1",
+                "email": "airi@example.com",
+                "exp": int((now + timedelta(hours=1)).timestamp()),
+            }
+        )
+        id_tok_wrong_sub = _sign_rs256_jwt(
+            {
+                "iss": SIWC_ISSUER,
+                "aud": "oaiapp_test123",
+                "sub": "user_sub_OTHER",
+                "email": "other@example.com",
+                "exp": int((now + timedelta(hours=1)).timestamp()),
+            }
+        )
+
+        # Case 1: rotated RT2 + expires_in=1 (no id_token) -> RT2 saved, AT rejected, next call redeems RT2.
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_old_1",
+                refresh_token="rt_1",
+                expires_at=expired,
+            ),
+            host_id=self.host_id,
+        )
+        redeemed = []
+
+        def post_short_then_ok(url, form):
+            rt = form["refresh_token"]
+            redeemed.append(rt)
+            if rt == "rt_1":
+                return 200, {"access_token": "at_short_bad", "refresh_token": "rt_2", "expires_in": 1}
+            if rt == "rt_2":
+                return 200, {"access_token": "at_recovered", "refresh_token": "rt_3", "expires_in": 3600}
+            return 400, {"error": "invalid_grant"}
+
+        with self.assertRaises(SiwcRefreshError) as ctx:
+            refresh_profile(self.settings_dir, http_post=post_short_then_ok, now=now)
+        self.assertEqual(str(ctx.exception), "令牌响应的 expires_in 过短，已拒绝")
+
+        mid = load_profile(self.settings_dir)
+        self.assertEqual(mid.refresh_token.reveal(), "rt_2")
+        self.assertEqual(mid.access_token.reveal(), "at_old_1")
+        self.assertTrue(mid.is_expired(now=now))
+        self.assertTrue(mid.needs_refresh(now=now))
+
+        # After any cooldown window, refreshing must submit rt_2 and recover.
+        recovered = refresh_profile(
+            self.settings_dir,
+            http_post=post_short_then_ok,
+            now=now + timedelta(minutes=10),
+        )
+        self.assertEqual(redeemed, ["rt_1", "rt_2"])
+        self.assertEqual(recovered.access_token.reveal(), "at_recovered")
+        self.assertEqual(recovered.refresh_token.reveal(), "rt_3")
+
+        # Case 2: rotated RT2 + valid id_token (matching sub) + expires_in=1 -> RT2 saved, AT/ID not adopted.
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_old_2",
+                refresh_token="rt_id_1",
+                expires_at=expired,
+            ),
+            host_id=self.host_id,
+        )
+        with self.assertRaises(SiwcRefreshError):
+            refresh_profile(
+                self.settings_dir,
+                http_post=lambda url, form: (
+                    200,
+                    {
+                        "access_token": "at_short_with_id",
+                        "refresh_token": "rt_id_2",
+                        "id_token": id_tok_ok,
+                        "expires_in": 1,
+                    },
+                ),
+                jwks_fetcher=lambda: jwks,
+                now=now,
+            )
+        mid2 = load_profile(self.settings_dir)
+        self.assertEqual(mid2.refresh_token.reveal(), "rt_id_2")
+        self.assertEqual(mid2.access_token.reveal(), "at_old_2")
+        self.assertEqual(mid2.id_token.reveal(), "id_tok_placeholder")
+        self.assertTrue(mid2.is_expired(now=now))
+
+        # Case 3: rotated RT2 + mismatched sub in id_token + expires_in=1 -> MUST NOT save RT2.
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_old_3",
+                refresh_token="rt_sec_1",
+                expires_at=expired,
+            ),
+            host_id=self.host_id,
+        )
+        with self.assertRaises(SiwcRefreshError) as bad_sub_ctx:
+            refresh_profile(
+                self.settings_dir,
+                http_post=lambda url, form: (
+                    200,
+                    {
+                        "access_token": "at_short_evil",
+                        "refresh_token": "rt_sec_evil",
+                        "id_token": id_tok_wrong_sub,
+                        "expires_in": 1,
+                    },
+                ),
+                jwks_fetcher=lambda: jwks,
+                now=now,
+            )
+        self.assertEqual(str(bad_sub_ctx.exception), "刷新返回的账户身份不一致")
+        self.assertEqual(load_profile(self.settings_dir).refresh_token.reveal(), "rt_sec_1")
+
+        # Case 4: profile deleted during refresh returning rotated RT2 + expires_in=1 -> MUST NOT resurrect.
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_old_4",
+                refresh_token="rt_del_1",
+                expires_at=expired,
+            ),
+            host_id=self.host_id,
+        )
+
+        def post_while_deleted(url, form):
+            (self.settings_dir / SIWC_PROFILES_FILE).unlink()
+            return 200, {"access_token": "at_short_del", "refresh_token": "rt_del_2", "expires_in": 1}
+
+        with self.assertRaises(SiwcRefreshError):
+            refresh_profile(self.settings_dir, http_post=post_while_deleted, now=now)
+        self.assertIsNone(load_profile(self.settings_dir))
+
+    def test_refresh_short_ttl_triggers_cooldown_backoff_and_prevents_post_storm(self) -> None:
+        """Kanade round-3 P2 #1: repeated calls after a short-TTL rejection must fail fast
+        during cooldown instead of storming the upstream token endpoint."""
+        from unittest.mock import patch
+        from pns.logic import openai_responses
+        from pns.runtime import siwc_profile as sp
+
+        # 1) Public complete_text() -> SiwcSecret.reveal() -> refresh_profile() storm probe:
+        # 8 consecutive calls while upstream returns expires_in=1 must send ONLY 1 token POST
+        # and 0 inference requests.
+        expired_real = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_storm_old",
+                refresh_token="rt_storm_1",
+                expires_at=expired_real,
+            ),
+            host_id=self.host_id,
+        )
+        post_calls = []
+        inference_calls = []
+
+        import io
+        import urllib.parse
+
+        class _FakeStormResp:
+            status = 200
+
+            def __init__(self, body: bytes):
+                self._buf = io.BytesIO(body)
+
+            def read(self, amt: int = -1) -> bytes:
+                return self._buf.read(amt)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            parsed_form = dict(urllib.parse.parse_qsl(req.data.decode("utf-8")))
+            post_calls.append(parsed_form["refresh_token"])
+            body = json.dumps(
+                {"access_token": "at_storm_short", "refresh_token": "rt_storm_2", "expires_in": 1}
+            ).encode("utf-8")
+            return _FakeStormResp(body)
+
+        class _CountingClient:
+            class _Responses:
+                def create(self, **kw):
+                    inference_calls.append(kw)
+                    return iter([])
+
+            responses = _Responses()
+
+        handle = openai_responses._SiwcClientHandle("at_storm_old", factory=lambda tok, base_url=None: _CountingClient())
+        secret = SiwcSecret(self.settings_dir)
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            for _ in range(8):
+                with self.assertRaises(SiwcRefreshError):
+                    openai_responses.complete_text(
+                        handle,
+                        model="gpt-5.6-luna",
+                        instructions="sys",
+                        input_items=[{"role": "user", "content": "hi"}],
+                        secret=secret,
+                    )
+
+        self.assertEqual(post_calls, ["rt_storm_1"])
+        self.assertEqual(inference_calls, [])
+        self.assertEqual(load_profile(self.settings_dir).refresh_token.reveal(), "rt_storm_2")
+
+        # 2) Exponential backoff with explicit timestamps and recovery once cooldown elapses.
+        t0 = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+        expired_t0 = (t0 - timedelta(minutes=10)).isoformat()
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_exp_old",
+                refresh_token="rt_b1",
+                expires_at=expired_t0,
+            ),
+            host_id=self.host_id,
+        )
+        seq = []
+
+        def backoff_post(url, form):
+            rt = form["refresh_token"]
+            seq.append(rt)
+            if rt == "rt_b1":
+                return 200, {"access_token": "at_s1", "refresh_token": "rt_b2", "expires_in": 1}
+            if rt == "rt_b2":
+                return 200, {"access_token": "at_s2", "refresh_token": "rt_b3", "expires_in": 1}
+            if rt == "rt_b3":
+                return 200, {"access_token": "at_ok", "refresh_token": "rt_b4", "expires_in": 3600}
+            return 400, {"error": "invalid_grant"}
+
+        # t0: 1st POST fails with short TTL -> base cooldown (15s).
+        with self.assertRaises(SiwcRefreshError):
+            refresh_profile(self.settings_dir, http_post=backoff_post, now=t0)
+        self.assertEqual(seq, ["rt_b1"])
+
+        # t0 + 14s: still inside 1st cooldown -> NO POST.
+        with self.assertRaises(SiwcRefreshError) as cd1:
+            refresh_profile(self.settings_dir, http_post=backoff_post, now=t0 + timedelta(seconds=14))
+        self.assertIn("冷却", str(cd1.exception))
+        self.assertEqual(seq, ["rt_b1"])
+
+        # t0 + 15s: 1st cooldown elapsed -> 2nd POST submits rt_b2 -> fails again -> 30s cooldown.
+        with self.assertRaises(SiwcRefreshError):
+            refresh_profile(
+                self.settings_dir,
+                http_post=backoff_post,
+                now=t0 + timedelta(seconds=sp.REFRESH_BACKOFF_BASE_SECONDS),
+            )
+        self.assertEqual(seq, ["rt_b1", "rt_b2"])
+
+        # t0 + 44s: still inside 2nd doubled cooldown (15 + 30 = 45s) -> NO POST.
+        with self.assertRaises(SiwcRefreshError) as cd2:
+            refresh_profile(
+                self.settings_dir,
+                http_post=backoff_post,
+                now=t0 + timedelta(seconds=sp.REFRESH_BACKOFF_BASE_SECONDS * 3 - 1),
+            )
+        self.assertIn("冷却", str(cd2.exception))
+        self.assertEqual(seq, ["rt_b1", "rt_b2"])
+
+        # t0 + 45s: 2nd cooldown elapsed -> 3rd POST submits rt_b3 -> recovers!
+        recovered = refresh_profile(
+            self.settings_dir,
+            http_post=backoff_post,
+            now=t0 + timedelta(seconds=sp.REFRESH_BACKOFF_BASE_SECONDS * 3),
+        )
+        self.assertEqual(seq, ["rt_b1", "rt_b2", "rt_b3"])
+        self.assertEqual(recovered.access_token.reveal(), "at_ok")
+        self.assertEqual(recovered.refresh_token.reveal(), "rt_b4")
+
+        # 3) Out-of-process profile replacement (new saved_at) bypasses stale cooldown immediately.
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_oop_old",
+                refresh_token="rt_oop_1",
+                expires_at=expired_t0,
+            ),
+            host_id=self.host_id,
+        )
+        with self.assertRaises(SiwcRefreshError):
+            refresh_profile(
+                self.settings_dir,
+                http_post=lambda url, form: (200, {"access_token": "at_short", "expires_in": 1}),
+                now=t0,
+            )
+        # Simulate another process rewriting siwc_profiles.json directly on disk with new saved_at.
+        path = self.settings_dir / SIWC_PROFILES_FILE
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["profiles"]["default"]["saved_at"] = (t0 + timedelta(seconds=1)).isoformat()
+        raw["profiles"]["default"]["refresh_token"] = "rt_oop_relogin"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+
+        oop_redeemed = []
+
+        def post_after_relogin(url, form):
+            oop_redeemed.append(form["refresh_token"])
+            return 200, {"access_token": "at_oop_ok", "refresh_token": "rt_oop_2", "expires_in": 3600}
+
+        refreshed = refresh_profile(
+            self.settings_dir,
+            http_post=post_after_relogin,
+            now=t0 + timedelta(seconds=2),
+        )
+        self.assertEqual(oop_redeemed, ["rt_oop_relogin"])
+        self.assertEqual(refreshed.access_token.reveal(), "at_oop_ok")
+
+    def test_cross_process_refresh_cooldown_is_shared_and_not_reset_by_rt_preservation(self) -> None:
+        """Kanade round-4 P2 #1: cooldown state persisted in siwc_profiles.json under the
+        cross-process lock must be shared across processes and never cleared by RT preservation."""
+        import os
+        import subprocess
+        import sys
+        from pns.runtime import siwc_profile as sp
+
+        t0 = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+        expired_t0 = (t0 - timedelta(minutes=10)).isoformat()
+
+        # Verify legacy v1 profile JSON without any refresh_backoff_* fields still loads cleanly.
+        legacy_payload = {
+            "version": 1,
+            "host_id": self.host_id,
+            "profiles": {
+                "default": {
+                    "email": "airi@example.com",
+                    "issuer": SIWC_ISSUER,
+                    "subject": "user_sub_1",
+                    "client_id": "oaiapp_test123",
+                    "ext_agent_host_id": self.host_id,
+                    "id_token": "id_legacy",
+                    "access_token": "at_legacy",
+                    "refresh_token": "rt_1",
+                    "token_type": "Bearer",
+                    "expires_at": expired_t0,
+                    "scopes": list(SIWC_DEFAULT_SCOPES),
+                    "model": "gpt-5.6-luna",
+                    "saved_at": "2026-12-09T00:00:00+00:00",
+                }
+            },
+        }
+        (self.settings_dir / SIWC_PROFILES_FILE).write_text(json.dumps(legacy_payload), encoding="utf-8")
+        loaded_legacy = load_profile(self.settings_dir)
+        self.assertIsNotNone(loaded_legacy)
+        self.assertEqual(loaded_legacy.refresh_token.reveal(), "rt_1")
+
+        posts_log = Path(self._tmp.name) / "xproc_posts.log"
+
+        def post_in_parent(url, form):
+            rt = form["refresh_token"]
+            with posts_log.open("a", encoding="utf-8") as f:
+                f.write(f"A:{rt}\n")
+            if rt == "rt_1":
+                return 200, {"access_token": "at_s1", "refresh_token": "rt_2", "expires_in": 1}
+            if rt == "rt_3":
+                return 200, {"access_token": "at_recovered", "refresh_token": "rt_4", "expires_in": 3600}
+            return 200, {"access_token": "at_sx", "refresh_token": "rt_unexpected", "expires_in": 1}
+
+        child_code = (
+            "import sys\n"
+            "from datetime import datetime\n"
+            "from pathlib import Path\n"
+            "from pns.runtime.siwc_profile import SiwcRefreshError, refresh_profile\n"
+            "sdir, log_path, now_iso, next_rt = sys.argv[1:5]\n"
+            "now = datetime.fromisoformat(now_iso)\n"
+            "def fake_post(url, form):\n"
+            "    with open(log_path, 'a', encoding='utf-8') as f:\n"
+            "        f.write(f'B:{form[\"refresh_token\"]}\\n')\n"
+            "    return 200, {'access_token': 'at_b_short', 'refresh_token': next_rt, 'expires_in': 1}\n"
+            "try:\n"
+            "    refresh_profile(Path(sdir), http_post=fake_post, now=now)\n"
+            "except SiwcRefreshError as e:\n"
+            "    print(str(e))\n"
+            "    sys.exit(10)\n"
+            "sys.exit(0)\n"
+        )
+        env = dict(os.environ, PYTHONPATH=str(_REPO_ROOT))
+
+        def run_child(at_dt: datetime, next_rt: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, "-c", child_code, str(self.settings_dir), str(posts_log), at_dt.isoformat(), next_rt],
+                cwd=str(_REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        # 1) Process A at t=0 submits rt_1 -> short TTL + rt_2 -> enters 15s cooldown on disk.
+        with self.assertRaises(SiwcRefreshError):
+            refresh_profile(self.settings_dir, http_post=post_in_parent, now=t0)
+
+        # 2) Process B at t=1 must see Process A's persisted cooldown -> 0 POSTs.
+        res_b1 = run_child(t0 + timedelta(seconds=1), "rt_b_unused")
+        self.assertEqual(res_b1.returncode, 10, res_b1.stderr)
+        self.assertIn("冷却", res_b1.stdout)
+
+        # 3) Process A at t=2 must STILL be in cooldown -> 0 POSTs (total still 1 POST!).
+        with self.assertRaises(SiwcRefreshError) as ctx_a2:
+            refresh_profile(self.settings_dir, http_post=post_in_parent, now=t0 + timedelta(seconds=2))
+        self.assertIn("冷却", str(ctx_a2.exception))
+        self.assertEqual(posts_log.read_text(encoding="utf-8").splitlines(), ["A:rt_1"])
+
+        # 4) Process B at t=15s retries (submits rt_2 -> returns rt_3 + short TTL) -> 30s cooldown until t=45s.
+        res_b2 = run_child(t0 + timedelta(seconds=sp.REFRESH_BACKOFF_BASE_SECONDS), "rt_3")
+        self.assertEqual(res_b2.returncode, 10, res_b2.stderr)
+        self.assertEqual(posts_log.read_text(encoding="utf-8").splitlines(), ["A:rt_1", "B:rt_2"])
+
+        # 5) Process A at t=30s sees Process B's doubled 30s cooldown -> 0 POSTs.
+        with self.assertRaises(SiwcRefreshError) as ctx_a3:
+            refresh_profile(
+                self.settings_dir,
+                http_post=post_in_parent,
+                now=t0 + timedelta(seconds=sp.REFRESH_BACKOFF_BASE_SECONDS * 2),
+            )
+        self.assertIn("冷却", str(ctx_a3.exception))
+        self.assertEqual(posts_log.read_text(encoding="utf-8").splitlines(), ["A:rt_1", "B:rt_2"])
+
+        # 6) Process A at t=45s recovers with rt_3 and clears persisted cooldown.
+        recovered = refresh_profile(
+            self.settings_dir,
+            http_post=post_in_parent,
+            now=t0 + timedelta(seconds=sp.REFRESH_BACKOFF_BASE_SECONDS * 3),
+        )
+        self.assertEqual(posts_log.read_text(encoding="utf-8").splitlines(), ["A:rt_1", "B:rt_2", "A:rt_3"])
+        self.assertEqual(recovered.access_token.reveal(), "at_recovered")
+        self.assertEqual(recovered.refresh_token.reveal(), "rt_4")
+        self.assertIsNone(recovered.refresh_backoff_until)
+        self.assertEqual(recovered.refresh_backoff_failures, 0)
+
+    def test_refresh_cooldown_starts_after_slow_post_completes(self) -> None:
+        """Kanade round-4 P2 #2: a slow 16s POST returning short TTL must start its 15s
+        cooldown from completion time (t+16s -> t+31s), not from request start (t+0s -> t+15s)."""
+        from unittest.mock import patch
+        from pns.runtime import siwc_profile as sp
+
+        t0 = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+        clock = [t0]
+        expired = (t0 - timedelta(minutes=10)).isoformat()
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_slow_old",
+                refresh_token="rt_slow_1",
+                expires_at=expired,
+            ),
+            host_id=self.host_id,
+        )
+
+        posts = []
+
+        def slow_post(url, form):
+            rt = form["refresh_token"]
+            posts.append(rt)
+            if rt == "rt_slow_1":
+                # Simulate a 16-second upstream token POST (> 15s base cooldown).
+                clock[0] = clock[0] + timedelta(seconds=sp.REFRESH_BACKOFF_BASE_SECONDS + 1)
+                return 200, {"access_token": "at_slow_short", "refresh_token": "rt_slow_2", "expires_in": 1}
+            return 200, {"access_token": "at_slow_ok", "refresh_token": "rt_slow_3", "expires_in": 3600}
+
+        def fake_utc_now(now=None):
+            if now is None:
+                return clock[0]
+            return now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+
+        with patch.object(sp, "_utc_now", side_effect=fake_utc_now):
+            # Call 1 starts at t=0, finishes at t=16s -> cooldown must hold until t=31s.
+            with self.assertRaises(SiwcRefreshError):
+                refresh_profile(self.settings_dir, http_post=slow_post)
+            self.assertEqual(posts, ["rt_slow_1"])
+
+            # Immediate Call 2 at t=16s must be rejected by cooldown with ZERO new POST.
+            with self.assertRaises(SiwcRefreshError) as ctx2:
+                refresh_profile(self.settings_dir, http_post=slow_post)
+            self.assertIn("冷却", str(ctx2.exception))
+            self.assertEqual(posts, ["rt_slow_1"])
+
+            # Call 3 at t=30s (still < 31s) is still in cooldown.
+            clock[0] = t0 + timedelta(seconds=sp.REFRESH_BACKOFF_BASE_SECONDS * 2)
+            with self.assertRaises(SiwcRefreshError) as ctx3:
+                refresh_profile(self.settings_dir, http_post=slow_post)
+            self.assertIn("冷却", str(ctx3.exception))
+            self.assertEqual(posts, ["rt_slow_1"])
+
+            # Call 4 at t=31s (16s + 15s) is allowed to retry and recovers with rt_slow_2.
+            clock[0] = t0 + timedelta(seconds=sp.REFRESH_BACKOFF_BASE_SECONDS * 2 + 1)
+            recovered = refresh_profile(self.settings_dir, http_post=slow_post)
+            self.assertEqual(posts, ["rt_slow_1", "rt_slow_2"])
+            self.assertEqual(recovered.access_token.reveal(), "at_slow_ok")
+
+    def test_refresh_jwks_failure_records_cooldown_and_prevents_post_storm(self) -> None:
+        """Kanade round-4 P2 #3: when refresh returns id_token + short TTL + rotated RT and
+        JWKS fetch fails, cooldown must still engage so repeated calls do not storm upstream."""
+        from pns.runtime import siwc_profile as sp
+
+        t0 = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+        expired = (t0 - timedelta(minutes=10)).isoformat()
+        jwks = _make_jwks()
+        id_tok_ok = _sign_rs256_jwt(
+            {
+                "iss": SIWC_ISSUER,
+                "aud": "oaiapp_test123",
+                "sub": "user_sub_1",
+                "email": "airi@example.com",
+                "exp": int((t0 + timedelta(hours=1)).timestamp()),
+            }
+        )
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_jwks_old",
+                refresh_token="rt_jwks_1",
+                expires_at=expired,
+            ),
+            host_id=self.host_id,
+        )
+
+        posts = []
+
+        def post_jwks_storm(url, form):
+            rt = form["refresh_token"]
+            posts.append(rt)
+            return (
+                200,
+                {
+                    "access_token": "at_jwks_unverified",
+                    "refresh_token": f"rt_jwks_rot_{len(posts)}",
+                    "id_token": id_tok_ok,
+                    "expires_in": 1,
+                },
+            )
+
+        # Call 1 hits upstream, JWKS fails -> preserves RT + records cooldown -> raises SiwcAuthError.
+        with self.assertRaises(SiwcAuthError):
+            refresh_profile(
+                self.settings_dir,
+                http_post=post_jwks_storm,
+                jwks_fetcher=lambda: (_ for _ in ()).throw(SiwcAuthError("无法获取 OpenAI JWKS 公钥")),
+                now=t0,
+            )
+
+        # Calls 2..8 within cooldown must fail fast without hitting upstream!
+        for step in range(1, 8):
+            with self.assertRaises(SiwcRefreshError) as ctx:
+                refresh_profile(
+                    self.settings_dir,
+                    http_post=post_jwks_storm,
+                    jwks_fetcher=lambda: (_ for _ in ()).throw(SiwcAuthError("无法获取 OpenAI JWKS 公钥")),
+                    now=t0 + timedelta(seconds=step),
+                )
+            self.assertIn("冷却", str(ctx.exception))
+
+        self.assertEqual(posts, ["rt_jwks_1"])
+        mid = load_profile(self.settings_dir)
+        self.assertEqual(mid.refresh_token.reveal(), "rt_jwks_rot_1")
+        self.assertEqual(mid.access_token.reveal(), "at_jwks_old")
+        self.assertEqual(mid.id_token.reveal(), "id_tok_placeholder")
+        self.assertTrue(mid.is_expired(now=t0))
+
+        # After cooldown elapses and JWKS recovers, next call redeems rt_jwks_rot_1 and succeeds.
+        recovered = refresh_profile(
+            self.settings_dir,
+            http_post=lambda url, form: (
+                posts.append(form["refresh_token"])
+                or (
+                    200,
+                    {
+                        "access_token": "at_jwks_recovered",
+                        "refresh_token": "rt_jwks_final",
+                        "id_token": id_tok_ok,
+                        "expires_in": 3600,
+                    },
+                )
+            ),
+            jwks_fetcher=lambda: jwks,
+            now=t0 + timedelta(seconds=sp.REFRESH_BACKOFF_BASE_SECONDS),
+        )
+        self.assertEqual(posts, ["rt_jwks_1", "rt_jwks_rot_1"])
+        self.assertEqual(recovered.access_token.reveal(), "at_jwks_recovered")
+        self.assertEqual(recovered.refresh_token.reveal(), "rt_jwks_final")
+
+
+
+
+
+
 
 
 if __name__ == "__main__":
