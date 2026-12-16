@@ -293,3 +293,50 @@ it('lets a password user review account linking and retry a rejected password', 
   fireEvent.click(screen.getByRole('button', { name: '取消' }));
   expect(await screen.findByRole('button', { name: '绑定 Palintropic 账户' })).toBeTruthy();
 });
+
+it('broken SIWC keeps the production dashboard accessible with a shortcut to ModelSettings', async () => {
+  vi.spyOn(api, 'fetchAuthSession').mockResolvedValue(loggedIn);
+  vi.spyOn(api, 'fetchConfig').mockResolvedValue({
+    ...config,
+    has_key: true,
+    lines_usable: false,
+    source: 'panel',
+    api_format: 'openai_siwc',
+    siwc_problem: 'siwc_profiles.json 损坏或版本不受支持',
+  });
+  vi.spyOn(api, 'fetchProviderSettings').mockResolvedValue({
+    settings: {
+      source: 'panel',
+      cards: [],
+      env_card: { id: 'env', name: '.env', account: 'env', builtin: true, available: true, has_token: true },
+      siwc_card: {
+        id: 'siwc', name: 'ChatGPT 套餐（Sign in）', account: 'siwc', builtin: true,
+        api_format: 'openai_siwc', base_url: 'https://api.openai.com/v1',
+        connected: false, available: false, has_token: false, token_hint: null,
+        email_hint: null, expires_at: null, scopes_ok: false, model: 'gpt-5.6-luna',
+        problem: 'siwc_profiles.json 损坏或版本不受支持',
+      },
+      active: { generation: 'siwc', judge: { follow: 'generation' } },
+      generation: { card: 'siwc', account: 'siwc', api_format: 'openai_siwc', base_url: 'https://api.openai.com/v1', model: 'gpt-5.6-luna', has_token: false, token_hint: null, judge_thinking: 'provider' },
+      judge: { card: 'siwc', account: 'siwc', api_format: 'openai_siwc', base_url: 'https://api.openai.com/v1', model: 'gpt-5.6-luna', has_token: false, token_hint: null, judge_thinking: 'provider' },
+      generator_model: 'gpt-5.6-luna',
+      evaluator_model: 'gpt-5.6-luna',
+      ooc_threshold: 5,
+      env_complete: true,
+    },
+    config_revision: 1,
+    quarantined: false,
+    transaction_pending: false,
+  });
+  vi.spyOn(api, 'fetchBillingAccounts').mockResolvedValue({ accounts: {} });
+  stubWorldTab();
+
+  render(<App />);
+  await flush();
+
+  expect(screen.queryByText('首次运行配置')).toBeNull();
+  expect(screen.getByRole('alert').textContent).toContain('siwc_profiles.json 损坏或版本不受支持');
+  fireEvent.click(screen.getByRole('button', { name: '前往模型设置' }));
+  await flush();
+  expect(screen.getByRole('tab', { name: '模型' }).getAttribute('aria-selected')).toBe('true');
+});

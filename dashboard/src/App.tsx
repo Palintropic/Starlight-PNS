@@ -199,7 +199,7 @@ function App() {
     return <div className="state-msg">加载中…</div>;
   }
 
-  if (!config.has_key) {
+  if (!config.has_key && config.source !== 'panel' && session.mode !== 'production') {
     return <SetupWizard onDone={loadConfig} ssoNotice={ssoNotice} />;
   }
 
@@ -243,6 +243,19 @@ function App() {
           </nav>
         </header>
         {ssoNotice}
+        {config.lines_usable === false && (
+          <div className="auth-error" role="alert">
+            <span>
+              {config.siwc_problem || '当前生效的模型凭据不可用，请重新登录或切换回 API Key 线路。'}
+            </span>
+            {canManageAccounts && tab !== 'models' && (
+              <>
+                {' '}
+                <button className="btn" onClick={() => setTab('models')}>前往模型设置</button>
+              </>
+            )}
+          </div>
+        )}
         <main className="pivot-item" role="tabpanel" aria-labelledby={`pivot-${tab}`} key={tab}>
           {tab === 'overview' ? <WorldOverview /> : tab === 'simulate' && canOperate ? <Simulate /> : tab === 'review' ? <ReviewDashboard /> : tab === 'world' ? <WorldEditor /> : tab === 'accounts' && canManageAccounts ? <Accounts /> : tab === 'models' && canManageAccounts ? <ModelSettings /> : <PersistentWorlds />}
         </main>

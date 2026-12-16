@@ -335,6 +335,12 @@ class SiwcProfile:
     def email_hint(self) -> Optional[str]:
         return mask_email(self.email)
 
+    @property
+    def subject_fingerprint(self) -> str:
+        """Irreversible short fingerprint of (issuer, subject) for drift comparison."""
+        raw = f"{self.issuer}\x00{self.subject}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:16]
+
     def is_expired(
         self,
         *,
@@ -381,6 +387,7 @@ class SiwcProfile:
             "has_token": bool(self.access_token),
             "token_hint": None,
             "email_hint": self.email_hint,
+            "subject_fingerprint": self.subject_fingerprint,
             "expires_at": self.expires_at,
             "scopes_ok": scopes_ok,
             "model": self.model,
@@ -770,6 +777,7 @@ def disconnected_public_dict(*, model: str = SIWC_DEFAULT_MODEL) -> Dict[str, An
         "has_token": False,
         "token_hint": None,
         "email_hint": None,
+        "subject_fingerprint": None,
         "expires_at": None,
         "scopes_ok": False,
         "model": model,
@@ -785,6 +793,7 @@ def broken_public_dict(*, model: str = SIWC_DEFAULT_MODEL) -> Dict[str, Any]:
         "has_token": False,
         "token_hint": None,
         "email_hint": None,
+        "subject_fingerprint": None,
         "expires_at": None,
         "scopes_ok": False,
         "model": model,

@@ -328,6 +328,9 @@ export const saveWorldFactsSource = (source: string): Promise<{ source: string }
 
 export interface ConfigStatus {
   has_key: boolean;
+  lines_usable?: boolean;
+  source?: string;
+  siwc_problem?: string | null;
   model: string;
   generator_model: string;
   evaluator_model: string;

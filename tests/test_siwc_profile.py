@@ -618,10 +618,22 @@ class SiwcReviewFixTests(unittest.TestCase):
             self.assertFalse(card["connected"])
             self.assertIn("siwc_profiles.json", card["problem"])
 
-        # The SIWC line itself still fails closed on the broken file.
+        # When SIWC is active, cold load degrades cleanly so the server can start and the
+        # operator can switch back to env/cards, while validation, publish, token access,
+        # and writers still fail closed on the broken file.
         self._write_provider("siwc")
+        siwc_settings, catalog = ps.load_model_settings(self.settings_dir, env, ooc_threshold=5.0)
+        self.assertEqual(siwc_settings.generation.card, ps.SIWC_CARD)
+        self.assertFalse(siwc_settings.public_dict()["siwc_card"]["available"])
+        self.assertIn("siwc_profiles.json", siwc_settings.public_dict()["siwc_card"]["problem"])
         with self.assertRaises(ProviderSettingsError):
-            ps.load_model_settings(self.settings_dir, env, ooc_threshold=5.0)
+            bool(siwc_settings.generation.token)
+        with self.assertRaises(ProviderSettingsError):
+            siwc_settings.generation.token.reveal()
+        with self.assertRaises(ProviderSettingsError):
+            ps.validate_settings(siwc_settings, catalog)
+        with self.assertRaises(ProviderSettingsError):
+            ps.validate_for_publish(siwc_settings, catalog, env)
 
         # Writers keep refusing to treat the broken file as empty.
         with self.assertRaises(ProviderSettingsError):

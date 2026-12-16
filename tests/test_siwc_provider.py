@@ -876,7 +876,9 @@ class SiwcProviderSettingsAndMeterTests(unittest.TestCase):
 
         with patch("pns.interfaces.config.BOUNDARY.active", return_value=registry):
             cfg = config_api.get_config()
-        self.assertFalse(cfg["has_key"])
+        self.assertTrue(cfg["has_key"])
+        self.assertFalse(cfg["lines_usable"])
+        self.assertIn("siwc_profiles.json", cfg["siwc_problem"])
 
         plane = WorldControlPlane(
             root=self.settings_dir.parent / "worlds",
