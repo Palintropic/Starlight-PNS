@@ -51,7 +51,6 @@ from pns.runtime.autonomy.seeding import ActivationCadence, seed_character_activ
 from pns.runtime.event_commit import commit_session_event  # noqa: E402
 from pns.runtime.formal_world import YOAKE_MAE, formal_session_state  # noqa: E402
 from pns.runtime.persistence import store as store_mod  # noqa: E402
-from pns.runtime.persistence.archive import WorldArchive  # noqa: E402
 from pns.runtime.persistence.lifecycle import RuntimeAdapters, WorldLifecycleService  # noqa: E402
 from pns.runtime.persistence.store import FileWorldStore  # noqa: E402
 from pns.runtime.reload import BOUNDARY  # noqa: E402
@@ -425,7 +424,8 @@ class SaveFaultTests(AdmissionTestCase):
         self.assertEqual(again["sequence"], result["sequence"])
 
     def test_serialization_failure(self):
-        self.faulty(patch.object(WorldArchive, "to_dict", side_effect=TypeError("boom")), COMMITTED)
+        # 写盘直接流式编码快照，故障要落到实际序列化处，仍要求已提交、可重试。
+        self.faulty(patch.object(store_mod.json, "dump", side_effect=TypeError("boom")), COMMITTED)
 
     def test_file_fsync_failure(self):
         self.faulty(patch.object(store_mod.os, "fsync", _file_fsync(OSError(errno.EIO, "io"))), COMMITTED)

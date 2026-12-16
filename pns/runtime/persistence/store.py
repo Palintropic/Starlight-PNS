@@ -41,6 +41,7 @@ import json
 import os
 import stat
 import tempfile
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -170,6 +171,17 @@ class WorldStore(ABC):
 
         返回的信封还没写下去：调用方接着 save() 它，清单才算生效。
         """
+
+    _saving = threading.local()
+
+    def _save_snapshot(self, archive: WorldArchive) -> SaveResult:
+        """只用于生命周期刚经 _plain 校验、仍独占的快照。保留 save 覆写入口。"""
+        previous = getattr(self._saving, "snapshot", None)
+        self._saving.snapshot = archive
+        try:
+            return self.save(archive)
+        finally:
+            self._saving.snapshot = previous
 
     @abstractmethod
     def save(self, archive: WorldArchive) -> SaveResult:
@@ -303,12 +315,16 @@ class FileWorldStore(WorldStore):
         except OSError as e:
             raise StorageError(f"世界 '{name}' 的存档读不出来: {e}") from e
         try:
-            payload = json.loads(blob.decode("utf-8"))
+            decoded = blob.decode("utf-8")
+            del blob
+            payload = json.loads(decoded)
+            del decoded
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
             raise ArchiveCorrupt(
                 f"世界 '{name}' 的存档不是完整的 JSON（截断或损坏）: {e}"
             ) from e
-        archive = WorldArchive.from_dict(payload)
+        archive = WorldArchive.from_dict(payload, _owned=True)
+        del payload
         if archive.world_id != name:
             raise ArchiveError(
                 f"这份存档自称属于世界 '{archive.world_id}'，却躺在 '{name}' 的"
@@ -398,13 +414,6 @@ class FileWorldStore(WorldStore):
             raise StorageError("只能保存 WorldArchive")
         directory = self._world_dir(archive.world_id)
         target = self._archive_file(archive.world_id)
-        try:
-            payload = json.dumps(
-                archive.to_dict(), ensure_ascii=False, sort_keys=True, allow_nan=False
-            ).encode("utf-8")
-        except (TypeError, ValueError) as e:
-            raise StorageError(f"存档序列化失败: {e}") from e
-
         self._ensure_dir(directory, archive.world_id)
         try:
             fd, tmp_name = tempfile.mkstemp(
@@ -417,9 +426,18 @@ class FileWorldStore(WorldStore):
                 f"世界 '{archive.world_id}' 的临时存档文件建不出来: {e}"
             ) from e
         try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(payload)
+            # 快照已经与运行时隔离。分块编码到同目录临时文件，避免同时驻留
+            # 第二棵状态树、整份 Unicode 字符串及整份 UTF-8 字节串。
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                json.dump(
+                    archive._envelope(archive.state), handle,
+                    # 中途写失败时编码器闭包的 markers 会留住整份快照。
+                    # 外部 archive 可在构造后被改成有环，仍须检查。
+                    check_circular=getattr(self._saving, "snapshot", None) is not archive,
+                    ensure_ascii=False, sort_keys=True, allow_nan=False,
+                )
                 handle.flush()
+                bytes_written = os.fstat(handle.fileno()).st_size
                 os.fsync(handle.fileno())
             os.replace(tmp_name, target)
         except BaseException as e:
@@ -450,7 +468,7 @@ class FileWorldStore(WorldStore):
             world_id=archive.world_id,
             path=str(target),
             revision=archive.revision,
-            bytes_written=len(payload),
+            bytes_written=bytes_written,
             directory_synced=supported,
             directory_sync_supported=supported,
         )

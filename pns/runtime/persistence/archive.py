@@ -59,6 +59,10 @@ RETIRED_ARCHIVE_VERSIONS = frozenset({1})
 
 _ENVELOPE_FIELDS = ("version", "world_id", "session_id", "revision", "clock", "state")
 
+# 这些日志的 to_dict 新建容器，from_dict 重建记录并深冻结嵌套字段。
+# 只在此范围内复用快照或只读借用恢复输入。自由字段和未来新增字段仍隔离。
+_FROZEN_LOG_SECTIONS = frozenset({"events", "observations", "exposures", "scheduler", "agency"})
+
 # 封存阈值：活动段里最早的一整段跨满一个模拟日、或攒满这么多条，先到者为准。
 SEGMENT_SPAN = timedelta(days=1)
 SEGMENT_MAX_EVENTS = 20_000
@@ -75,11 +79,12 @@ class ArchiveCorrupt(ArchiveError):
     """磁盘上的字节根本不是一份存档（截断、乱码、不是 JSON）。"""
 
 
-def _plain(value: Any, path: str = "state", depth: int = 0) -> Any:
-    """校验并复制出一份纯数据。碰到活对象就响亮失败。
+def _plain(value: Any, path: str = "state", depth: int = 0, *,
+           owned: bool = False, owned_sections=()) -> Any:
+    """全树校验并归一化。默认复制，只复用内部独占的 dict/list。
 
-    顺带做归一化（元组 → 列表），这样"捕获出来的存档"和"从 JSON 读回来的
-    存档"是同一个形状 —— 否则两者比较永远不相等，而这正是存档测试要比的东西。
+    owned 用于刚解码的 JSON，owned_sections 只指定当前层下独占的字段。
+    元组和非标准映射仍转换成新列表和新字典。
     """
     if depth > 64:
         raise ArchiveError(f"{path}: 存档嵌套过深，大概率是循环引用")
@@ -89,13 +94,21 @@ def _plain(value: Any, path: str = "state", depth: int = 0) -> Any:
         if not isfinite(value):
             raise ArchiveError(f"{path}: {value!r} 不是合法 JSON 数字")
         return value
-    if isinstance(value, Mapping):
-        plain = {}
+    if type(value) is dict or isinstance(value, Mapping):
+        plain = value if owned and type(value) is dict else {}
         for key, item in value.items():
             if not isinstance(key, str):
                 raise ArchiveError(f"{path}: 字典的键必须是字符串，收到 {key!r}")
-            plain[key] = _plain(item, f"{path}.{key}", depth + 1)
+            child = _plain(item, f"{path}.{key}", depth + 1, owned=owned or key in owned_sections)
+            if plain is not value or child is not item:
+                plain[key] = child
         return plain
+    if owned and type(value) is list:
+        for index, item in enumerate(value):
+            child = _plain(item, f"{path}[{index}]", depth + 1, owned=True)
+            if child is not item:
+                value[index] = child
+        return value
     if isinstance(value, (list, tuple)):
         return [
             _plain(item, f"{path}[{index}]", depth + 1)
@@ -302,7 +315,7 @@ def decode_segment(segment: EventSegment, blob: bytes) -> List[Dict]:
             raise ArchiveCorrupt(
                 f"分卷 {name} 第 {offset + 1} 行的序号应当是 {expected}，收到 {sequence!r}"
             )
-        entries.append(_plain(entry, f"{name}[{offset}]"))
+        entries.append(_plain(entry, f"{name}[{offset}]", owned=True))
     if len(entries) != segment.count:
         raise ArchiveCorrupt(
             f"分卷 {name} 有 {len(entries)} 条事件，清单记的是 {segment.count}"
@@ -522,6 +535,7 @@ class WorldArchive:
         return cls.from_state_payload(
             world_id,
             state.to_dict(),
+            _owned_snapshot=True,
             revision=revision,
             saved_at=saved_at,
             known_event_types={e.event_id: e.type.value for e in state.events.events()},
@@ -537,6 +551,7 @@ class WorldArchive:
         saved_at: Optional[str] = None,
         segments: Sequence[EventSegment] = (),
         known_event_types: Optional[Mapping[str, str]] = None,
+        _owned_snapshot: bool = False,
     ) -> "WorldArchive":
         """从**已经取好的**状态快照建信封。
 
@@ -553,7 +568,8 @@ class WorldArchive:
         _check_manifest(segments)
         world_id = validate_world_id(world_id)
         revision = _require_revision(revision)
-        state = _plain(payload)
+        # 仅 capture / 生命周期交出的新快照可接管日志，公开输入默认逐层复制。
+        state = _plain(payload, owned_sections=_FROZEN_LOG_SECTIONS if _owned_snapshot else ())
         session_id = state.get("session_id")
         if not isinstance(session_id, str) or not session_id:
             raise ArchiveError("状态里缺少 session_id")
@@ -586,6 +602,10 @@ class WorldArchive:
     # ── 序列化 ──────────────────────────────────────────────────────────
     def to_dict(self) -> Dict:
         """完整公开形状；返回值是全新的可变结构，改它影响不到这份存档。"""
+        return self._envelope(deepcopy(self.state))
+
+    def _envelope(self, state: Dict) -> Dict:
+        """内部写盘可直接传入已脱离活世界的快照，只读至落盘结束。"""
         return {
             "version": self.version,
             "world_id": self.world_id,
@@ -593,12 +613,12 @@ class WorldArchive:
             "revision": self.revision,
             "clock": self.clock.isoformat(),
             "saved_at": self.saved_at,
-            "state": deepcopy(self.state),
+            "state": state,
             "segments": [segment.to_dict() for segment in self.segments],
         }
 
     @classmethod
-    def from_dict(cls, payload) -> "WorldArchive":
+    def from_dict(cls, payload, *, _owned: bool = False) -> "WorldArchive":
         """从磁盘形状恢复信封。**只校验信封**，状态的校验在 restore_state()。"""
         if not isinstance(payload, Mapping):
             raise ArchiveError("世界存档必须是字典")
@@ -639,7 +659,7 @@ class WorldArchive:
         saved_at = payload.get("saved_at")
         if saved_at is not None and not isinstance(saved_at, str):
             raise ArchiveError("saved_at 必须是 ISO 时间字符串")
-        state = _plain(payload["state"])
+        state = _plain(payload["state"], owned=_owned)
         _cross_check(world_id, session_id, clock, state)
         _check_active(segments, state)
         return cls(
@@ -754,18 +774,24 @@ class WorldArchive:
             )
         if len(self.sealed_events) != self.sealed_count:
             raise ArchiveError("加载的分卷条数跟清单对不上")
-        payload = deepcopy(self.state)
+        migration = _STATE_MIGRATIONS.get(self.version)
+        # v2/v3 会补写根字段和 agency.log.records。用独立根和独立 Agency
+        # 保护原档，连迁移中途失败也不能留下部分改动。事件只读，仍经 EventStore。
+        borrowed = _FROZEN_LOG_SECTIONS if migration is None else _FROZEN_LOG_SECTIONS - {"agency"}
+        payload = {
+            key: value if key in borrowed else deepcopy(value)
+            for key, value in self.state.items()
+        }
         if self.sealed_events:
             payload["events"] = {
                 **payload["events"],
-                "events": deepcopy(list(self.sealed_events))
-                + list(payload["events"].get("events", [])),
+                "events": [*self.sealed_events, *payload["events"].get("events", [])],
             }
         try:
-            migration = _STATE_MIGRATIONS.get(self.version)
             if migration is not None:
                 migration(payload, self.clock)
             state = SessionState.from_dict(payload)
+            del payload
         except ArchiveError:
             raise
         except (ValueError, TypeError, KeyError, IndexError, RuntimeError) as e:

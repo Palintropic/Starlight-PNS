@@ -126,12 +126,19 @@ def verify_world2_history(state: SessionState) -> None:
         raise WorldReplayError(str(e)) from None
     _check_anchoring(state, baseline, rhythms, start)
 
-    decisions_by_event: Dict[str, List] = {}
-    for decision in state.exposures.decisions():
-        decisions_by_event.setdefault(decision.event_id, []).append(decision)
-    observations_by_event: Dict[str, List] = {}
-    for obs in state.observations.observations():
-        observations_by_event.setdefault(obs.source_event_id, []).append(obs)
+    # 反向孤儿检查已覆盖全量。正向重算只看真实 Picshare 事件，但必须收齐
+    # 指向这些事件的所有记录，连自称普通类型的额外观察也要参与有序比较。
+    decisions_by_event: Dict[str, List] = {
+        event.event_id: [] for event in events if event.type in PICSHARE_EVENT_TYPES
+    }
+    observations_by_event: Dict[str, List] = {eid: [] for eid in decisions_by_event}
+    if decisions_by_event:
+        for decision in state.exposures.decisions():
+            if decision.event_id in decisions_by_event:
+                decisions_by_event[decision.event_id].append(decision)
+        for obs in state.observations.observations():
+            if obs.source_event_id in observations_by_event:
+                observations_by_event[obs.source_event_id].append(obs)
 
     world = _world_from(baseline)
     roster = list(baseline["roster"])
@@ -150,7 +157,7 @@ def verify_world2_history(state: SessionState) -> None:
             ) from None
         if event.type in PICSHARE_EVENT_TYPES:
             expected_decisions = list(evaluate_event_exposure(world, event))
-            actual_decisions = decisions_by_event.get(event.event_id, [])
+            actual_decisions = decisions_by_event.pop(event.event_id)
             if not strict_json_equal(
                 [d.to_dict() for d in actual_decisions],
                 [d.to_dict() for d in expected_decisions],
@@ -159,7 +166,7 @@ def verify_world2_history(state: SessionState) -> None:
                     f"事件 '{event.event_id}' 的存档曝光判定与重算结果不一致"
                 )
             expected_obs = list(observations_for(event, expected_decisions))
-            actual_obs = observations_by_event.get(event.event_id, [])
+            actual_obs = observations_by_event.pop(event.event_id)
             if not strict_json_equal(
                 [o.to_dict() for o in actual_obs],
                 [o.to_dict() for o in expected_obs],

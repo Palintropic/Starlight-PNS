@@ -963,6 +963,47 @@ class PicshareS1AcceptanceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ArchiveError, "孤儿 Picshare 观察"):
                     WorldArchive.from_dict(bad_archive).restore_state()
 
+    def test_no_picshare_skips_forward_grouping(self):
+        state = self._new_world_with_social_baseline()
+        # 反向孤儿检查各读一次。恢复全量正向分组会再遍历两段日志。
+        with (
+            patch.object(state.exposures, "decisions", wraps=state.exposures.decisions) as decisions,
+            patch.object(state.observations, "observations",
+                         wraps=state.observations.observations) as observations,
+        ):
+            verify_world2_history(state)
+        decisions.assert_called_once_with()
+        observations.assert_called_once_with()
+
+    def test_forged_picshare_type_without_picshare_events_still_checked(self):
+        state = self._new_world_with_social_baseline()
+        for source, error in (("missing", "孤儿 Picshare"), ("w3:social:1", "类型.*不一致")):
+            with self.subTest(source=source):
+                raw = WorldArchive.capture("forged", state, revision=1).to_dict()
+                raw["state"]["observations"]["observations"].append(Observation(
+                    source_event_id=source, observer_id="mizuki",
+                    reason=ExposureReason.SELF_ACTION, observed_at=state.world_state.clock,
+                    perceived={"type": "picshare.unknown"},
+                ).to_dict())
+                with self.assertRaisesRegex(WorldReplayError, error):
+                    verify_world2_history(SessionState.from_dict(raw["state"]))
+                with self.assertRaisesRegex(ArchiveError, error):
+                    WorldArchive.from_dict(raw).restore_state()
+
+    def test_extra_ordinary_observation_of_a_real_picshare_post_fails_replay(self):
+        state = self._new_world_with_social_baseline()
+        _wake_and_idle(state, "ena", "act:ena")
+        post = _commit_post(state, "ena", "acct_ps_01", "仅作者可见", seq=1)
+        raw = WorldArchive.capture("extra", state, revision=1).to_dict()
+        # 保留合法的作者观察，再插一条普通声明。按声明类型过滤会漏掉它。
+        raw["state"]["observations"]["observations"].append(Observation(
+            source_event_id=post.event_id, observer_id="mizuki",
+            reason=ExposureReason.PUBLIC_VISIBLE, observed_at=post.occurred_at,
+            perceived={"type": EventType.MESSAGE_SENT.value},
+        ).to_dict())
+        with self.assertRaisesRegex(ArchiveError, "存档观察与重算结果不一致"):
+            WorldArchive.from_dict(raw).restore_state()
+
     def test_f6_is_legal_enforces_target_kind_and_seq_upper_bound(self):
         state = self._new_world_with_social_baseline()
         world = state.world_state
