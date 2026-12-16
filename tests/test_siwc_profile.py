@@ -1500,6 +1500,155 @@ class SiwcReviewRound3Tests(unittest.TestCase):
                     (now + timedelta(seconds=normal)).isoformat(),
                 )
 
+    def test_refresh_short_ttl_preserves_rotated_refresh_token_after_identity_and_commit_checks(self) -> None:
+        """Kanade round-3 P2 #2: short-TTL rejection must preserve a rotated refresh_token
+        after identity and concurrent-write checks pass, without adopting the short-TTL AT."""
+        now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+        expired = (now - timedelta(minutes=10)).isoformat()
+        jwks = _make_jwks()
+        id_tok_ok = _sign_rs256_jwt(
+            {
+                "iss": SIWC_ISSUER,
+                "aud": "oaiapp_test123",
+                "sub": "user_sub_1",
+                "email": "airi@example.com",
+                "exp": int((now + timedelta(hours=1)).timestamp()),
+            }
+        )
+        id_tok_wrong_sub = _sign_rs256_jwt(
+            {
+                "iss": SIWC_ISSUER,
+                "aud": "oaiapp_test123",
+                "sub": "user_sub_OTHER",
+                "email": "other@example.com",
+                "exp": int((now + timedelta(hours=1)).timestamp()),
+            }
+        )
+
+        # Case 1: rotated RT2 + expires_in=1 (no id_token) -> RT2 saved, AT rejected, next call redeems RT2.
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_old_1",
+                refresh_token="rt_1",
+                expires_at=expired,
+            ),
+            host_id=self.host_id,
+        )
+        redeemed = []
+
+        def post_short_then_ok(url, form):
+            rt = form["refresh_token"]
+            redeemed.append(rt)
+            if rt == "rt_1":
+                return 200, {"access_token": "at_short_bad", "refresh_token": "rt_2", "expires_in": 1}
+            if rt == "rt_2":
+                return 200, {"access_token": "at_recovered", "refresh_token": "rt_3", "expires_in": 3600}
+            return 400, {"error": "invalid_grant"}
+
+        with self.assertRaises(SiwcRefreshError) as ctx:
+            refresh_profile(self.settings_dir, http_post=post_short_then_ok, now=now)
+        self.assertEqual(str(ctx.exception), "令牌响应的 expires_in 过短，已拒绝")
+
+        mid = load_profile(self.settings_dir)
+        self.assertEqual(mid.refresh_token.reveal(), "rt_2")
+        self.assertEqual(mid.access_token.reveal(), "at_old_1")
+        self.assertTrue(mid.is_expired(now=now))
+        self.assertTrue(mid.needs_refresh(now=now))
+
+        # After any cooldown window, refreshing must submit rt_2 and recover.
+        recovered = refresh_profile(
+            self.settings_dir,
+            http_post=post_short_then_ok,
+            now=now + timedelta(minutes=10),
+        )
+        self.assertEqual(redeemed, ["rt_1", "rt_2"])
+        self.assertEqual(recovered.access_token.reveal(), "at_recovered")
+        self.assertEqual(recovered.refresh_token.reveal(), "rt_3")
+
+        # Case 2: rotated RT2 + valid id_token (matching sub) + expires_in=1 -> RT2 saved, AT/ID not adopted.
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_old_2",
+                refresh_token="rt_id_1",
+                expires_at=expired,
+            ),
+            host_id=self.host_id,
+        )
+        with self.assertRaises(SiwcRefreshError):
+            refresh_profile(
+                self.settings_dir,
+                http_post=lambda url, form: (
+                    200,
+                    {
+                        "access_token": "at_short_with_id",
+                        "refresh_token": "rt_id_2",
+                        "id_token": id_tok_ok,
+                        "expires_in": 1,
+                    },
+                ),
+                jwks_fetcher=lambda: jwks,
+                now=now,
+            )
+        mid2 = load_profile(self.settings_dir)
+        self.assertEqual(mid2.refresh_token.reveal(), "rt_id_2")
+        self.assertEqual(mid2.access_token.reveal(), "at_old_2")
+        self.assertEqual(mid2.id_token.reveal(), "id_tok_placeholder")
+        self.assertTrue(mid2.is_expired(now=now))
+
+        # Case 3: rotated RT2 + mismatched sub in id_token + expires_in=1 -> MUST NOT save RT2.
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_old_3",
+                refresh_token="rt_sec_1",
+                expires_at=expired,
+            ),
+            host_id=self.host_id,
+        )
+        with self.assertRaises(SiwcRefreshError) as bad_sub_ctx:
+            refresh_profile(
+                self.settings_dir,
+                http_post=lambda url, form: (
+                    200,
+                    {
+                        "access_token": "at_short_evil",
+                        "refresh_token": "rt_sec_evil",
+                        "id_token": id_tok_wrong_sub,
+                        "expires_in": 1,
+                    },
+                ),
+                jwks_fetcher=lambda: jwks,
+                now=now,
+            )
+        self.assertEqual(str(bad_sub_ctx.exception), "刷新返回的账户身份不一致")
+        self.assertEqual(load_profile(self.settings_dir).refresh_token.reveal(), "rt_sec_1")
+
+        # Case 4: profile deleted during refresh returning rotated RT2 + expires_in=1 -> MUST NOT resurrect.
+        save_profile(
+            self.settings_dir,
+            _sample_profile(
+                host_id=self.host_id,
+                access_token="at_old_4",
+                refresh_token="rt_del_1",
+                expires_at=expired,
+            ),
+            host_id=self.host_id,
+        )
+
+        def post_while_deleted(url, form):
+            (self.settings_dir / SIWC_PROFILES_FILE).unlink()
+            return 200, {"access_token": "at_short_del", "refresh_token": "rt_del_2", "expires_in": 1}
+
+        with self.assertRaises(SiwcRefreshError):
+            refresh_profile(self.settings_dir, http_post=post_while_deleted, now=now)
+        self.assertIsNone(load_profile(self.settings_dir))
+
+
 
 
 

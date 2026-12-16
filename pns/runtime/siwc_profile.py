@@ -981,11 +981,6 @@ def refresh_profile(
         )
 
         ts_now = _utc_now(now)
-        new_expires_at = expires_at_from_payload(
-            ts_now,
-            payload.get("expires_in", 3600),
-            error_cls=SiwcRefreshError,
-        )
 
         new_refresh = payload.get("refresh_token")
         refresh_secret = (
@@ -1006,6 +1001,28 @@ def refresh_profile(
             if live_doc.profiles[profile_id].subject != current.subject:
                 raise SiwcRefreshError("刷新期间本地账户已变更，放弃写入")
 
+        def _preserve_rotated_refresh_token() -> Optional[str]:
+            """Durably save ONLY a rotated refresh_token while keeping the profile expired
+            and unverified (old access_token/id_token/scopes intact). Returns the saved_at
+            timestamp written to disk, or None if nothing was written."""
+            if not (isinstance(new_refresh, str) and new_refresh and new_refresh != refresh_tok):
+                return None
+            _check_commit_preconditions()
+            preserved_expires_at = (
+                current.expires_at
+                if current.is_expired(now=ts_now)
+                else _format_utc(ts_now)
+            )
+            saved_at_iso = _format_utc(ts_now)
+            preserved = replace(
+                current,
+                refresh_token=refresh_secret,
+                expires_at=preserved_expires_at,
+                saved_at=saved_at_iso,
+            )
+            save_profile(settings_dir, preserved, host_id=doc.host_id)
+            return saved_at_iso
+
         new_id_token = payload.get("id_token")
         id_secret = current.id_token
         email = current.email
@@ -1018,23 +1035,10 @@ def refresh_profile(
                 # refresh_token while keeping the profile expired/unverified so the next
                 # refresh attempt can recover once JWKS is reachable again. Never persist the
                 # unverified access_token, id_token, email, or scopes.
-                if isinstance(new_refresh, str) and new_refresh and new_refresh != refresh_tok:
-                    try:
-                        _check_commit_preconditions()
-                        preserved_expires_at = (
-                            current.expires_at
-                            if current.is_expired(now=ts_now)
-                            else _format_utc(ts_now)
-                        )
-                        preserved = replace(
-                            current,
-                            refresh_token=refresh_secret,
-                            expires_at=preserved_expires_at,
-                            saved_at=_format_utc(ts_now),
-                        )
-                        save_profile(settings_dir, preserved, host_id=doc.host_id)
-                    except Exception:
-                        pass
+                try:
+                    _preserve_rotated_refresh_token()
+                except Exception:
+                    pass
                 raise
             claims = verify_id_token(
                 new_id_token,
@@ -1048,6 +1052,22 @@ def refresh_profile(
             if isinstance(claims.get("email"), str) and claims["email"]:
                 email = claims["email"]
             id_secret = Secret(new_id_token)
+
+        try:
+            new_expires_at = expires_at_from_payload(
+                ts_now,
+                payload.get("expires_in", 3600),
+                error_cls=SiwcRefreshError,
+            )
+        except SiwcRefreshError:
+            # Identity verification (if id_token was present) has already succeeded.
+            # Preserve any rotated refresh_token after concurrent-write checks, while
+            # still rejecting the abnormally short-TTL access token.
+            try:
+                _preserve_rotated_refresh_token()
+            except Exception:
+                pass
+            raise
 
         new_scopes = _parse_scopes(payload.get("scope"), current.scopes)
         new_token_type = payload.get("token_type")
