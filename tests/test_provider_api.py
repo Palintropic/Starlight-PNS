@@ -1338,25 +1338,33 @@ class SiwcCardStatusTest(ProviderApiTestBase):
         self.assert_unchanged(before_bytes, before_snapshot)
 
     def test_backup_card_edit_blocks_out_of_band_non_siwc_active_line_drift(self):
-        """Opus P3: covers `new != live` line comparison when provider.json active line was edited on disk."""
-        card_a = self.add(_card(name="Card A", model="model-a"))
-        card_b = self.add(_card(name="Card B", model="model-b"))
-        card_c = self.add(_card(name="Card C", model="model-c"))
-        self.activate(card_a)
-        self.assertEqual(self.boundary.active().models.generation.card, card_a)
+        """Opus P3 / Kanade round-2 #7: genuinely depends on `(new.generation, new.judge) !=
+        (live.generation, live.judge)` — removing that comparison MUST fail this test."""
+        key_name = self.boundary.active().models.env_key_name
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(content_registry, "ENV_PATH", self.tmp / "absent.env"),
+        ):
+            os.environ.pop(key_name, None)
+            # Reload so live is an unusable env line (dev box without API key).
+            self.assertEqual(self.boundary.reload().status, "ok")
+            orig_judge_model = self.boundary.active().models.judge.model
 
-        # Out-of-band edit on disk: switch active to card_b and clear card_b's token.
-        raw = self.stored()
-        raw["cards"][card_b]["token"] = ""
-        raw["active"] = {"generation": card_b, "judge": {"follow": "generation"}}
-        tampered = json.dumps(raw, ensure_ascii=False).encode("utf-8")
-        self.file.write_bytes(tampered)
+            # Sanity check: without drift, adding a backup card on an unusable env box succeeds.
+            card_c = self.add(_card(name="Card C", model="model-c"), status=201)
 
-        before_snapshot = self.boundary.active()
-        resp = self.client.put(f"{CARDS}/{card_c}", json=_card(name="Card C Edited", token=""))
-        self.assertEqual(resp.status_code, 400, resp.text)
-        self.assert_unchanged(tampered, before_snapshot)
-        self.assertEqual(self.boundary.active().models.generation.card, card_a)
+            # Out-of-band edit on disk: active is still env (so settings_from_document succeeds
+            # for both `before` and `after`, and `old == new`), but judge model drifted from live.
+            raw = self.stored()
+            raw["active"] = {"generation": "env", "judge": {"card": "env", "model": "drifted-judge-model"}}
+            tampered = json.dumps(raw, ensure_ascii=False).encode("utf-8")
+            self.file.write_bytes(tampered)
+
+            before_snapshot = self.boundary.active()
+            resp = self.client.put(f"{CARDS}/{card_c}", json=_card(name="Card C Edited", token=""))
+            self.assertEqual(resp.status_code, 400, resp.text)
+            self.assert_unchanged(tampered, before_snapshot)
+            self.assertEqual(self.boundary.active().models.judge.model, orig_judge_model)
 
     def test_publish_validation_binds_to_candidate_profile_version(self):
         """Kanade round-2 #2 (P2-1 remaining window): healthy profile A on disk must NOT vouch
