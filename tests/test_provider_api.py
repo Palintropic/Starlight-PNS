@@ -1234,6 +1234,131 @@ class SiwcCardStatusTest(ProviderApiTestBase):
                 self.assertEqual(cfg_unconf["source"], "env")
                 self.assertIsNone(cfg_unconf["siwc_problem"])
 
+    def test_backup_card_toctou_between_check_and_build_blocks_drifted_siwc(self):
+        """Kanade P2-1: replacing siwc_profiles.json with a drifted/broken profile between
+        _check() and build_content_registry() must not silently publish the drifted profile."""
+        from datetime import datetime, timedelta, timezone
+        from pns.runtime.provider_settings import SIWC_CARD
+        from pns.runtime.siwc_profile import SiwcRefreshError
+
+        backup = self.add(_card(name="Backup"))
+        self._connect_siwc()
+        self._rewrite_profile(model="gpt-5.4")
+        self.activate(SIWC_CARD)
+        self.assertEqual(self.boundary.active().models.generation.model, "gpt-5.4")
+
+        expired = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        cases = (
+            ("drifted_model_and_unscoped", {"model": "gpt-5.5", "scopes": ["openid", "profile"]}),
+            (
+                "drifted_model_expired_refresh_fails",
+                {
+                    "model": "gpt-5.5",
+                    "scopes": ["openid", "profile", "email", "offline_access", "chatgpt.tokens.use.direct"],
+                    "expires_at": expired,
+                },
+            ),
+            (
+                "drifted_subject_same_model_unscoped",
+                {
+                    "model": "gpt-5.4",
+                    "email": "anna@example.com",
+                    "subject": "sub_other_account",
+                    "scopes": ["openid", "profile"],
+                },
+            ),
+        )
+
+        real_save = provider_txn.save
+        for label, mutation in cases:
+            with self.subTest(case=label):
+                # Restore healthy live-matching profile so _check() sees no drift and returns False.
+                self._connect_siwc_fresh()
+                self._rewrite_profile(model="gpt-5.4")
+                before_bytes = self.file.read_bytes()
+                before_snapshot = self.boundary.active()
+
+                def race_then_save(*args, **kwargs):
+                    self._rewrite_profile(**mutation)
+                    return real_save(*args, **kwargs)
+
+                with (
+                    patch.object(provider_txn, "save", side_effect=race_then_save),
+                    patch("pns.runtime.siwc_profile.refresh_profile", side_effect=SiwcRefreshError("refresh denied")),
+                ):
+                    resp = self.client.put(f"{CARDS}/{backup}", json=_card(name=f"Race-{label}", token=""))
+
+                self.assertEqual(resp.status_code, 400, (label, resp.text))
+                self.assert_unchanged(before_bytes, before_snapshot)
+                self.assertEqual(self.boundary.active().models.generation.model, "gpt-5.4")
+
+        # Positive control: undrifted expired SIWC (with refresh_token) still edits backup without refreshing.
+        self._connect_siwc_fresh()
+        self._rewrite_profile(model="gpt-5.4", expires_at=expired)
+        with patch("pns.runtime.siwc_profile.refresh_profile", side_effect=AssertionError("must not refresh")):
+            resp_ok = self.client.put(f"{CARDS}/{backup}", json=_card(name="Backup Undrifted OK", token=""))
+        self.assertEqual(resp_ok.status_code, 200, resp_ok.text)
+        self.assertEqual(self.boundary.active().models.generation.model, "gpt-5.4")
+
+    def test_backup_card_edit_blocks_siwc_subject_identity_drift_with_same_email_and_model(self):
+        """Opus/Kanade P3: same email_hint and same model, different OIDC subject must count as drift."""
+        from datetime import datetime, timedelta, timezone
+        from pns.runtime.provider_settings import SIWC_CARD
+        from pns.runtime.siwc_profile import SiwcRefreshError
+
+        backup = self.add(_card(name="Backup"))
+        self._connect_siwc()
+        self._rewrite_profile(model="gpt-5.4", email="airi@example.com", subject="sub_account_a")
+        self.activate(SIWC_CARD)
+        before_bytes = self.file.read_bytes()
+        before_snapshot = self.boundary.active()
+
+        # Different subject, same masked email_hint ("a***@example.com") and same model.
+        self._rewrite_profile(
+            model="gpt-5.4",
+            email="akito@example.com",
+            subject="sub_account_b",
+            scopes=["openid", "profile"],
+        )
+        resp_unscoped = self.client.put(f"{CARDS}/{backup}", json=_card(name="Backup Renamed", token=""))
+        self.assertEqual(resp_unscoped.status_code, 400, resp_unscoped.text)
+        self.assert_unchanged(before_bytes, before_snapshot)
+
+        expired = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        self._rewrite_profile(
+            model="gpt-5.4",
+            email="akito@example.com",
+            subject="sub_account_b",
+            scopes=["openid", "profile", "email", "offline_access", "chatgpt.tokens.use.direct"],
+            expires_at=expired,
+        )
+        with patch("pns.runtime.siwc_profile.refresh_profile", side_effect=SiwcRefreshError("refresh denied")):
+            resp_expired = self.client.put(f"{CARDS}/{backup}", json=_card(name="Backup Renamed", token=""))
+        self.assertEqual(resp_expired.status_code, 400, resp_expired.text)
+        self.assert_unchanged(before_bytes, before_snapshot)
+
+    def test_backup_card_edit_blocks_out_of_band_non_siwc_active_line_drift(self):
+        """Opus P3: covers `new != live` line comparison when provider.json active line was edited on disk."""
+        card_a = self.add(_card(name="Card A", model="model-a"))
+        card_b = self.add(_card(name="Card B", model="model-b"))
+        card_c = self.add(_card(name="Card C", model="model-c"))
+        self.activate(card_a)
+        self.assertEqual(self.boundary.active().models.generation.card, card_a)
+
+        # Out-of-band edit on disk: switch active to card_b and clear card_b's token.
+        raw = self.stored()
+        raw["cards"][card_b]["token"] = ""
+        raw["active"] = {"generation": card_b, "judge": {"follow": "generation"}}
+        tampered = json.dumps(raw, ensure_ascii=False).encode("utf-8")
+        self.file.write_bytes(tampered)
+
+        before_snapshot = self.boundary.active()
+        resp = self.client.put(f"{CARDS}/{card_c}", json=_card(name="Card C Edited", token=""))
+        self.assertEqual(resp.status_code, 400, resp.text)
+        self.assert_unchanged(tampered, before_snapshot)
+        self.assertEqual(self.boundary.active().models.generation.card, card_a)
+
+
 
 
 if __name__ == "__main__":

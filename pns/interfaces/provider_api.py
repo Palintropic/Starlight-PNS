@@ -240,11 +240,22 @@ def _check(
     return lines_change or live_usable
 
 
-def _commit(candidate: Optional[bytes], reason: str, *, publish_check: bool) -> Dict[str, Any]:
+def _commit(
+    candidate: Optional[bytes],
+    reason: str,
+    *,
+    publish_check: bool,
+    require_publish_check: Optional[Callable[[ModelSettings], bool]] = None,
+) -> Dict[str, Any]:
     """在 P7 持锁入口里发布并切换；把结局翻译成 HTTP。调用方已持闸门。"""
     try:
         outcome = provider_txn.save(
-            BOUNDARY, content_registry.SETTINGS_DIR, candidate, reason=reason, publish_check=publish_check
+            BOUNDARY,
+            content_registry.SETTINGS_DIR,
+            candidate,
+            reason=reason,
+            publish_check=publish_check,
+            require_publish_check=require_publish_check,
         )
     except ReloadBusy:
         raise _error(409, "reload_in_progress", "配置正在重新加载，本次保存未写入任何内容，请稍后重试") from None
@@ -287,9 +298,15 @@ def _write(
                 raise _error(409, "card_in_use", str(e)) from None
             except ProviderSettingsError as e:
                 raise _error(400, "invalid_settings", str(e)) from None
+            live_models = BOUNDARY.active().models
             publish_check = _check(before, after, catalog, activation=activation)
             return _commit(
-                candidate_payload(after, updated_by=_updated_by(request)), reason, publish_check=publish_check
+                candidate_payload(after, updated_by=_updated_by(request)),
+                reason,
+                publish_check=publish_check,
+                require_publish_check=lambda candidate_models: _lines_differ_from_live(
+                    candidate_models, live_models
+                ),
             )
     except ProviderSwitchBusy as e:
         raise _error(409, "provider_switch_in_progress", str(e)) from None
@@ -397,11 +414,16 @@ def post_card(
                 # 用刚写下的那个账户，不再回读目录：账户建好之后的每一步失败都要带回它的 id。
                 catalog = AccountCatalog(accounts={**catalog.accounts, created: written})
             try:
+                live_models = BOUNDARY.active().models
                 after = put_card(before, card_id, body, catalog, create=True)
                 publish_check = _check(before, after, catalog)
                 result = _commit(
                     candidate_payload(after, updated_by=_updated_by(request)),
-                    "面板新建模型卡片", publish_check=publish_check,
+                    "面板新建模型卡片",
+                    publish_check=publish_check,
+                    require_publish_check=lambda candidate_models: _lines_differ_from_live(
+                        candidate_models, live_models
+                    ),
                 )
             except HTTPException as e:
                 if created is None:

@@ -25,7 +25,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from pns.runtime import settings_files
 from pns.runtime.provider_settings import PROVIDER_FILE, ProviderSettingsError, validate_settings
@@ -121,6 +121,7 @@ def save(
     *,
     reason: str,
     publish_check: bool = False,
+    require_publish_check: Optional[Callable[[object], bool]] = None,
 ) -> SaveOutcome:
     """发布一份候选（None = 恢复默认，即删除 provider.json）并切换。
 
@@ -130,7 +131,15 @@ def save(
     此时什么都没写。
     """
     with boundary.provider_transaction() as tx:
-        return _save(tx, boundary, _Files(settings_dir), candidate, reason, publish_check)
+        return _save(
+            tx,
+            boundary,
+            _Files(settings_dir),
+            candidate,
+            reason,
+            publish_check,
+            require_publish_check=require_publish_check,
+        )
 
 
 def _save(
@@ -140,6 +149,8 @@ def _save(
     candidate: Optional[bytes],
     reason: str,
     publish_check: bool = False,
+    *,
+    require_publish_check: Optional[Callable[[object], bool]] = None,
 ) -> SaveOutcome:
     if files.txn.exists():
         # 遗留事务不该出现在这里（启动会拦、失败会隔离）；绝不在上面再叠一层。
@@ -178,7 +189,11 @@ def _save(
     # 3. 构建并切换。
     before = boundary.active_or_none()
     try:
-        result = tx.swap(reason, publish_check=publish_check)
+        result = tx.swap(
+            reason,
+            publish_check=publish_check,
+            require_publish_check=require_publish_check,
+        )
     except Exception:
         if boundary.active_or_none() is not before:
             # 快照已经换了却没拿到结果：说不清磁盘该是哪一份。
