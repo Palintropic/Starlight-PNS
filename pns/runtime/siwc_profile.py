@@ -69,9 +69,6 @@ _LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: Dict[str, threading.Lock] = {}
 _WRITE_LOCKS: Dict[str, threading.RLock] = {}
 _LOGOUT_EPOCHS: Dict[str, int] = {}
-# Short-TTL refresh failure cooldown keyed by (resolved settings_dir, profile_id):
-# (recorded_at_ts, retry_after_ts, consecutive_failures, subject, saved_at)
-_REFRESH_BACKOFF: Dict[Tuple[str, str], Tuple[float, float, int, str, str]] = {}
 
 
 class SiwcAuthError(ProviderSettingsError):
@@ -120,57 +117,9 @@ def _bump_logout_epoch(settings_dir: Path) -> int:
         return val
 
 
-def _clear_refresh_backoff(settings_dir: Path, profile_id: Optional[str] = None) -> None:
-    pkey = _path_key(settings_dir)
-    with _LOCKS_GUARD:
-        if profile_id is not None:
-            _REFRESH_BACKOFF.pop((pkey, profile_id), None)
-        else:
-            for k in [k for k in _REFRESH_BACKOFF if k[0] == pkey]:
-                _REFRESH_BACKOFF.pop(k, None)
-
-
-def _check_refresh_backoff(
-    settings_dir: Path,
-    profile_id: str,
-    current: "SiwcProfile",
-    now_ts: float,
-) -> None:
-    key = (_path_key(settings_dir), profile_id)
-    with _LOCKS_GUARD:
-        entry = _REFRESH_BACKOFF.get(key)
-        if entry is None:
-            return
-        recorded_at, retry_after, _failures, subject, saved_at = entry
-        if current.subject != subject or current.saved_at != saved_at:
-            # Profile was replaced (e.g. out-of-process re-login); clear stale cooldown.
-            _REFRESH_BACKOFF.pop(key, None)
-            return
-        if recorded_at <= now_ts < retry_after:
-            raise SiwcRefreshError("令牌刷新因上游返回异常短有效期正处于冷却期，请稍后重试")
-
-
-def _record_refresh_backoff(
-    settings_dir: Path,
-    profile_id: str,
-    *,
-    now_ts: float,
-    subject: str,
-    prev_saved_at: str,
-    new_saved_at: str,
-) -> None:
-    key = (_path_key(settings_dir), profile_id)
-    with _LOCKS_GUARD:
-        prev = _REFRESH_BACKOFF.get(key)
-        if prev is not None and prev[3] == subject and prev[4] == prev_saved_at:
-            failures = prev[2] + 1
-        else:
-            failures = 1
-        delay = min(
-            REFRESH_BACKOFF_BASE_SECONDS * (2 ** (failures - 1)),
-            REFRESH_BACKOFF_MAX_SECONDS,
-        )
-        _REFRESH_BACKOFF[key] = (now_ts, now_ts + delay, failures, subject, new_saved_at)
+def _token_fingerprint(token: str) -> str:
+    """Irreversible short fingerprint of a refresh token for binding persisted backoff."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
 
 
 def _utc_now(now: Optional[datetime] = None) -> datetime:
@@ -387,6 +336,9 @@ class SiwcProfile:
     scopes: Tuple[str, ...]
     model: str
     saved_at: str
+    refresh_backoff_until: Optional[str] = None
+    refresh_backoff_failures: int = 0
+    refresh_backoff_token_fp: Optional[str] = None
 
     @property
     def has_direct_scope(self) -> bool:
@@ -456,7 +408,7 @@ class SiwcProfile:
         }
 
     def to_file_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "email": self.email,
             "issuer": self.issuer,
             "subject": self.subject,
@@ -471,6 +423,15 @@ class SiwcProfile:
             "model": self.model,
             "saved_at": self.saved_at,
         }
+        if (
+            self.refresh_backoff_until is not None
+            or self.refresh_backoff_failures > 0
+            or self.refresh_backoff_token_fp is not None
+        ):
+            payload["refresh_backoff_until"] = self.refresh_backoff_until
+            payload["refresh_backoff_failures"] = self.refresh_backoff_failures
+            payload["refresh_backoff_token_fp"] = self.refresh_backoff_token_fp
+        return payload
 
 
 @dataclass(frozen=True)
@@ -514,6 +475,18 @@ def _parse_profile(profile_id: str, raw: Any) -> SiwcProfile:
     if not isinstance(model, str) or not model.strip():
         raise ProviderSettingsError("siwc_profiles.json 字段 model 不合法")
 
+    backoff_until = raw.get("refresh_backoff_until")
+    if backoff_until is not None:
+        _parse_utc(backoff_until, field_name="refresh_backoff_until")
+
+    backoff_failures = raw.get("refresh_backoff_failures", 0)
+    if isinstance(backoff_failures, bool) or not isinstance(backoff_failures, int) or backoff_failures < 0:
+        raise ProviderSettingsError("siwc_profiles.json 字段 refresh_backoff_failures 不合法")
+
+    backoff_token_fp = raw.get("refresh_backoff_token_fp")
+    if backoff_token_fp is not None and (not isinstance(backoff_token_fp, str) or not backoff_token_fp):
+        raise ProviderSettingsError("siwc_profiles.json 字段 refresh_backoff_token_fp 不合法")
+
     # Same contract as panel card keys: every token read from disk joins the process
     # log redactor before it can reach a client, an exception or a log line.
     register_values((raw["access_token"], refresh_raw, id_token_raw))
@@ -533,6 +506,9 @@ def _parse_profile(profile_id: str, raw: Any) -> SiwcProfile:
         scopes=tuple(scopes_raw),
         model=model.strip(),
         saved_at=saved_at,
+        refresh_backoff_until=backoff_until,
+        refresh_backoff_failures=backoff_failures,
+        refresh_backoff_token_fp=backoff_token_fp,
     )
 
 
@@ -591,7 +567,6 @@ def save_profile(
     profile: SiwcProfile,
     *,
     host_id: str,
-    _clear_backoff: bool = True,
 ) -> None:
     """Atomically persist a SIWC profile. Refuses to overwrite corrupted file or mismatched sub."""
     settings_dir = Path(settings_dir)
@@ -618,8 +593,6 @@ def save_profile(
         payload,
         anchor=settings_dir.parent,
     )
-    if _clear_backoff:
-        _clear_refresh_backoff(settings_dir, profile.profile_id)
 
 
 _FILE_MUTEX_HELD = threading.local()
@@ -814,18 +787,24 @@ def save_login_profile(settings_dir: Path, profile: SiwcProfile, *, host_id: str
 
     Without the lock, a refresh already in flight in the server could commit after the
     login and overwrite the new tokens with ones from the previous token family.
+    Formal re-login always clears any persisted refresh cooldown.
     """
     settings_dir = Path(settings_dir)
     settings_dir.mkdir(parents=True, exist_ok=True)
+    clean_profile = replace(
+        profile,
+        refresh_backoff_until=None,
+        refresh_backoff_failures=0,
+        refresh_backoff_token_fp=None,
+    )
     with _profile_locks(settings_dir):
-        save_profile(settings_dir, profile, host_id=host_id)
+        save_profile(settings_dir, clean_profile, host_id=host_id)
 
 
 def delete_profile(settings_dir: Path) -> bool:
     """Delete `siwc_profiles.json` (keeps `siwc_host.id`, does not touch `provider.json`)."""
     settings_dir = Path(settings_dir)
     _bump_logout_epoch(settings_dir)
-    _clear_refresh_backoff(settings_dir)
     if not settings_dir.is_dir():
         return False
     with _profile_locks(settings_dir):
@@ -1021,23 +1000,99 @@ def refresh_profile(
         if not refresh_tok:
             raise SiwcRefreshError("缺少 refresh_token，请重新运行 scripts/siwc_connect.py")
 
-        ts_now = _utc_now(now)
-        _check_refresh_backoff(settings_dir, profile_id, current, ts_now.timestamp())
-
-        status, payload = http_post(
-            SIWC_TOKEN_URL,
-            {
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_tok,
-                "client_id": current.client_id,
-                "resource": SIWC_RESOURCE,
-            },
+        ts_start = _utc_now(now)
+        current_rt_fp = _token_fingerprint(refresh_tok)
+        backoff_applies = (
+            current.refresh_backoff_token_fp is None
+            or current.refresh_backoff_token_fp == current_rt_fp
         )
+        if current.refresh_backoff_until is not None and backoff_applies:
+            backoff_until = _parse_utc(
+                current.refresh_backoff_until, field_name="refresh_backoff_until"
+            )
+            if ts_start < backoff_until:
+                raise SiwcRefreshError("令牌刷新正处于冷却期，请稍后重试")
+
+        def _check_commit_preconditions() -> None:
+            # The locks above are still held, so no other writer can have touched the file since
+            # `doc` was read. These checks guard same-process logout (epoch) and a file removed
+            # or replaced by a writer that does not take the lock.
+            if _logout_epoch(settings_dir) != epoch_before:
+                raise SiwcRefreshError("刷新期间凭据已登出，放弃写入")
+            live_doc = read_profiles(settings_dir)
+            if live_doc is None or profile_id not in live_doc.profiles:
+                raise SiwcRefreshError("刷新期间凭据已被删除，放弃写入")
+            if live_doc.profiles[profile_id].subject != current.subject:
+                raise SiwcRefreshError("刷新期间本地账户已变更，放弃写入")
+
+        def _persist_failure_backoff(
+            *,
+            rotated_refresh: Optional[str] = None,
+            preserve_rt: bool = False,
+        ) -> None:
+            """Record cross-process exponential cooldown on disk starting from failure
+            completion time, optionally preserving ONLY a rotated refresh_token while
+            keeping old access_token/id_token/scopes and expired state."""
+            try:
+                _check_commit_preconditions()
+                ts_done = _utc_now(now)
+                prev_failures = current.refresh_backoff_failures if backoff_applies else 0
+                failures = prev_failures + 1
+                delay = min(
+                    REFRESH_BACKOFF_BASE_SECONDS * (2 ** (failures - 1)),
+                    REFRESH_BACKOFF_MAX_SECONDS,
+                )
+                next_allowed = _format_utc(ts_done + timedelta(seconds=delay))
+                if (
+                    preserve_rt
+                    and isinstance(rotated_refresh, str)
+                    and rotated_refresh
+                    and rotated_refresh != refresh_tok
+                ):
+                    effective_rt_secret = Secret(rotated_refresh)
+                    effective_rt_fp = _token_fingerprint(rotated_refresh)
+                    effective_expires_at = (
+                        current.expires_at
+                        if current.is_expired(now=ts_done)
+                        else _format_utc(ts_done)
+                    )
+                else:
+                    effective_rt_secret = current.refresh_token
+                    effective_rt_fp = current_rt_fp
+                    effective_expires_at = current.expires_at
+                failed_state = replace(
+                    current,
+                    refresh_token=effective_rt_secret,
+                    expires_at=effective_expires_at,
+                    saved_at=_format_utc(ts_done),
+                    refresh_backoff_until=next_allowed,
+                    refresh_backoff_failures=failures,
+                    refresh_backoff_token_fp=effective_rt_fp,
+                )
+                save_profile(settings_dir, failed_state, host_id=doc.host_id)
+            except Exception:
+                pass
+
+        try:
+            status, payload = http_post(
+                SIWC_TOKEN_URL,
+                {
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_tok,
+                    "client_id": current.client_id,
+                    "resource": SIWC_RESOURCE,
+                },
+            )
+        except Exception:
+            _persist_failure_backoff(preserve_rt=False)
+            raise
         if status != 200:
+            _persist_failure_backoff(preserve_rt=False)
             raise SiwcRefreshError("ChatGPT 套餐令牌刷新被拒绝，请重新运行 scripts/siwc_connect.py")
 
         new_access = payload.get("access_token")
         if not isinstance(new_access, str) or not new_access:
+            _persist_failure_backoff(preserve_rt=False)
             raise SiwcRefreshError("令牌刷新响应缺少 access_token")
         register_values(
             value
@@ -1052,40 +1107,6 @@ def refresh_profile(
             else current.refresh_token
         )
 
-        def _check_commit_preconditions() -> None:
-            # The locks above are still held, so no other writer can have touched the file since
-            # `doc` was read. These checks guard same-process logout (epoch) and a file removed
-            # or replaced by a writer that does not take the lock.
-            if _logout_epoch(settings_dir) != epoch_before:
-                raise SiwcRefreshError("刷新期间凭据已登出，放弃写入")
-            live_doc = read_profiles(settings_dir)
-            if live_doc is None or profile_id not in live_doc.profiles:
-                raise SiwcRefreshError("刷新期间凭据已被删除，放弃写入")
-            if live_doc.profiles[profile_id].subject != current.subject:
-                raise SiwcRefreshError("刷新期间本地账户已变更，放弃写入")
-
-        def _preserve_rotated_refresh_token() -> Optional[str]:
-            """Durably save ONLY a rotated refresh_token while keeping the profile expired
-            and unverified (old access_token/id_token/scopes intact). Returns the saved_at
-            timestamp written to disk, or None if nothing was written."""
-            if not (isinstance(new_refresh, str) and new_refresh and new_refresh != refresh_tok):
-                return None
-            _check_commit_preconditions()
-            preserved_expires_at = (
-                current.expires_at
-                if current.is_expired(now=ts_now)
-                else _format_utc(ts_now)
-            )
-            saved_at_iso = _format_utc(ts_now)
-            preserved = replace(
-                current,
-                refresh_token=refresh_secret,
-                expires_at=preserved_expires_at,
-                saved_at=saved_at_iso,
-            )
-            save_profile(settings_dir, preserved, host_id=doc.host_id, _clear_backoff=False)
-            return saved_at_iso
-
         new_id_token = payload.get("id_token")
         id_secret = current.id_token
         email = current.email
@@ -1094,52 +1115,41 @@ def refresh_profile(
                 jwks = jwks_fetcher()
             except Exception:
                 # Upstream has already redeemed `refresh_tok` and may have invalidated it.
-                # If a rotated refresh_token was returned, durably preserve ONLY that rotated
-                # refresh_token while keeping the profile expired/unverified so the next
-                # refresh attempt can recover once JWKS is reachable again. Never persist the
-                # unverified access_token, id_token, email, or scopes.
-                try:
-                    _preserve_rotated_refresh_token()
-                except Exception:
-                    pass
+                # Durably preserve ONLY a rotated refresh_token AND persist cross-process
+                # cooldown from completion time while keeping the profile expired/unverified.
+                _persist_failure_backoff(rotated_refresh=new_refresh, preserve_rt=True)
                 raise
-            claims = verify_id_token(
-                new_id_token,
-                expected_issuer=current.issuer,
-                expected_audience=current.client_id,
-                jwks=jwks,
-                now=ts_now,
-            )
+            try:
+                claims = verify_id_token(
+                    new_id_token,
+                    expected_issuer=current.issuer,
+                    expected_audience=current.client_id,
+                    jwks=jwks,
+                    now=_utc_now(now),
+                )
+            except Exception:
+                _persist_failure_backoff(preserve_rt=False)
+                raise
             if claims.get("sub") != current.subject:
+                _persist_failure_backoff(preserve_rt=False)
                 raise SiwcRefreshError("刷新返回的账户身份不一致")
             if isinstance(claims.get("email"), str) and claims["email"]:
                 email = claims["email"]
             id_secret = Secret(new_id_token)
 
         try:
+            # Compute expiry conservatively from request start (`ts_start`), never extending
+            # lifetime across a slow token POST.
             new_expires_at = expires_at_from_payload(
-                ts_now,
+                ts_start,
                 payload.get("expires_in", 3600),
                 error_cls=SiwcRefreshError,
             )
         except SiwcRefreshError:
             # Identity verification (if id_token was present) has already succeeded.
-            # Preserve any rotated refresh_token after concurrent-write checks, while
-            # still rejecting the abnormally short-TTL access token and entering cooldown
-            # so repeated callers cannot storm the upstream token endpoint.
-            preserved_saved_at: Optional[str] = None
-            try:
-                preserved_saved_at = _preserve_rotated_refresh_token()
-            except Exception:
-                pass
-            _record_refresh_backoff(
-                settings_dir,
-                profile_id,
-                now_ts=ts_now.timestamp(),
-                subject=current.subject,
-                prev_saved_at=current.saved_at,
-                new_saved_at=preserved_saved_at if preserved_saved_at is not None else current.saved_at,
-            )
+            # Preserve any rotated refresh_token and persist cross-process cooldown from
+            # failure completion time, while rejecting the short-TTL access token.
+            _persist_failure_backoff(rotated_refresh=new_refresh, preserve_rt=True)
             raise
 
         new_scopes = _parse_scopes(payload.get("scope"), current.scopes)
@@ -1150,6 +1160,7 @@ def refresh_profile(
 
         _check_commit_preconditions()
 
+        ts_commit = _utc_now(now)
         updated = replace(
             current,
             email=email,
@@ -1159,7 +1170,10 @@ def refresh_profile(
             token_type=token_type,
             expires_at=new_expires_at,
             scopes=new_scopes,
-            saved_at=_format_utc(ts_now),
+            saved_at=_format_utc(ts_commit),
+            refresh_backoff_until=None,
+            refresh_backoff_failures=0,
+            refresh_backoff_token_fp=None,
         )
         save_profile(settings_dir, updated, host_id=doc.host_id)
         return updated
