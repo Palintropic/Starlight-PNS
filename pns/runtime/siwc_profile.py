@@ -53,6 +53,8 @@ SIWC_DEFAULT_SCOPES = (
 SIWC_DEFAULT_MODEL = "gpt-5.6-luna"
 
 REFRESH_SKEW_SECONDS = 60
+MIN_EXPIRES_IN_SECONDS = REFRESH_SKEW_SECONDS + 60
+MAX_EXPIRES_IN_SECONDS = 30 * 24 * 3600
 ID_TOKEN_CLOCK_SKEW_SECONDS = 60
 MAX_OAUTH_RESPONSE_BYTES = 1024 * 1024
 
@@ -891,7 +893,11 @@ def expires_at_from_payload(
     *,
     default_seconds: int = 3600,
 ) -> str:
-    """Compute an ISO-8601 UTC expiry timestamp from an OAuth `expires_in` field."""
+    """Compute an ISO-8601 UTC expiry timestamp from an OAuth `expires_in` field.
+
+    Valid finite positive values are clamped to `[MIN_EXPIRES_IN_SECONDS, MAX_EXPIRES_IN_SECONDS]`
+    so tiny values cannot trigger refresh storms and huge finite values cannot disable expiry.
+    """
     seconds: float = float(default_seconds)
     if not isinstance(raw_expires_in, bool) and isinstance(raw_expires_in, (int, float)):
         try:
@@ -899,7 +905,7 @@ def expires_at_from_payload(
         except OverflowError:
             candidate = float("nan")
         if math.isfinite(candidate) and candidate > 0:
-            seconds = candidate
+            seconds = max(float(MIN_EXPIRES_IN_SECONDS), min(candidate, float(MAX_EXPIRES_IN_SECONDS)))
     try:
         return _format_utc(ts_now + timedelta(seconds=seconds))
     except OverflowError:
