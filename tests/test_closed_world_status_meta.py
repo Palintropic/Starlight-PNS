@@ -1,0 +1,562 @@
+# tests/test_closed_world_status_meta.py — 关着的世界 status() 走轻量元数据，不整份解析 world.json。
+#
+# 盯住的东西：
+#   1. 关着的世界查 status() / list_worlds() 不调用 store.load()，也不读完整个 world.json。
+#   2. restore 进行中（世界尚未进入 _open）查 status() 同样走元数据，不与 restore 抢整份解析。
+#   3. 新路径与老路径（整份 load(history=False)）给出的 status 报告逐字段完全一致
+#      （含分卷、time_events、残留、缺失/截断分卷）。
+#   4. 任何对不上（缺失、损坏、软链、revision 对不上、world.json 被换成等长不同内容、
+#      大文件中间被篡改）一律无条件退回老路，正确优先于快。
+#   5. world.meta.json 原子写入（临时文件 + fsync + replace），不算进 residue()，
+#      临时文件算 residue()；world.json 格式一个字节不改。
+#
+# 运行: python -m unittest discover -s tests -p test_closed_world_status_meta.py -v
+import builtins
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from pns.runtime.persistence import archive as archive_mod
+from pns.runtime.persistence import store as store_mod
+from pns.runtime.persistence.archive import WorldArchive
+from pns.runtime.persistence.lifecycle import WorldLifecycleService
+from pns.runtime.persistence.store import FileWorldStore
+from test_archive_segments import SegmentTestCase
+from test_world_lifecycle import _adapters
+
+
+def _recompute_meta_sha256(payload: dict) -> dict:
+    body = {k: v for k, v in payload.items() if k != "meta_sha256"}
+    raw = json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
+    return {**body, "meta_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+class ClosedWorldStatusMetaTests(SegmentTestCase):
+    def meta_path(self, world_id="nightcord") -> Path:
+        return self.root / world_id / FileWorldStore.META_NAME
+
+    # ── 1. 快路径：不整份加载 / 不读完 world.json ───────────────────────
+    def test_closed_world_status_does_not_call_store_load(self):
+        world = self.sealed_world()
+        world.close()
+        self.assertTrue(self.meta_path().is_file())
+
+        with patch.object(
+            FileWorldStore,
+            "load",
+            side_effect=AssertionError("closed-world status must not call store.load()"),
+        ):
+            report = self.service.status("nightcord")
+            listed = self.service.list_worlds()
+
+        self.assertIsNone(report["error"])
+        self.assertEqual(report["world_id"], "nightcord")
+        self.assertEqual(report["revision"], 3)
+        self.assertEqual(report["archive"]["segments"], 1)
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0], report)
+
+    def test_closed_world_status_does_not_read_entire_large_world_json(self):
+        world = self.created()
+        # 造一份 > 2 MiB 的 world.json，验证 status() 读盘字节数与文件总大小无关。
+        world.state.metadata["bulk_padding"] = "x" * (2 * 1024 * 1024)
+        world.checkpoint()
+        world.close()
+
+        archive_file = self.archive_path().resolve()
+        total_size = archive_file.stat().st_size
+        self.assertGreater(total_size, 2 * 1024 * 1024)
+
+        bytes_read = 0
+        real_open = builtins.open
+
+        class CountingReader:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def read(self, n=-1):
+                nonlocal bytes_read
+                chunk = self._inner.read(n)
+                bytes_read += len(chunk)
+                return chunk
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+        def tracking_open(file, mode="r", *args, **kwargs):
+            handle = real_open(file, mode, *args, **kwargs)
+            try:
+                resolved = Path(file).resolve()
+            except (TypeError, OSError):
+                resolved = None
+            if resolved == archive_file and "r" in mode:
+                return CountingReader(handle)
+            return handle
+
+        with patch.object(
+            FileWorldStore,
+            "load",
+            side_effect=AssertionError("closed-world status must not call store.load()"),
+        ), patch.object(builtins, "open", side_effect=tracking_open):
+            report = self.service.status("nightcord")
+
+        self.assertIsNone(report["error"])
+        self.assertEqual(report["archive"]["world_bytes"], total_size)
+        # 只做首尾与定长抽样核验，远小于 2 MiB 整份读取。
+        self.assertLess(bytes_read, 512 * 1024)
+        self.assertGreater(bytes_read, 0)
+
+    def test_status_during_in_progress_restore_does_not_full_load(self):
+        world = self.sealed_world()
+        world.close()
+
+        entered_restore_state = threading.Event()
+        release_restore = threading.Event()
+        real_restore_state = WorldArchive.restore_state
+
+        def paused_restore_state(archive_self):
+            entered_restore_state.set()
+            self.assertTrue(release_restore.wait(timeout=10), "restore test timed out")
+            return real_restore_state(archive_self)
+
+        load_calls = []
+        real_load = FileWorldStore.load
+
+        def counting_load(store_self, world_id, *, history=True):
+            load_calls.append((world_id, history))
+            return real_load(store_self, world_id, history=history)
+
+        restored_holder = []
+        error_holder = []
+
+        def run_restore():
+            try:
+                restored_holder.append(
+                    self.service.restore("nightcord", adapters=_adapters())
+                )
+            except BaseException as exc:  # pragma: no cover - diagnostic capture
+                error_holder.append(exc)
+
+        with patch.object(WorldArchive, "restore_state", paused_restore_state), patch.object(
+            FileWorldStore, "load", counting_load
+        ):
+            worker = threading.Thread(target=run_restore)
+            worker.start()
+            self.assertTrue(
+                entered_restore_state.wait(timeout=10),
+                "restore never reached restore_state()",
+            )
+            # 此时 restore 正在进行中，世界尚未登记进 _open。
+            self.assertIsNone(self.service.opened("nightcord"))
+            self.assertEqual(load_calls, [("nightcord", True)])
+
+            status_during_restore = self.service.status("nightcord")
+            listed_during_restore = self.service.list_worlds()
+
+            # 两次轮询都不能再触发任何 store.load()。
+            self.assertEqual(load_calls, [("nightcord", True)])
+            self.assertIsNone(status_during_restore["error"])
+            self.assertEqual(status_during_restore["revision"], 3)
+            self.assertEqual(listed_during_restore, (status_during_restore,))
+
+            release_restore.set()
+            worker.join(timeout=10)
+
+        self.assertFalse(error_holder, error_holder)
+        self.assertEqual(len(restored_holder), 1)
+        self.addCleanup(restored_holder[0].close)
+
+    # ── 2. 原子写入与残留 ───────────────────────────────────────────────
+    def test_status_meta_is_not_reported_as_residue_and_temp_file_is(self):
+        world = self.created()
+        world.close()
+
+        self.assertTrue(self.meta_path().is_file())
+        self.assertEqual(self.store.residue("nightcord"), ())
+        self.assertEqual(self.service.status("nightcord")["residue"], [])
+
+        leftover = (
+            self.root
+            / "nightcord"
+            / (FileWorldStore.META_NAME + ".leftover" + FileWorldStore.TMP_SUFFIX)
+        )
+        leftover.write_text("{ truncated", encoding="utf-8")
+        self.assertEqual(self.store.residue("nightcord"), (str(leftover),))
+        self.assertEqual(self.service.status("nightcord")["residue"], [str(leftover)])
+
+    def test_status_meta_is_written_atomically_with_fsync_before_replace(self):
+        events = []
+        real_fsync = os.fsync
+        real_replace = os.replace
+
+        def spy_fsync(fd):
+            events.append(("fsync", fd))
+            return real_fsync(fd)
+
+        def spy_replace(src, dst):
+            events.append(("replace", str(src), str(dst)))
+            return real_replace(src, dst)
+
+        with patch.object(store_mod.os, "fsync", side_effect=spy_fsync), patch.object(
+            store_mod.os, "replace", side_effect=spy_replace
+        ):
+            world = self.created()
+            self.addCleanup(world.close)
+
+        replaces = [e for e in events if e[0] == "replace"]
+        self.assertEqual(len(replaces), 2)
+        world_src, world_dst = replaces[0][1], replaces[0][2]
+        meta_src, meta_dst = replaces[1][1], replaces[1][2]
+        self.assertTrue(world_src.endswith(FileWorldStore.TMP_SUFFIX))
+        self.assertEqual(Path(world_dst), self.archive_path())
+        self.assertTrue(meta_src.endswith(FileWorldStore.TMP_SUFFIX))
+        self.assertEqual(Path(meta_src).parent, Path(meta_dst).parent)
+        self.assertEqual(Path(meta_dst), self.meta_path())
+
+        # world.meta.json 在 replace 之前必须至少 fsync 一次（位于两次 replace 之间）。
+        idx_world_replace = events.index(replaces[0])
+        idx_meta_replace = events.index(replaces[1])
+        fsyncs_between = [
+            e for e in events[idx_world_replace + 1 : idx_meta_replace] if e[0] == "fsync"
+        ]
+        self.assertGreaterEqual(len(fsyncs_between), 2)  # dir sync + meta file fsync
+
+    def test_meta_write_failure_does_not_fail_durable_world_save(self):
+        world = self.created()
+        self.addCleanup(world.close)
+        real_replace = os.replace
+
+        def fail_meta_only(src, dst):
+            if Path(dst).name == FileWorldStore.META_NAME:
+                raise OSError("disk full on meta")
+            return real_replace(src, dst)
+
+        world.state.scheduler.advance_by(5)
+        with patch.object(store_mod.os, "replace", side_effect=fail_meta_only):
+            status = world.checkpoint()
+
+        self.assertEqual(status["revision"], 2)
+        self.assertTrue(status["durable"])
+        self.assertEqual(self.store.residue("nightcord"), ())
+        # 磁盘上 world.json 已经是 rev 2，而 meta 仍是 rev 1；关闭后 status() 应退回老路报 rev 2。
+        world.release("simulate_stop")
+        disk_status = self.service.status("nightcord")
+        self.assertIsNone(disk_status["error"])
+        self.assertEqual(disk_status["revision"], 2)
+
+    # ── 3. 逐字段等价测试 ───────────────────────────────────────────────
+    def test_fast_path_equals_full_load_with_segments_time_events_and_residue(self):
+        world = self.sealed_world(hours=30)
+        world.runtime.set_quiet_time_events(False)
+        self.advance_hours(world, 30)
+        world.runtime.set_quiet_time_events(True)
+        world.state.scheduler.advance_by(15)
+        world.runtime.set_quiet_time_events(False)
+        world.close()
+
+        # 加入两类残留：世界目录的 .tmp + history/ 里的清单外文件。
+        tmp_residue = (
+            self.root
+            / "nightcord"
+            / ("world.json.stray" + FileWorldStore.TMP_SUFFIX)
+        )
+        tmp_residue.write_text("partial", encoding="utf-8")
+        stray_segment = self.history() / archive_mod.segment_file_name(9)
+        stray_segment.write_bytes(b'{"not": "an event"}\n')
+
+        with patch.object(
+            FileWorldStore,
+            "load",
+            side_effect=AssertionError("fast path must not call store.load()"),
+        ):
+            fast = self.service.status("nightcord")
+
+        self.meta_path().unlink()
+        load_calls = []
+        real_load = FileWorldStore.load
+
+        def spy_load(store_self, world_id, *, history=True):
+            load_calls.append((world_id, history))
+            return real_load(store_self, world_id, history=history)
+
+        with patch.object(FileWorldStore, "load", spy_load):
+            slow = self.service.status("nightcord")
+
+        self.assertEqual(load_calls, [("nightcord", False)])
+        self.assertEqual(fast, slow)
+        self.assertFalse(fast["quiet_time_events"]["record"])
+        self.assertEqual(fast["quiet_time_events"]["flips"], 3)
+        self.assertGreaterEqual(fast["archive"]["segments"], 2)
+        self.assertIn(str(tmp_residue), fast["residue"])
+        self.assertIn(str(stray_segment), fast["residue"])
+
+    def test_fast_path_matches_full_load_when_segment_missing_or_truncated(self):
+        world = self.sealed_world()
+        world.close()
+        original_segment = self.segment(1).read_bytes()
+
+        # 截断分卷：快路径必须报出与老路径完全相同的错误，且不整份 load。
+        self.segment(1).write_bytes(original_segment[:-10])
+        with patch.object(
+            FileWorldStore,
+            "load",
+            side_effect=AssertionError("truncated segment check must not full-load"),
+        ):
+            fast_truncated = self.service.status("nightcord")
+
+        saved_meta = self.meta_path().read_bytes()
+        self.meta_path().unlink()
+        slow_truncated = self.service.status("nightcord")
+        self.assertEqual(fast_truncated, slow_truncated)
+        self.assertIn("events-000001.jsonl", fast_truncated["error"])
+
+        # 缺失分卷：同样与老路径逐字段一致，且不整份 load。
+        self.meta_path().write_bytes(saved_meta)
+        self.segment(1).unlink()
+        with patch.object(
+            FileWorldStore,
+            "load",
+            side_effect=AssertionError("missing segment check must not full-load"),
+        ):
+            fast_missing = self.service.status("nightcord")
+
+        self.meta_path().unlink()
+        slow_missing = self.service.status("nightcord")
+        self.assertEqual(fast_missing, slow_missing)
+        self.assertIn("不见了", fast_missing["error"])
+
+    def test_fast_path_survives_directory_copy_to_new_inodes(self):
+        world = self.sealed_world()
+        world.close()
+        expected = self.service.status("nightcord")
+
+        with tempfile.TemporaryDirectory() as other_tmp:
+            copied_root = Path(other_tmp) / "worlds"
+            shutil.copytree(self.root, copied_root)
+            copied_service = WorldLifecycleService(FileWorldStore(copied_root))
+            with patch.object(
+                FileWorldStore,
+                "load",
+                side_effect=AssertionError("copied archive should still use fast path"),
+            ):
+                report = copied_service.status("nightcord")
+
+        self.assertIsNone(report["error"])
+        self.assertEqual(report["revision"], expected["revision"])
+        self.assertEqual(report["session_id"], expected["session_id"])
+        self.assertEqual(report["clock"], expected["clock"])
+        self.assertEqual(report["archive"], expected["archive"])
+        self.assertEqual(report["quiet_time_events"], expected["quiet_time_events"])
+
+    # ── 4. 对不上必须退回老路 ───────────────────────────────────────────
+    def _assert_fallback_used(self):
+        calls = []
+        real_load = FileWorldStore.load
+
+        def spy(store_self, world_id, *, history=True):
+            calls.append((world_id, history))
+            return real_load(store_self, world_id, history=history)
+
+        return calls, patch.object(FileWorldStore, "load", spy)
+
+    def test_fallback_when_meta_missing(self):
+        world = self.sealed_world()
+        world.close()
+        expected = self.service.status("nightcord")
+
+        self.meta_path().unlink()
+        calls, patched = self._assert_fallback_used()
+        with patched:
+            actual = self.service.status("nightcord")
+
+        self.assertEqual(calls, [("nightcord", False)])
+        self.assertEqual(actual, expected)
+
+    def test_fallback_when_meta_corrupt_or_invalid_or_symlink(self):
+        world = self.created()
+        world.close()
+        expected = self.service.status("nightcord")
+        valid_meta = json.loads(self.meta_path().read_text(encoding="utf-8"))
+
+        bad_cases = {
+            "truncated": b'{"meta_version": 1, "revi',
+            "non_object": b"[1, 2, 3]",
+            "bad_utf8": b"\xff\xfe\xfd",
+            "wrong_meta_version": json.dumps(
+                _recompute_meta_sha256({**valid_meta, "meta_version": 99})
+            ).encode("utf-8"),
+            "missing_field": json.dumps(
+                _recompute_meta_sha256(
+                    {k: v for k, v in valid_meta.items() if k != "active_count"}
+                )
+            ).encode("utf-8"),
+            "tampered_active_count": json.dumps(
+                {**valid_meta, "active_count": valid_meta["active_count"] + 7}
+            ).encode("utf-8"),
+            "bad_active_count_bool": json.dumps(
+                _recompute_meta_sha256({**valid_meta, "active_count": True})
+            ).encode("utf-8"),
+            "wrong_world_id": json.dumps(
+                _recompute_meta_sha256({**valid_meta, "world_id": "other"})
+            ).encode("utf-8"),
+        }
+        for label, raw in bad_cases.items():
+            with self.subTest(case=label):
+                self.meta_path().write_bytes(raw)
+                calls, patched = self._assert_fallback_used()
+                with patched:
+                    actual = self.service.status("nightcord")
+                self.assertEqual(calls, [("nightcord", False)], label)
+                self.assertEqual(actual, expected, label)
+
+        # 软链元数据绝不跟随，必须退回老路。
+        target = self.root / "elsewhere.meta.json"
+        target.write_text(json.dumps(valid_meta), encoding="utf-8")
+        self.meta_path().unlink()
+        self.meta_path().symlink_to(target)
+        calls, patched = self._assert_fallback_used()
+        with patched:
+            actual = self.service.status("nightcord")
+        self.assertEqual(calls, [("nightcord", False)])
+        self.assertEqual(actual, expected)
+
+    def test_fallback_when_meta_revision_mismatches_world_json(self):
+        world = self.created()
+        rev1_meta = self.meta_path().read_bytes()
+        world.state.scheduler.advance_by(10)
+        world.close()  # revision 2 on disk
+        expected = self.service.status("nightcord")
+        self.assertEqual(expected["revision"], 2)
+
+        # (a) 旧版 meta 配新版 world.json
+        self.meta_path().write_bytes(rev1_meta)
+        calls, patched = self._assert_fallback_used()
+        with patched:
+            actual = self.service.status("nightcord")
+        self.assertEqual(calls, [("nightcord", False)])
+        self.assertEqual(actual, expected)
+
+        # (b) 就算重算了 meta_sha256，只要 revision 跟 world.json 头部对不上也必须退回老路
+        tampered = json.loads(rev1_meta.decode("utf-8"))
+        tampered["world_bytes"] = self.archive_path().stat().st_size
+        tampered["revision"] = 99
+        self.meta_path().write_text(
+            json.dumps(_recompute_meta_sha256(tampered)), encoding="utf-8"
+        )
+        calls, patched = self._assert_fallback_used()
+        with patched:
+            actual = self.service.status("nightcord")
+        self.assertEqual(calls, [("nightcord", False)])
+        self.assertEqual(actual, expected)
+
+    def test_fallback_when_world_json_replaced_with_same_size_different_content(self):
+        world = self.created()
+        world.close()
+        original = self.archive_path().read_bytes()
+        original_clock = self.archive_json()["clock"].encode("utf-8")
+        self.assertTrue(original_clock.endswith(b"23:50:00"), original_clock)
+        shifted_clock = original_clock[:-8] + b"23:51:00"
+
+        # (a) 等长合法 world.json：只把 clock 改 1 分钟，字节数完全一致
+        shifted = original.replace(original_clock, shifted_clock)
+        self.assertEqual(len(shifted), len(original))
+        self.assertNotEqual(shifted, original)
+        self.archive_path().write_bytes(shifted)
+
+        calls, patched = self._assert_fallback_used()
+        with patched:
+            actual = self.service.status("nightcord")
+        self.assertEqual(calls, [("nightcord", False)])
+        self.assertIsNone(actual["error"])
+        self.assertEqual(actual["clock"], shifted_clock.decode("utf-8"))
+
+        # (b) 等长垃圾字节替换 world.json
+        self.archive_path().write_bytes(b"X" * len(original))
+        calls, patched = self._assert_fallback_used()
+        with patched:
+            corrupt = self.service.status("nightcord")
+        self.assertEqual(calls, [("nightcord", False)])
+        self.assertIsNotNone(corrupt["error"])
+        self.assertIn("ArchiveCorrupt", corrupt["error"])
+
+        # (c) 用另一个等长名字世界的 world.json 换掉：长度相同但 world_id/内容不同
+        other = self.created("otherword")
+        other.close()
+        other_bytes = self.archive_path("otherword").read_bytes()
+        self.assertEqual(len(other_bytes), len(original))
+        self.archive_path().write_bytes(other_bytes)
+        calls, patched = self._assert_fallback_used()
+        with patched:
+            swapped = self.service.status("nightcord")
+        self.assertEqual(calls, [("nightcord", False)])
+        self.assertIsNotNone(swapped["error"])
+        self.assertIn("身份对不上", swapped["error"])
+
+    def test_fallback_when_large_world_json_modified_in_middle_with_same_size(self):
+        world = self.created()
+        # > 512 KiB，走五段抽样哈希而不是全量哈希；改精确中点 1 字节且保持总长度和首尾不变。
+        world.state.metadata["bulk_padding"] = "A" * (600 * 1024)
+        world.close()
+
+        original = bytearray(self.archive_path().read_bytes())
+        mid = len(original) // 2
+        self.assertEqual(original[mid : mid + 1], b"A")
+        original[mid : mid + 1] = b"B"
+        self.archive_path().write_bytes(bytes(original))
+
+        calls, patched = self._assert_fallback_used()
+        with patched:
+            actual = self.service.status("nightcord")
+        self.assertEqual(calls, [("nightcord", False)])
+        self.assertIsNone(actual["error"])
+        self.assertEqual(actual["revision"], 2)
+
+    def test_world_json_missing_with_orphan_meta_reports_not_found(self):
+        world = self.created()
+        world.close()
+        self.assertTrue(self.meta_path().is_file())
+        self.archive_path().unlink()
+
+        report = self.service.status("nightcord")
+        self.assertEqual(report["error"], "世界 'nightcord' 还没有存档")
+        self.assertIsNone(report["revision"])
+
+    # ── 5. 回滚兼容 ─────────────────────────────────────────────────────
+    def test_world_json_format_is_unchanged_for_old_image_rollback(self):
+        world = self.sealed_world()
+        world.close()
+        loaded = self.store.load("nightcord", history=False)
+        expected_bytes = json.dumps(
+            loaded.to_dict(), ensure_ascii=False, sort_keys=True, allow_nan=False
+        ).encode("utf-8")
+        self.assertEqual(self.archive_path().read_bytes(), expected_bytes)
+        self.assertEqual(
+            set(self.archive_json().keys()),
+            {
+                "version",
+                "world_id",
+                "session_id",
+                "revision",
+                "clock",
+                "saved_at",
+                "state",
+                "segments",
+            },
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
