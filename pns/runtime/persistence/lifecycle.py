@@ -1271,14 +1271,14 @@ class WorldLifecycleService:
             report["error"] = f"{type(e).__name__}: {e}"
             return report
         try:
-            # 状态面不把整段历史读进来：分卷只核对在不在、大小对不对。
-            # 逐卷哈希核对在真正恢复时做（见 restore）。
-            archive = self._store.load(name, history=False)
-            report["residue"] = list(self._store.residue(name, archive.segments))
+            # 状态面优先走轻量元数据，不整份解析 world.json；元数据缺失、损坏或
+            # 对不上时由 store 退回 load(history=False)。分卷仍核对在不在、大小对不对。
+            summary = self._store.load_status(name)
+            report["residue"] = list(self._store.residue(name, summary.segments))
             report["archive"] = _footprint(
-                self._store.archive_bytes(name),
-                archive.segments,
-                active=archive.active_count,
+                summary.archive_bytes,
+                summary.segments,
+                active=summary.active_count,
             )
         except ArchiveNotFound:
             report["error"] = f"世界 '{name}' 还没有存档"
@@ -1286,13 +1286,13 @@ class WorldLifecycleService:
         except (StorageError, ArchiveError) as e:
             report["error"] = f"{type(e).__name__}: {e}"
             return report
-        report["session_id"] = archive.session_id
-        report["revision"] = archive.revision
-        report["durable_revision"] = archive.revision
-        report["last_saved_at"] = archive.saved_at
-        report["clock"] = archive.clock.isoformat()
+        report["session_id"] = summary.session_id
+        report["revision"] = summary.revision
+        report["durable_revision"] = summary.revision
+        report["last_saved_at"] = summary.saved_at
+        report["clock"] = summary.clock.isoformat()
         try:
-            raw = archive.state.get("time_events")
+            raw = summary.time_events
             report["quiet_time_events"] = quiet_time_report(
                 TimeEventPolicy.from_dict(raw) if raw is not None else None
             )

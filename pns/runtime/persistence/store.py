@@ -37,6 +37,7 @@
 # 目录是不是真的落在存档根之下。两道是刻意的 —— 第一道挡文本，第二道挡软链，
 # 它们挡的不是同一种攻击。
 import errno
+import hashlib
 import json
 import os
 import stat
@@ -44,14 +45,23 @@ import tempfile
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
+from pns.models.time_events import TimeEventPolicy, TimeEventPolicyError
 from pns.runtime.persistence.archive import (
+    READABLE_ARCHIVE_VERSIONS,
     ArchiveCorrupt,
     ArchiveError,
     EventSegment,
     WorldArchive,
+    _SHA256,
+    _parse_clock,
+    _parse_segments,
+    _plain,
+    _require_count,
+    _require_revision,
     describe_segment,
     encode_segment,
 )
@@ -61,12 +71,36 @@ from pns.runtime.persistence.ownership import OwnershipHandle, acquire_world
 __all__ = [
     "ArchiveNotDurable",
     "ArchiveNotFound",
+    "ArchiveStatus",
     "FileWorldStore",
     "SaveResult",
     "StorageError",
     "WorldIdError",
     "WorldStore",
 ]
+
+_STATUS_META_VERSION = 1
+_STATUS_META_FIELDS = frozenset(
+    {
+        "meta_version",
+        "archive_version",
+        "world_id",
+        "session_id",
+        "revision",
+        "clock",
+        "saved_at",
+        "segments",
+        "active_count",
+        "time_events",
+        "world_bytes",
+        "world_sample_sha256",
+        "meta_sha256",
+    }
+)
+# O(1) 内容抽样指纹：小文件（≤ 320 KiB）全量哈希，大文件按固定 5 段（首/25%/50%/75%/尾）
+# 各读 64 KiB，读盘量与 world.json 总大小无关。
+_META_SAMPLE_CHUNK = 64 * 1024
+_META_SAMPLE_COUNT = 5
 
 
 # 目录同步拿不到、但**不代表磁盘出问题**的 errno。它们的共同含义是"这个平台
@@ -121,6 +155,209 @@ class ArchiveNotDurable(StorageError):
 
 
 @dataclass(frozen=True)
+class ArchiveStatus:
+    """关着的世界状态面所需的轻量摘要（不含完整状态树与历史分卷）。"""
+
+    world_id: str
+    session_id: str
+    revision: int
+    clock: datetime
+    saved_at: str
+    segments: Tuple[EventSegment, ...]
+    active_count: int
+    archive_bytes: Optional[int]
+    time_events: Optional[Dict] = None
+
+    @classmethod
+    def from_archive(
+        cls, archive: WorldArchive, *, archive_bytes: Optional[int]
+    ) -> "ArchiveStatus":
+        return cls(
+            world_id=archive.world_id,
+            session_id=archive.session_id,
+            revision=archive.revision,
+            clock=archive.clock,
+            saved_at=archive.saved_at,
+            segments=archive.segments,
+            active_count=archive.active_count,
+            archive_bytes=archive_bytes,
+            time_events=archive.state.get("time_events"),
+        )
+
+
+def _sample_file_sha256(handle, size: int) -> str:
+    """O(1) 内容指纹：≤ 320 KiB 全量哈希，大文件按首/25%/50%/75%/尾五段各读 64 KiB。"""
+    digest = hashlib.sha256()
+    digest.update(f"sample-v1:{size}:".encode("ascii"))
+    if size <= _META_SAMPLE_CHUNK * _META_SAMPLE_COUNT:
+        handle.seek(0)
+        remaining = size
+        while remaining > 0:
+            chunk = handle.read(min(_META_SAMPLE_CHUNK, remaining))
+            if not chunk:
+                raise OSError("unexpected EOF while sampling archive")
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if handle.read(1):
+            raise OSError("archive grew while sampling")
+        return digest.hexdigest()
+
+    chunk_size = _META_SAMPLE_CHUNK
+    offsets = (
+        0,
+        (size // 4) - (chunk_size // 2),
+        (size // 2) - (chunk_size // 2),
+        ((size * 3) // 4) - (chunk_size // 2),
+        size - chunk_size,
+    )
+    for offset in offsets:
+        handle.seek(offset)
+        data = handle.read(chunk_size)
+        if len(data) != chunk_size:
+            raise OSError("short read while sampling archive")
+        digest.update(f"@{offset}:".encode("ascii"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def _expected_archive_affixes(
+    *,
+    archive_version: int,
+    world_id: str,
+    session_id: str,
+    revision: int,
+    clock: datetime,
+    saved_at: str,
+    segments: Tuple[EventSegment, ...],
+) -> Tuple[bytes, bytes]:
+    """save() 以 sort_keys=True 写出 world.json 时，首尾必然与信封字段逐字节一致。"""
+    head = json.dumps(
+        {
+            "clock": clock.isoformat(),
+            "revision": revision,
+            "saved_at": saved_at,
+            "segments": [segment.to_dict() for segment in segments],
+            "session_id": session_id,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    prefix = head[:-1] + b', "state": {'
+    suffix = (
+        b'}, "version": '
+        + json.dumps(archive_version, ensure_ascii=False).encode("utf-8")
+        + b', "world_id": '
+        + json.dumps(world_id, ensure_ascii=False).encode("utf-8")
+        + b"}"
+    )
+    return prefix, suffix
+
+
+def _meta_digest(body: Mapping) -> str:
+    canonical = json.dumps(
+        body, ensure_ascii=False, sort_keys=True, allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _encode_status_meta(
+    archive: WorldArchive, *, world_bytes: int, sample_sha256: str
+) -> Dict:
+    body = {
+        "meta_version": _STATUS_META_VERSION,
+        "archive_version": archive.version,
+        "world_id": archive.world_id,
+        "session_id": archive.session_id,
+        "revision": archive.revision,
+        "clock": archive.clock.isoformat(),
+        "saved_at": archive.saved_at,
+        "segments": [segment.to_dict() for segment in archive.segments],
+        "active_count": archive.active_count,
+        "time_events": archive.state.get("time_events"),
+        "world_bytes": world_bytes,
+        "world_sample_sha256": sample_sha256,
+    }
+    return {**body, "meta_sha256": _meta_digest(body)}
+
+
+def _decode_status_meta(
+    blob: bytes, *, expected_world_id: str
+) -> Optional[Tuple[ArchiveStatus, int, int, str]]:
+    """解析并自检元数据文件。任何字段、类型、版本或校验和不对都返回 None。"""
+    try:
+        payload = json.loads(blob.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or set(payload.keys()) != _STATUS_META_FIELDS:
+        return None
+
+    meta_sha256 = payload.get("meta_sha256")
+    if not isinstance(meta_sha256, str) or not _SHA256.fullmatch(meta_sha256):
+        return None
+    body = {key: value for key, value in payload.items() if key != "meta_sha256"}
+    try:
+        if _meta_digest(body) != meta_sha256:
+            return None
+    except (TypeError, ValueError):
+        return None
+
+    meta_version = payload["meta_version"]
+    if isinstance(meta_version, bool) or meta_version != _STATUS_META_VERSION:
+        return None
+    archive_version = payload["archive_version"]
+    if (
+        isinstance(archive_version, bool)
+        or not isinstance(archive_version, int)
+        or archive_version not in READABLE_ARCHIVE_VERSIONS
+        or archive_version < 3
+    ):
+        return None
+
+    try:
+        world_id = validate_world_id(payload["world_id"])
+        if world_id != expected_world_id:
+            return None
+        session_id = payload["session_id"]
+        if not isinstance(session_id, str) or not session_id:
+            return None
+        revision = _require_revision(payload["revision"])
+        clock = _parse_clock(payload["clock"], "存档时钟")
+        saved_at = payload["saved_at"]
+        if not isinstance(saved_at, str):
+            return None
+        segments = _parse_segments(payload["segments"])
+        active_count = _require_count(payload["active_count"], "active_count", minimum=0)
+        world_bytes = _require_count(payload["world_bytes"], "world_bytes", minimum=1)
+        sample_sha256 = payload["world_sample_sha256"]
+        if not isinstance(sample_sha256, str) or not _SHA256.fullmatch(sample_sha256):
+            return None
+        raw_time_events = payload["time_events"]
+        if raw_time_events is not None:
+            TimeEventPolicy.from_dict(raw_time_events)
+            time_events: Optional[Dict] = _plain(
+                raw_time_events, "time_events", owned=True
+            )
+        else:
+            time_events = None
+    except (ArchiveError, TimeEventPolicyError, WorldIdError, TypeError, ValueError):
+        return None
+
+    status = ArchiveStatus(
+        world_id=world_id,
+        session_id=session_id,
+        revision=revision,
+        clock=clock,
+        saved_at=saved_at,
+        segments=segments,
+        active_count=active_count,
+        archive_bytes=world_bytes,
+        time_events=time_events,
+    )
+    return status, archive_version, world_bytes, sample_sha256
+
+
+@dataclass(frozen=True)
 class SaveResult:
     """一次成功保存的结果。
 
@@ -164,6 +401,14 @@ class WorldStore(ABC):
         `history=False` 只读信封与活动段，分卷只核对在不在、大小对不对 ——
         给状态面用；这样的存档恢复不出世界（restore_state 会拒绝）。
         """
+
+    def load_status(self, world_id: str) -> ArchiveStatus:
+        """状态面所需的轻量摘要。默认退回 load(history=False)。"""
+        archive = self.load(world_id, history=False)
+        return ArchiveStatus.from_archive(
+            archive,
+            archive_bytes=self.archive_bytes(world_id),
+        )
 
     @abstractmethod
     def seal(self, archive: WorldArchive) -> WorldArchive:
@@ -211,8 +456,11 @@ class FileWorldStore(WorldStore):
     布局刻意平坦、可读、可以用 `ls` 看懂：
 
         <root>/<world_id>/world.json          最后一次成功保存的完整存档
+        <root>/<world_id>/world.meta.json     状态面用的轻量元数据（派生摘要，对不上退回 world.json）
         <root>/<world_id>/OWNER.lock          所有权（flock + 一条给人看的记录）
         <root>/<world_id>/world.json.*.tmp    写到一半的残留，永远不会被读回来
+        <root>/<world_id>/world.meta.json.*.tmp
+                                              元数据写到一半的残留，同样算 residue
         <root>/<world_id>/history/events-000001.jsonl
                                               已封存的事件分卷（清单在 world.json 里）
 
@@ -220,6 +468,7 @@ class FileWorldStore(WorldStore):
     """
 
     ARCHIVE_NAME = "world.json"
+    META_NAME = "world.meta.json"
     LOCK_NAME = "OWNER.lock"
     TMP_SUFFIX = ".tmp"
     HISTORY_DIR = "history"
@@ -256,12 +505,24 @@ class FileWorldStore(WorldStore):
     def archive_path(self, world_id: str) -> Path:
         return self._world_dir(world_id) / self.ARCHIVE_NAME
 
+    def meta_path(self, world_id: str) -> Path:
+        return self._world_dir(world_id) / self.META_NAME
+
     def _archive_file(self, world_id: str) -> Path:
         path = self.archive_path(world_id)
         if path.is_symlink():
             raise StorageError(
                 f"世界 '{world_id}' 的存档是一个软链（{path}）——"
                 "存档必须是存档根之下的普通文件"
+            )
+        return path
+
+    def _meta_file(self, world_id: str) -> Path:
+        path = self.meta_path(world_id)
+        if path.is_symlink():
+            raise StorageError(
+                f"世界 '{world_id}' 的状态元数据是一个软链（{path}）——"
+                "元数据必须是存档根之下的普通文件"
             )
         return path
 
@@ -347,6 +608,86 @@ class FileWorldStore(WorldStore):
                     f"世界 '{name}' 的分卷 {segment.file} 读不出来: {e}"
                 ) from e
         return archive.attach_history(blobs)
+
+    def load_status(self, world_id: str) -> ArchiveStatus:
+        """状态面快速读：优先核对并读 world.meta.json，不整份解析 world.json。
+
+        元数据缺失、损坏、软链或跟 world.json 对不上时，无条件退回
+        load(world_id, history=False)，保证结果与整份读取完全一致。
+        """
+        name = validate_world_id(world_id)
+        archive_file = self._archive_file(name)
+        status = self._try_load_status_meta(name, archive_file)
+        if status is not None:
+            for segment in status.segments:
+                self._stat_segment(name, segment)
+            return status
+        return super().load_status(name)
+
+    def _try_load_status_meta(
+        self, name: str, archive_file: Path
+    ) -> Optional[ArchiveStatus]:
+        try:
+            archive_handle = open(archive_file, "rb")
+        except FileNotFoundError:
+            raise ArchiveNotFound(f"世界 '{name}' 还没有任何一份完整存档") from None
+        except OSError as e:
+            raise StorageError(f"世界 '{name}' 的存档读不出来: {e}") from e
+        with archive_handle:
+            try:
+                info = os.fstat(archive_handle.fileno())
+            except OSError as e:
+                raise StorageError(f"世界 '{name}' 的存档读不出来: {e}") from e
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            world_bytes = info.st_size
+
+            meta_path = self.meta_path(name)
+            if meta_path.is_symlink():
+                return None
+            try:
+                with open(meta_path, "rb") as meta_handle:
+                    meta_stat = os.fstat(meta_handle.fileno())
+                    if (
+                        not stat.S_ISREG(meta_stat.st_mode)
+                        or meta_stat.st_size <= 0
+                        or meta_stat.st_size > world_bytes + 4096
+                    ):
+                        return None
+                    meta_blob = meta_handle.read()
+            except OSError:
+                return None
+
+            decoded = _decode_status_meta(meta_blob, expected_world_id=name)
+            if decoded is None:
+                return None
+            status, archive_version, expected_world_bytes, expected_sample = decoded
+            if world_bytes != expected_world_bytes:
+                return None
+
+            prefix, suffix = _expected_archive_affixes(
+                archive_version=archive_version,
+                world_id=status.world_id,
+                session_id=status.session_id,
+                revision=status.revision,
+                clock=status.clock,
+                saved_at=status.saved_at,
+                segments=status.segments,
+            )
+            if world_bytes < len(prefix) + len(suffix):
+                return None
+            try:
+                archive_handle.seek(0)
+                if archive_handle.read(len(prefix)) != prefix:
+                    return None
+                archive_handle.seek(world_bytes - len(suffix))
+                if archive_handle.read(len(suffix)) != suffix:
+                    return None
+                if _sample_file_sha256(archive_handle, world_bytes) != expected_sample:
+                    return None
+            except OSError:
+                return None
+            return status
 
     def _stat_segment(self, world_id: str, segment: EventSegment) -> None:
         """便宜的一道：清单上的这一卷在不在、是不是普通文件、大小对不对。"""
@@ -464,14 +805,96 @@ class FileWorldStore(WorldStore):
                 revision=archive.revision,
                 path=str(target),
             ) from e
+        meta_residue = self._write_status_meta(
+            directory, target, archive, bytes_written, sync_dir=supported
+        )
         return SaveResult(
             world_id=archive.world_id,
             path=str(target),
             revision=archive.revision,
             bytes_written=bytes_written,
+            residue=meta_residue,
             directory_synced=supported,
             directory_sync_supported=supported,
         )
+
+    def _write_status_meta(
+        self,
+        directory: Path,
+        archive_file: Path,
+        archive: WorldArchive,
+        bytes_written: int,
+        *,
+        sync_dir: bool,
+    ) -> Tuple[str, ...]:
+        """原子写一份轻量状态元数据（临时文件 → fsync → replace → fsync 目录）。
+
+        走到这里时 world.json 已经落盘且目录已同步；元数据只是派生摘要，
+        写失败绝不否定已经落盘的 world.json（读状态时对不上会自动退回老路）。
+        清理不掉的临时文件仍通过 SaveResult.residue 如实回报。
+        """
+        if archive.version not in READABLE_ARCHIVE_VERSIONS or archive.version < 3:
+            return ()
+        meta_tmp: Optional[str] = None
+        try:
+            meta_target = self._meta_file(archive.world_id)
+            with open(archive_file, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size != bytes_written:
+                    return ()
+                sample_sha256 = _sample_file_sha256(handle, bytes_written)
+            payload = _encode_status_meta(
+                archive,
+                world_bytes=bytes_written,
+                sample_sha256=sample_sha256,
+            )
+            fd, meta_tmp = tempfile.mkstemp(
+                dir=str(directory),
+                prefix=self.META_NAME + ".",
+                suffix=self.TMP_SUFFIX,
+            )
+            try:
+                handle = os.fdopen(fd, "w", encoding="utf-8", newline="")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
+                json.dump(
+                    payload,
+                    handle,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(meta_tmp, meta_target)
+            meta_tmp = None
+        except Exception:
+            return self._discard(meta_tmp) if meta_tmp is not None else ()
+        except BaseException:
+            if meta_tmp is not None:
+                self._discard(meta_tmp)
+            raise
+        if sync_dir:
+            self._sync_dir_best_effort(directory)
+        return ()
+
+    @staticmethod
+    def _sync_dir_best_effort(directory: Path) -> None:
+        try:
+            dir_fd = os.open(str(directory), os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
 
     def seal(self, archive: WorldArchive) -> WorldArchive:
         """把已满的整段写成新分卷（每卷：临时文件 → fsync → 改名），最后同步一次
