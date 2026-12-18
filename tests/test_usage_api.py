@@ -411,6 +411,54 @@ class UsageApiTests(ApiTestCase):
         self.assertTrue(after_both["failure_streak"]["acknowledged"])
         self.assertEqual(after_both["failure_streak"]["consecutive"], 10)
 
+    def test_summary_and_ack_keep_legacy_rows_for_existing_persistent_world(self):
+        """奏 P3 反例：已存在的持久世界撞上旧模拟会话形态时，接口汇总与确认都必须计入。"""
+        ledger = self.plane.usage_ledger
+        now = datetime.now(timezone.utc)
+        observer = self.as_observer()
+        operator = self.as_operator()
+
+        world_id = "20261008_120000_world_012345abcdef"
+        world_dir = self.plane.root / world_id
+        world_dir.mkdir(parents=True, exist_ok=True)
+        (world_dir / self.plane.store.ARCHIVE_NAME).write_text("{}", encoding="utf-8")
+
+        for minutes in range(10, 4, -1):
+            ledger.append(_failed(now - timedelta(minutes=minutes), world_id=world_id))
+
+        summary = observer.get("/api/usage/summary").json()
+        self.assertEqual(summary["failure_streak"]["consecutive"], 6)
+        self.assertTrue(summary["failure_streak"]["alert"])
+
+        ack_resp = operator.post(
+            "/api/usage/failure-streak/ack",
+            json={
+                "path": "generation",
+                "since": summary["failure_streaks"]["generation"]["since"],
+                "consecutive": 6,
+            },
+        )
+        self.assertEqual(ack_resp.status_code, 200, ack_resp.text)
+
+        # 换一个不是已知持久世界的旧模拟会话 ID：正常拿到列表时排除，拿不到列表时保守计入
+        sim_ledger_only = "20261008_120000_sim_abcdef012345"
+        ledger.append(_ok(now - timedelta(minutes=3), world_id=world_id))
+        for minutes in range(2, 0, -1):
+            for sec in range(3):
+                ledger.append(
+                    _failed(
+                        now - timedelta(minutes=minutes, seconds=sec),
+                        world_id=sim_ledger_only,
+                    )
+                )
+        s_listed = observer.get("/api/usage/summary").json()
+        self.assertEqual(s_listed["failure_streak"]["consecutive"], 0)
+
+        with patch.object(self.plane.store, "list_worlds", side_effect=OSError("disk error")):
+            s_unavailable = observer.get("/api/usage/summary").json()
+        self.assertEqual(s_unavailable["failure_streak"]["consecutive"], 6)
+        self.assertTrue(s_unavailable["failure_streak"]["alert"])
+
 
 class UsageSettingsTests(unittest.TestCase):
     def test_defaults(self):

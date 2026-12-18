@@ -885,7 +885,7 @@ class ActiveCardFailureStreakTest(unittest.TestCase):
         sim_session_id = "20261008_120000_nightcord_0123456789ab"
         with tempfile.TemporaryDirectory() as tmp:
             ledger = ul.UsageLedger(Path(tmp), clock=lambda: _at(14))
-            # 显式标记 source="simulate" 与历史无 source 但带 session_id 的模拟会话失败都不染红世界
+            # 显式标记 source="simulate" 与（拿得到持久世界列表且不在其中的）历史无 source 模拟会话失败都不染红世界
             for minute in range(3):
                 ledger.append(
                     _failed(_at(1, minute=minute), world=sim_session_id, card="c-gen", source=ul.SOURCE_SIMULATE)
@@ -894,7 +894,13 @@ class ActiveCardFailureStreakTest(unittest.TestCase):
                 ledger.append(
                     _failed(_at(1, minute=minute), world=sim_session_id, card="c-gen", source=None)
                 )
-            s_sim = ul.summarize(ledger, days=1, generation_card="c-gen", judge_card="c-gen")
+            s_sim = ul.summarize(
+                ledger,
+                days=1,
+                generation_card="c-gen",
+                judge_card="c-gen",
+                known_world_ids=frozenset({"yoake-mae"}),
+            )
             self.assertEqual(s_sim["total"]["failed"], 6)
             self.assertEqual(s_sim["failure_streak"]["consecutive"], 0)
             self.assertFalse(s_sim["failure_streak"]["alert"])
@@ -903,9 +909,77 @@ class ActiveCardFailureStreakTest(unittest.TestCase):
             for minute in range(6):
                 ledger.append(_failed(_at(2, minute=minute), world="yoake-mae", card="c-gen", source=ul.SOURCE_WORLD))
             ledger.append(_record(_at(3), world=sim_session_id, card="c-gen", source=ul.SOURCE_SIMULATE))
-            s_world = ul.summarize(ledger, days=1, generation_card="c-gen", judge_card="c-gen")
+            s_world = ul.summarize(
+                ledger,
+                days=1,
+                generation_card="c-gen",
+                judge_card="c-gen",
+                known_world_ids=frozenset({"yoake-mae"}),
+            )
             self.assertEqual(s_world["failure_streak"]["consecutive"], 6)
             self.assertTrue(s_world["failure_streak"]["alert"])
+
+    def test_legacy_simulate_id_matching_existing_persistent_world_is_not_excluded(self):
+        """奏 P3 反例：合法持久世界 ID 撞上旧模拟会话正则时，若属于已知世界或拿不到列表都不得排除。"""
+        from pns.runtime.persistence import validate_world_id
+
+        world_id = "20261008_120000_world_012345abcdef"
+        self.assertEqual(validate_world_id(world_id), world_id)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ul.UsageLedger(Path(tmp), clock=lambda: _at(14, day=20))
+            # 放前一天以同时验证旧日按天缓存不会串用 known_world_ids
+            for minute in range(6):
+                ledger.append(
+                    _failed(_at(2, minute=minute, day=19), world=world_id, card="c-gen", source=None)
+                )
+
+            # 1) 已知世界列表里没有它：旧行按模拟会话排除
+            s_not_world = ul.summarize(
+                ledger,
+                days=1,
+                generation_card="c-gen",
+                judge_card="c-gen",
+                known_world_ids=frozenset({"yoake-mae"}),
+            )
+            self.assertEqual(s_not_world["failure_streak"]["consecutive"], 0)
+            self.assertFalse(s_not_world["failure_streak"]["alert"])
+
+            # 2) 它本身就是一个存在的持久世界：不得排除，连续失败为 6 且告警
+            s_real_world = ul.summarize(
+                ledger,
+                days=1,
+                generation_card="c-gen",
+                judge_card="c-gen",
+                known_world_ids=frozenset({world_id}),
+            )
+            self.assertEqual(s_real_world["failure_streak"]["consecutive"], 6)
+            self.assertTrue(s_real_world["failure_streak"]["alert"])
+
+            # 3) 拿不到持久世界列表（None）：保守当世界行，宁可多报不漏报
+            s_unknown = ul.summarize(
+                ledger,
+                days=1,
+                generation_card="c-gen",
+                judge_card="c-gen",
+                known_world_ids=None,
+            )
+            self.assertEqual(s_unknown["failure_streak"]["consecutive"], 6)
+            self.assertTrue(s_unknown["failure_streak"]["alert"])
+
+            # 4) 显式 source="simulate" 的行无论有无列表都排除
+            self.assertTrue(
+                ul.is_simulate_record(
+                    _failed(_at(3, day=19), world=world_id, source=ul.SOURCE_SIMULATE),
+                    known_world_ids=frozenset({world_id}),
+                )
+            )
+            self.assertTrue(
+                ul.is_simulate_record(
+                    _failed(_at(3, day=19), world=world_id, source=ul.SOURCE_SIMULATE),
+                    known_world_ids=None,
+                )
+            )
 
     def test_ack_follows_active_line_since_and_consecutive(self):
         with tempfile.TemporaryDirectory() as tmp:

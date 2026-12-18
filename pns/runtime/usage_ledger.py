@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Collection, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 # MiMo 的账单按北京时间；中国不用夏令时，所以一个固定偏移就够，不依赖 tzdata。
 BEIJING = timezone(timedelta(hours=8), "Asia/Shanghai")
@@ -495,20 +495,30 @@ class _DayStreakCache:
     corrupt: int
     in_day_bounds: bool
     max_at: Optional[datetime]
+    ambiguous_ids: frozenset[str]
+    resolved_worlds: Optional[frozenset[str]]
     segments: Mapping[Tuple[str, Optional[str]], _DayStreakSegment]
 
     def segment(self, path: str, card: Optional[str]) -> _DayStreakSegment:
         return self.segments.get((path, card), _EMPTY_SEGMENT)
 
+    def matches_worlds(self, known_world_ids: Optional[frozenset[str]]) -> bool:
+        if not self.ambiguous_ids:
+            return True
+        wanted = None if known_world_ids is None else (self.ambiguous_ids & known_world_ids)
+        return self.resolved_worlds == wanted
+
 
 def _build_day_segments(
     records: Iterable[LedgerRecord],
+    *,
+    known_world_ids: Optional[Collection[str]] = None,
 ) -> Dict[Tuple[str, Optional[str]], _DayStreakSegment]:
     state: Dict[Tuple[str, Optional[str]], List[Any]] = {}
     for record in records:
         if record.path not in SERVING_PATHS:
             continue
-        if is_simulate_record(record):
+        if is_simulate_record(record, known_world_ids=known_world_ids):
             continue
         failure_label = record.failure if record.failure is not None else record.operation
         for key in ((record.path, card_of(record)), (record.path, None)):
@@ -637,8 +647,10 @@ class UsageLedger:
             records.append(record)
         return records, corrupt
 
-    def _day_streak_summary(self, day: date) -> _DayStreakCache:
-        """读并缓存某个旧日文件的连续失败摘要，按文件 (size, mtime_ns, ino) 判失效。"""
+    def _day_streak_summary(
+        self, day: date, *, known_world_ids: Optional[frozenset[str]] = None
+    ) -> _DayStreakCache:
+        """读并缓存某个旧日文件的连续失败摘要，按文件 (size, mtime_ns, ino) 与世界集合判失效。"""
         path = self._file_for(day)
         try:
             st = path.stat()
@@ -646,27 +658,51 @@ class UsageLedger:
             with self._cache_lock:
                 self._day_cache.pop(day, None)
             return _DayStreakCache(
-                sig=None, corrupt=0, in_day_bounds=True, max_at=None, segments={}
+                sig=None,
+                corrupt=0,
+                in_day_bounds=True,
+                max_at=None,
+                ambiguous_ids=frozenset(),
+                resolved_worlds=None,
+                segments={},
             )
         except OSError:
             return _DayStreakCache(
-                sig=None, corrupt=1, in_day_bounds=True, max_at=None, segments={}
+                sig=None,
+                corrupt=1,
+                in_day_bounds=True,
+                max_at=None,
+                ambiguous_ids=frozenset(),
+                resolved_worlds=None,
+                segments={},
             )
         sig = (st.st_size, st.st_mtime_ns, st.st_ino)
         with self._cache_lock:
             cached = self._day_cache.get(day)
-            if cached is not None and cached.sig == sig:
+            if cached is not None and cached.sig == sig and cached.matches_worlds(known_world_ids):
                 return cached
         records, corrupt = self._parse_file(path)
         records.sort(key=_order)
         in_day_bounds = all(r.at.astimezone(BEIJING).date() == day for r in records)
         max_at = records[-1].at if records else None
+        ambiguous_ids = frozenset(
+            r.world_id
+            for r in records
+            if r.path in SERVING_PATHS
+            and r.source is None
+            and _SIMULATE_SESSION_ID_RE.match(r.world_id)
+        )
+        resolved_worlds = (
+            None if known_world_ids is None else (ambiguous_ids & known_world_ids)
+        )
         summary = _DayStreakCache(
             sig=sig,
             corrupt=corrupt,
             in_day_bounds=in_day_bounds,
             max_at=max_at,
-            segments=_build_day_segments(records),
+            ambiguous_ids=ambiguous_ids,
+            resolved_worlds=resolved_worlds,
+            segments=_build_day_segments(records, known_world_ids=known_world_ids),
         )
         with self._cache_lock:
             self._day_cache[day] = summary
@@ -780,15 +816,25 @@ def card_of(record: "LedgerRecord") -> str:
     return record.card if record.card else LEGACY_CARD
 
 
-def is_simulate_record(record: "LedgerRecord") -> bool:
+def is_simulate_record(
+    record: "LedgerRecord",
+    *,
+    known_world_ids: Optional[Collection[str]] = None,
+) -> bool:
     """是否来自研究/模拟会话（不混进持久世界的断供告警）。
 
-    新行看显式的 source 字段；历史没有 source 字段的行按 SessionRuntime 的
-    session_id 形态（YYYYMMDD_HHMMSS_<scene>_<12hex>）识别。
+    新行看显式的 source 字段；历史没有 source 字段的行必须同时满足：
+    1) 调用方拿到了已知持久世界 ID 集合（拿不到时保守当世界行，宁可多报不漏报）；
+    2) world_id 不是一个存在的持久世界；
+    3) world_id 符合 SessionRuntime 的 session_id 形态（YYYYMMDD_HHMMSS_<scene>_<12hex>）。
     """
     if record.source == SOURCE_SIMULATE:
         return True
     if record.source == SOURCE_WORLD:
+        return False
+    if known_world_ids is None:
+        return False
+    if record.world_id in known_world_ids:
         return False
     return bool(_SIMULATE_SESSION_ID_RE.match(record.world_id))
 
@@ -1007,6 +1053,7 @@ def failure_streak(
     card: Optional[str] = None,
     path: Optional[str] = None,
     exclude_simulate: bool = True,
+    known_world_ids: Optional[Collection[str]] = None,
 ) -> Dict[str, Any]:
     """最近一次 operation=ok 之后的连续不成功段。
 
@@ -1024,7 +1071,7 @@ def failure_streak(
                 continue
         elif record.path not in SERVING_PATHS:
             continue
-        if exclude_simulate and is_simulate_record(record):
+        if exclude_simulate and is_simulate_record(record, known_world_ids=known_world_ids):
             continue
         if card is not None and card_of(record) != card:
             continue
@@ -1078,13 +1125,14 @@ def _has_serving_ok(
     path: str,
     card: Optional[str],
     now: datetime,
+    known_world_ids: Optional[Collection[str]] = None,
 ) -> bool:
     for record in records:
         if record.at > now:
             continue
         if record.path != path:
             continue
-        if is_simulate_record(record):
+        if is_simulate_record(record, known_world_ids=known_world_ids):
             continue
         if card is not None and card_of(record) != card:
             continue
@@ -1224,6 +1272,7 @@ def summarize(
     streak_acks: Optional[Mapping[str, FailureStreakAck]] = None,
     generation_card: Optional[str] = None,
     judge_card: Optional[str] = None,
+    known_world_ids: Optional[Collection[str]] = None,
     alert_threshold: int = DEFAULT_FAILURE_ALERT,
     warn_yuan: float = DEFAULT_BALANCE_WARN_YUAN,
     now: Optional[datetime] = None,
@@ -1254,10 +1303,13 @@ def summarize(
         anchors += [view.anchor for view in accounts.values() if view.anchor is not None]
     read_from = min([window_start] + [a.at for a in anchors])
     read_from = datetime.combine(read_from.astimezone(BEIJING).date(), datetime.min.time(), BEIJING)
+    known_worlds_set: Optional[frozenset[str]] = (
+        frozenset(known_world_ids) if known_world_ids is not None else None
+    )
     all_records, corrupt = ledger.read(since=read_from)
     # 时钟跳回、或者有人手写了未来的行：还没发生的调用不算。
     all_records = [r for r in all_records if r.at <= now]
-    window_segments = _build_day_segments(all_records)
+    window_segments = _build_day_segments(all_records, known_world_ids=known_worlds_set)
     line_segments: Dict[str, _DayStreakSegment] = {
         PATH_GENERATION: window_segments.get((PATH_GENERATION, generation_card), _EMPTY_SEGMENT),
         PATH_JUDGE: window_segments.get((PATH_JUDGE, judge_card), _EMPTY_SEGMENT),
@@ -1272,7 +1324,7 @@ def summarize(
         older_days = [d for d in ledger._days() if d < read_from.date()]
         corrupt_before_older = corrupt
         for day in reversed(older_days):
-            day_cache = ledger._day_streak_summary(day)
+            day_cache = ledger._day_streak_summary(day, known_world_ids=known_worlds_set)
             if not day_cache.in_day_bounds or (
                 day_cache.max_at is not None and day_cache.max_at > now
             ):
@@ -1293,7 +1345,13 @@ def summarize(
             need_pairs = [
                 (p, line_cards[p])
                 for p in SERVING_PATHS
-                if not _has_serving_ok(all_records, path=p, card=line_cards[p], now=now)
+                if not _has_serving_ok(
+                    all_records,
+                    path=p,
+                    card=line_cards[p],
+                    now=now,
+                    known_world_ids=known_worlds_set,
+                )
             ]
             for day in reversed(older_days):
                 day_start = datetime.combine(day, datetime.min.time(), BEIJING)
@@ -1303,7 +1361,13 @@ def summarize(
                 need_pairs = [
                     (p, c)
                     for p, c in need_pairs
-                    if not _has_serving_ok(day_records, path=p, card=c, now=now)
+                    if not _has_serving_ok(
+                        day_records,
+                        path=p,
+                        card=c,
+                        now=now,
+                        known_world_ids=known_worlds_set,
+                    )
                 ]
                 if not need_pairs:
                     break
@@ -1356,8 +1420,18 @@ def summarize(
         return decorated
 
     if fallback_full_streak:
-        gen_raw = failure_streak(streak_records, card=generation_card, path=PATH_GENERATION)
-        judge_raw = failure_streak(streak_records, card=judge_card, path=PATH_JUDGE)
+        gen_raw = failure_streak(
+            streak_records,
+            card=generation_card,
+            path=PATH_GENERATION,
+            known_world_ids=known_worlds_set,
+        )
+        judge_raw = failure_streak(
+            streak_records,
+            card=judge_card,
+            path=PATH_JUDGE,
+            known_world_ids=known_worlds_set,
+        )
     else:
         gen_raw = _segment_to_streak(line_segments[PATH_GENERATION])
         judge_raw = _segment_to_streak(line_segments[PATH_JUDGE])

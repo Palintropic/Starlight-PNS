@@ -110,6 +110,16 @@ def _active_cards(plane: WorldControlPlane) -> Tuple[str, str]:
     )
 
 
+def _known_world_ids(plane: WorldControlPlane) -> Optional[frozenset[str]]:
+    """已知持久世界 ID（磁盘存档 + 本进程已打开）；拿不到时返回 None（保守当世界行）。"""
+    try:
+        known = set(plane.store.list_worlds())
+        known.update(plane.service.open_world_ids())
+        return frozenset(known)
+    except Exception:
+        return None
+
+
 class BalanceAnchorRequest(BaseModel):
     # Strict：`"100"`、`true` 都不是余额。数额是账户原币种；`balance_yuan` 是旧
     # 面板的字段名，和 `balance` 只能给一个。
@@ -152,6 +162,7 @@ def usage_summary(
         streak_acks=load_streak_acks(ledger.root),
         generation_card=gen_card,
         judge_card=judge_card,
+        known_world_ids=_known_world_ids(plane),
         alert_threshold=settings.failure_alert,
         warn_yuan=settings.balance_warn_yuan,
     )
@@ -246,6 +257,7 @@ def acknowledge_failure_streak(
         streak_acks=load_streak_acks(ledger.root),
         generation_card=gen_card,
         judge_card=judge_card,
+        known_world_ids=_known_world_ids(plane),
         alert_threshold=settings.failure_alert,
         warn_yuan=settings.balance_warn_yuan,
         now=now,
