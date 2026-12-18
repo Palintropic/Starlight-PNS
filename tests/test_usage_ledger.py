@@ -528,5 +528,85 @@ class BoundedReadTest(unittest.TestCase):
         self.assertTrue(balance["anchor_before_ledger"])
 
 
+class FailureStreakAckTest(unittest.TestCase):
+    """连续失败段确认：原子写小文件、坏文件当未确认、只认同一段且无新增失败。"""
+
+    def test_save_and_load_round_trip_is_atomic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "usage"
+            ack = ul.FailureStreakAck(since=_at(2), consecutive=12, acknowledged_at=_at(5))
+            ul.save_streak_ack(root, ack)
+            self.assertEqual(ul.load_streak_ack(root), ack)
+            self.assertFalse(list(root.glob(".*.tmp")))
+
+    def test_missing_or_corrupt_ack_file_is_treated_as_unacknowledged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertIsNone(ul.load_streak_ack(root))
+            path = root / ul.STREAK_ACK_FILE
+            for bad in (
+                "{broken json",
+                "[]",
+                json.dumps({"since": _at(2).isoformat()}),
+                json.dumps({"since": "2026-10-08T02:00:00", "consecutive": 6}),  # 无时区
+                json.dumps({"since": _at(2).isoformat(), "consecutive": True}),
+                json.dumps({"since": _at(2).isoformat(), "consecutive": 0}),
+                json.dumps({"since": _at(2).isoformat(), "consecutive": -3}),
+                json.dumps({"since": _at(2).isoformat(), "consecutive": "6"}),
+                json.dumps({"since": _at(2).isoformat(), "consecutive": 6, "acknowledged_at": "bad"}),
+            ):
+                with self.subTest(bad=bad):
+                    path.write_text(bad, encoding="utf-8")
+                    self.assertIsNone(ul.load_streak_ack(root))
+
+    def test_validate_streak_ack_rejects_bad_inputs(self):
+        with self.assertRaises(ul.StreakAckError):
+            ul.validate_streak_ack(datetime(2026, 10, 8, 2, 0), 6)  # naive
+        for bad_count in (0, -1, True, 6.0, "6", None):
+            with self.subTest(bad_count=bad_count), self.assertRaises(ul.StreakAckError):
+                ul.validate_streak_ack(_at(2), bad_count)
+
+    def test_summarize_acknowledged_semantics_and_alert_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = ul.UsageLedger(root, clock=lambda: _at(14))
+            for minute in range(6):
+                ledger.append(_failed(_at(2, minute=minute)))
+
+            # 未确认：alert=True, acknowledged=False
+            s0 = ul.summarize(ledger, days=1, streak_ack=ul.load_streak_ack(root))
+            self.assertTrue(s0["failure_streak"]["alert"])
+            self.assertFalse(s0["failure_streak"]["acknowledged"])
+
+            # 确认当前段 (since=02:00, consecutive=6)：alert 保持 True，acknowledged=True
+            ul.save_streak_ack(root, ul.FailureStreakAck(since=_at(2, minute=0), consecutive=6))
+            s1 = ul.summarize(ledger, days=1, streak_ack=ul.load_streak_ack(root))
+            self.assertTrue(s1["failure_streak"]["alert"])
+            self.assertTrue(s1["failure_streak"]["acknowledged"])
+
+            # 同一段出现新失败（consecutive 变成 7 > 6）：重新未确认
+            ledger.append(_failed(_at(2, minute=6)))
+            s2 = ul.summarize(ledger, days=1, streak_ack=ul.load_streak_ack(root))
+            self.assertTrue(s2["failure_streak"]["alert"])
+            self.assertEqual(s2["failure_streak"]["consecutive"], 7)
+            self.assertFalse(s2["failure_streak"]["acknowledged"])
+
+            # 确认到 7 后，再次成功归零：alert=False, acknowledged=False
+            ul.save_streak_ack(root, ul.FailureStreakAck(since=_at(2, minute=0), consecutive=7))
+            ledger.append(_record(_at(3, minute=0)))
+            s3 = ul.summarize(ledger, days=1, streak_ack=ul.load_streak_ack(root))
+            self.assertEqual(s3["failure_streak"]["consecutive"], 0)
+            self.assertFalse(s3["failure_streak"]["alert"])
+            self.assertFalse(s3["failure_streak"]["acknowledged"])
+
+            # 新的一段连续失败（since 变了，即便 consecutive <= 7）：重新未确认
+            for minute in range(6):
+                ledger.append(_failed(_at(4, minute=minute)))
+            s4 = ul.summarize(ledger, days=1, streak_ack=ul.load_streak_ack(root))
+            self.assertEqual(s4["failure_streak"]["consecutive"], 6)
+            self.assertTrue(s4["failure_streak"]["alert"])
+            self.assertFalse(s4["failure_streak"]["acknowledged"])
+
+
 if __name__ == "__main__":
     unittest.main()

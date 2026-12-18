@@ -124,6 +124,13 @@ describe('alertLines', () => {
     expect(alertLines(quiet)).toEqual([]);
   });
 
+  it('suppresses the failure streak alert when acknowledged even though alert stays true', () => {
+    const acked = summary({
+      failure_streak: { ...failing.failure_streak, alert: true, acknowledged: true },
+    });
+    expect(alertLines(acked)).toEqual([]);
+  });
+
   it('warns on a low estimated balance and on ledger write failures', () => {
     const lines = alertLines(
       summary({
@@ -164,6 +171,67 @@ describe('UsageAlert', () => {
       renderAs(OPERATOR, <UsageAlert />);
     });
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('hides the alert when acknowledged on the server', async () => {
+    vi.spyOn(api, 'fetchUsageSummary').mockResolvedValue(
+      summary({
+        failure_streak: { ...failing.failure_streak, alert: true, acknowledged: true },
+      }),
+    );
+    await act(async () => {
+      renderAs(OPERATOR, <UsageAlert />);
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('acknowledges the streak when operator clicks 知道了 and reloads', async () => {
+    const acked = summary({
+      failure_streak: { ...failing.failure_streak, alert: true, acknowledged: true },
+    });
+    const fetchMock = vi
+      .spyOn(api, 'fetchUsageSummary')
+      .mockResolvedValueOnce(failing)
+      .mockResolvedValueOnce(acked);
+    const ackMock = vi.spyOn(api, 'acknowledgeFailureStreak').mockResolvedValue({
+      since: failing.failure_streak.since!,
+      consecutive: failing.failure_streak.consecutive,
+    });
+    await act(async () => {
+      renderAs(OPERATOR, <UsageAlert />);
+    });
+    expect(screen.getByRole('alert').textContent).toContain('说不了话');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '知道了' }));
+    });
+    expect(ackMock).toHaveBeenCalledWith(
+      failing.failure_streak.since,
+      failing.failure_streak.consecutive,
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('hides the 知道了 button from read-only accounts', async () => {
+    vi.spyOn(api, 'fetchUsageSummary').mockResolvedValue(failing);
+    await act(async () => {
+      renderAs(null, <UsageAlert />);
+    });
+    expect(screen.getByRole('alert').textContent).toContain('说不了话');
+    expect(screen.queryByRole('button', { name: '知道了' })).toBeNull();
+  });
+
+  it('keeps the alert visible and shows an error when acknowledging fails', async () => {
+    vi.spyOn(api, 'fetchUsageSummary').mockResolvedValue(failing);
+    vi.spyOn(api, 'acknowledgeFailureStreak').mockRejectedValue(new Error('写入失败'));
+    await act(async () => {
+      renderAs(OPERATOR, <UsageAlert />);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '知道了' }));
+    });
+    expect(screen.getByRole('alert').textContent).toContain('说不了话');
+    expect(screen.getByText('写入失败')).toBeTruthy();
   });
 });
 
@@ -225,6 +293,29 @@ describe('UsagePanel', () => {
     });
     const people = screen.getAllByText(/^(kanade|mafuyu)$/).map((el) => el.textContent);
     expect(people).toEqual(['mafuyu', 'kanade']);
+  });
+
+  it('shows 知道了 beside the failure alert in UsagePanel and acknowledges on click', async () => {
+    const acked = summary({
+      failure_streak: { ...failing.failure_streak, alert: true, acknowledged: true },
+    });
+    vi.spyOn(api, 'fetchUsageSummary').mockResolvedValueOnce(failing).mockResolvedValueOnce(acked);
+    const ackMock = vi.spyOn(api, 'acknowledgeFailureStreak').mockResolvedValue({
+      since: failing.failure_streak.since!,
+      consecutive: failing.failure_streak.consecutive,
+    });
+    await act(async () => {
+      renderAs(OPERATOR, <UsagePanel />);
+    });
+    expect(screen.getByText(/连续失败 248 次/)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '知道了' }));
+    });
+    expect(ackMock).toHaveBeenCalledWith(
+      failing.failure_streak.since,
+      failing.failure_streak.consecutive,
+    );
+    expect(screen.queryByText(/连续失败 248 次/)).toBeNull();
   });
 });
 

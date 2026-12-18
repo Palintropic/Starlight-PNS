@@ -21,7 +21,9 @@
 #      不另存状态。
 import json
 import math
+import os
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -95,6 +97,9 @@ ANCHOR_MAX_YUAN = 1_000_000.0
 ANCHOR_FUTURE_SKEW = timedelta(minutes=5)
 
 ANCHOR_FILE = "balance_anchor.json"
+STREAK_ACK_FILE = "failure_streak_ack.json"
+
+_STREAK_ACK_LOCK = threading.Lock()
 
 # 没有 account 字段的行（CFG-1 之前写的）都是 .env 那把 key 花的，归内建的 `env`
 # 账户（= provider_settings.ENV_ACCOUNT；这里不反向依赖配置模块）。
@@ -645,6 +650,104 @@ def save_anchor(root: Path, anchor: BalanceAnchor) -> None:
     tmp.replace(target)
 
 
+# ── 连续失败确认 ─────────────────────────────────────────────────────────
+
+
+class StreakAckError(ValueError):
+    """连续失败确认请求不合规。消息是给操作者看的固定措辞。"""
+
+
+@dataclass(frozen=True)
+class FailureStreakAck:
+    """操作者确认过的那一段连续失败（起点 + 当时的次数）。"""
+
+    since: datetime
+    consecutive: int
+    acknowledged_at: Optional[datetime] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "since": self.since.astimezone(timezone.utc).isoformat(),
+            "consecutive": self.consecutive,
+        }
+        if self.acknowledged_at is not None:
+            out["acknowledged_at"] = self.acknowledged_at.astimezone(timezone.utc).isoformat()
+        return out
+
+
+def validate_streak_ack(
+    since: Any,
+    consecutive: Any,
+    acknowledged_at: Optional[datetime] = None,
+) -> FailureStreakAck:
+    if not isinstance(since, datetime) or since.tzinfo is None:
+        raise StreakAckError("失败起点时间必须带时区")
+    if type(consecutive) is not int or consecutive < 1:
+        raise StreakAckError("连续失败次数必须是正整数")
+    if acknowledged_at is not None and (
+        not isinstance(acknowledged_at, datetime) or acknowledged_at.tzinfo is None
+    ):
+        raise StreakAckError("确认时间必须带时区")
+    return FailureStreakAck(since=since, consecutive=consecutive, acknowledged_at=acknowledged_at)
+
+
+def load_streak_ack(root: Path) -> Optional[FailureStreakAck]:
+    """读确认文件；不存在或坏了就当没确认过（宁可多亮一次）。"""
+    path = Path(root) / STREAK_ACK_FILE
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        since = _parse_at(raw["since"])
+        consecutive = raw["consecutive"]
+        ack_at_raw = raw.get("acknowledged_at")
+        ack_at = _parse_at(ack_at_raw) if ack_at_raw is not None else None
+        return validate_streak_ack(since, consecutive, ack_at)
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, KeyError):
+        return None
+
+
+def save_streak_ack(root: Path, ack: FailureStreakAck) -> None:
+    """原子写：唯一临时文件写完 fsync 再 replace，读的人只会看到旧的或新的。"""
+    root = Path(root)
+    payload = (json.dumps(ack.to_dict(), sort_keys=True) + "\n").encode("utf-8")
+    with _STREAK_ACK_LOCK:
+        root.mkdir(parents=True, exist_ok=True)
+        target = root / STREAK_ACK_FILE
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(root), prefix=f".{STREAK_ACK_FILE}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, target)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+
+def is_streak_acknowledged(
+    streak: Mapping[str, Any], ack: Optional[FailureStreakAck]
+) -> bool:
+    """当前连续失败段是否已被确认：必须是同一段（since 相同）且没有新增失败。"""
+    if ack is None:
+        return False
+    since_raw = streak.get("since")
+    consecutive = streak.get("consecutive", 0)
+    if not since_raw or type(consecutive) is not int or consecutive <= 0:
+        return False
+    try:
+        streak_since = _parse_at(since_raw)
+    except ValueError:
+        return False
+    return streak_since == ack.since and consecutive <= ack.consecutive
+
+
 # ── 汇总 ─────────────────────────────────────────────────────────────────
 
 
@@ -802,6 +905,7 @@ def summarize(
     anchor: Optional[BalanceAnchor] = None,
     accounts: Optional[Mapping[str, AccountView]] = None,
     switched_at: Optional[datetime] = None,
+    streak_ack: Optional[FailureStreakAck] = None,
     alert_threshold: int = DEFAULT_FAILURE_ALERT,
     warn_yuan: float = DEFAULT_BALANCE_WARN_YUAN,
     now: Optional[datetime] = None,
@@ -862,6 +966,7 @@ def summarize(
     streak = failure_streak(all_records)
     streak["alert"] = streak["consecutive"] >= alert_threshold
     streak["alert_threshold"] = alert_threshold
+    streak["acknowledged"] = is_streak_acknowledged(streak, streak_ack)
     earliest = ledger.earliest() if anchors else None
     balance_rows = all_records
     balances = None
@@ -904,11 +1009,14 @@ __all__ = [
     "BEIJING",
     "BILLING_UNCERTAIN",
     "LEGACY_ACCOUNT",
+    "STREAK_ACK_FILE",
     "AccountView",
     "AnchorError",
     "BalanceAnchor",
+    "FailureStreakAck",
     "LedgerRecord",
     "Prices",
+    "StreakAckError",
     "Usage",
     "UsageLedger",
     "account_balance",
@@ -917,10 +1025,14 @@ __all__ = [
     "classify_failure",
     "estimate_cost",
     "failure_streak",
+    "is_streak_acknowledged",
     "load_anchor",
+    "load_streak_ack",
     "normalize_usage",
     "parse_price_table",
     "save_anchor",
+    "save_streak_ack",
     "summarize",
     "validate_anchor",
+    "validate_streak_ack",
 ]

@@ -2,6 +2,7 @@
 #
 #     GET  /api/usage/summary?days=7
 #     POST /api/usage/balance-anchor
+#     POST /api/usage/failure-streak/ack
 #
 # 汇总是只读的（read 权限）；设余额锚点是写操作，按 authz 的默认规则要
 # operate 权限，和开始 / 停止认知同一道门。
@@ -34,7 +35,11 @@ from pns.runtime.provider_settings import ENV_ACCOUNT, ProviderSettingsError, lo
 from pns.runtime.usage_ledger import (
     DEFAULT_BALANCE_WARN_YUAN,
     DEFAULT_FAILURE_ALERT,
+    StreakAckError,
+    load_streak_ack,
+    save_streak_ack,
     summarize,
+    validate_streak_ack,
 )
 
 from .composition import WorldControlPlane
@@ -103,6 +108,13 @@ class BalanceAnchorRequest(BaseModel):
     at: Optional[datetime] = None
 
 
+class FailureStreakAckRequest(BaseModel):
+    # Strict：`"6"`、`true` 都不是连续失败次数。两个字段要么一起给（确认界面
+    # 当时看到的那一段和次数），要么都不给（确认账本此刻的当前失败段）。
+    since: Optional[datetime] = None
+    consecutive: Optional[StrictInt] = None
+
+
 @router.get("/summary")
 def usage_summary(
     days: int = Query(7, ge=1, le=MAX_SUMMARY_DAYS),
@@ -123,6 +135,7 @@ def usage_summary(
         days=days,
         accounts=views,
         switched_at=read_switch(ledger.root),
+        streak_ack=load_streak_ack(ledger.root),
         alert_threshold=settings.failure_alert,
         warn_yuan=settings.balance_warn_yuan,
     )
@@ -171,3 +184,48 @@ def set_balance_anchor(
         ) from e
     # balance_yuan 给旧面板（它只认这个名字）。
     return {**entry, "balance_yuan": entry["balance"]}
+
+
+@router.post("/failure-streak/ack")
+def acknowledge_failure_streak(
+    payload: Optional[FailureStreakAckRequest] = None,
+    plane: WorldControlPlane = Depends(get_control_plane),
+    settings: UsageSettings = Depends(get_usage_settings),
+) -> Dict[str, Any]:
+    """记下操作者已经看过当前这段连续失败（起点 + 次数）。"""
+    ledger = plane.usage_ledger
+    now = ledger.now()
+    if payload is None or (payload.since is None and payload.consecutive is None):
+        current = summarize(
+            ledger,
+            days=1,
+            alert_threshold=settings.failure_alert,
+            warn_yuan=settings.balance_warn_yuan,
+            now=now,
+        )["failure_streak"]
+        if not current["since"] or current["consecutive"] <= 0:
+            raise HTTPException(
+                409, {"category": "no_active_streak", "message": "当前没有连续失败段，不需要确认"}
+            )
+        since_dt = datetime.fromisoformat(current["since"])
+        consecutive = current["consecutive"]
+    elif payload.since is None or payload.consecutive is None:
+        raise HTTPException(
+            422, {"category": "invalid_streak_ack", "message": "since 和 consecutive 要么一起给，要么都不给"}
+        )
+    else:
+        since_dt = payload.since
+        consecutive = payload.consecutive
+
+    try:
+        ack = validate_streak_ack(since_dt, consecutive, now)
+    except StreakAckError as e:
+        raise HTTPException(422, {"category": "invalid_streak_ack", "message": str(e)}) from e
+
+    try:
+        save_streak_ack(ledger.root, ack)
+    except OSError as e:
+        raise HTTPException(
+            500, {"category": "storage_error", "message": "失败确认写不进用量目录，没有改动"}
+        ) from e
+    return ack.to_dict()

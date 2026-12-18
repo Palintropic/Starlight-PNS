@@ -798,6 +798,14 @@ export interface UsageFailureStreak {
   last_failure: UsageFailure | null;
   alert: boolean;
   alert_threshold: number;
+  /** 当前这段连续失败是否已被操作者确认看过；旧服务端没有这个字段。 */
+  acknowledged?: boolean;
+}
+
+export interface FailureStreakAck {
+  since: string;
+  consecutive: number;
+  acknowledged_at?: string;
 }
 
 export interface UsageBalance {
@@ -866,6 +874,17 @@ export const setBalanceAnchor = (
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ account, balance }),
+  }).then((res) => json(res));
+
+/** 确认已经看过当前这段连续失败：记下起点和当时的次数，出现新失败前不再标红。 */
+export const acknowledgeFailureStreak = (
+  since: string,
+  consecutive: number,
+): Promise<FailureStreakAck> =>
+  fetch('/api/usage/failure-streak/ack', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ since, consecutive }),
   }).then((res) => json(res));
 
 // ── 模型卡片与计费账户（CFG-1） ─────────────────────────────────────────

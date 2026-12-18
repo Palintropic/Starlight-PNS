@@ -6,6 +6,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchUsageSummary, type UsageFailure, type UsageSummary } from './api';
 
 const POLL_MS = 30_000;
+const USAGE_CHANGED_EVENT = 'pns:usage-summary-changed';
+
+/** 通知同页所有用量视图重新拉取汇总（比如点击「知道了」后同步横幅和面板）。 */
+export const notifyUsageSummaryChanged = () => {
+  window.dispatchEvent(new CustomEvent(USAGE_CHANGED_EVENT));
+};
 
 export const FAILURE_TEXT: Record<UsageFailure, string> = {
   payment: '欠费（余额不足）',
@@ -66,27 +72,37 @@ export function useUsageSummary(days = 7) {
   useEffect(() => {
     alive.current = true;
     load();
+    const onChanged = () => load();
+    window.addEventListener(USAGE_CHANGED_EVENT, onChanged);
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') load();
     }, POLL_MS);
     return () => {
       alive.current = false;
+      window.removeEventListener(USAGE_CHANGED_EVENT, onChanged);
       window.clearInterval(timer);
     };
   }, [load]);
   return { summary, error, reload: load };
 }
 
+export interface UsageAlertLine {
+  tone: 'bad' | 'caution';
+  text: string;
+  kind?: 'failure_streak';
+}
+
 /** 横幅里要说的几句话。纯函数，单独可测。 */
-export function alertLines(summary: UsageSummary): { tone: 'bad' | 'caution'; text: string }[] {
-  const lines: { tone: 'bad' | 'caution'; text: string }[] = [];
+export function alertLines(summary: UsageSummary): UsageAlertLine[] {
+  const lines: UsageAlertLine[] = [];
   const streak = summary.failure_streak;
-  if (streak.alert && streak.since) {
+  if (streak.alert && !streak.acknowledged && streak.since) {
     // 后端的枚举是封闭的，但界面不该因为一个没见过的值写出 "undefined"。
     const reason =
       (streak.last_failure && FAILURE_TEXT[streak.last_failure]) || FAILURE_TEXT.unknown;
     lines.push({
       tone: 'bad',
+      kind: 'failure_streak',
       text:
         `模型调用从北京时间 ${beijingMinute(streak.since)} 起连续失败 ${streak.consecutive} 次：${reason}。` +
         '世界里的人现在说不了话。',
