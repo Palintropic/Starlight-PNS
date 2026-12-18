@@ -780,6 +780,14 @@ class FileWorldStore(WorldStore):
                 handle.flush()
                 bytes_written = os.fstat(handle.fileno()).st_size
                 os.fsync(handle.fileno())
+            meta_eligible = self._is_status_meta_eligible(archive)
+            meta_path = directory / self.META_NAME
+            if not meta_eligible or self._existing_meta_conflicts_with_pending(
+                meta_path, tmp_name, archive, bytes_written
+            ):
+                self._invalidate_status_meta_before_replace(
+                    directory, meta_path, archive.world_id
+                )
             os.replace(tmp_name, target)
         except BaseException as e:
             residue = self._discard(tmp_name)
@@ -805,8 +813,17 @@ class FileWorldStore(WorldStore):
                 revision=archive.revision,
                 path=str(target),
             ) from e
-        meta_residue = self._write_status_meta(
-            directory, target, archive, bytes_written, sync_dir=supported
+        meta_residue = (
+            self._write_status_meta(
+                directory,
+                target,
+                archive,
+                bytes_written,
+                sync_dir=supported,
+                validated=True,
+            )
+            if meta_eligible
+            else ()
         )
         return SaveResult(
             world_id=archive.world_id,
@@ -818,6 +835,137 @@ class FileWorldStore(WorldStore):
             directory_sync_supported=supported,
         )
 
+    @staticmethod
+    def _is_status_meta_eligible(archive: WorldArchive) -> bool:
+        """判断这份信封是否有资格发布状态元数据（与老路 from_dict 同标准）。"""
+        if (
+            isinstance(archive.version, bool)
+            or archive.version not in READABLE_ARCHIVE_VERSIONS
+            or archive.version < 3
+            or not isinstance(archive.saved_at, str)
+        ):
+            return False
+        try:
+            archive.validate_envelope()
+        except (ArchiveError, WorldIdError, TypeError, ValueError):
+            return False
+        return True
+
+    def _existing_meta_conflicts_with_pending(
+        self,
+        meta_path: Path,
+        pending_archive_file: str,
+        archive: WorldArchive,
+        bytes_written: int,
+    ) -> bool:
+        """检查磁盘上现存的旧 world.meta.json 是否可能误放行即将落盘的新 world.json。
+
+        只返回 True 时才需要在 replace world.json 之前先删旧 meta：
+        正常递进保存（revision 递增或文件大小/信封首尾变化）读一次轻量 meta 即判定
+        无冲突，不产生额外的 unlink 或目录 fsync。
+        """
+        if meta_path.is_symlink() or meta_path.is_dir():
+            return False
+        try:
+            with open(meta_path, "rb") as meta_handle:
+                meta_stat = os.fstat(meta_handle.fileno())
+                if (
+                    not stat.S_ISREG(meta_stat.st_mode)
+                    or meta_stat.st_size <= 0
+                    or meta_stat.st_size > bytes_written + 4096
+                ):
+                    return False
+                meta_blob = meta_handle.read()
+        except (FileNotFoundError, IsADirectoryError):
+            return False
+        except OSError:
+            # 读不出来就无法证实它不会与即将替换的 world.json 冲突，按冲突处理。
+            return True
+
+        decoded = _decode_status_meta(meta_blob, expected_world_id=archive.world_id)
+        if decoded is None:
+            return False
+        old_status, old_archive_version, old_world_bytes, old_sample_sha256 = decoded
+        if (
+            old_world_bytes != bytes_written
+            or old_archive_version != archive.version
+            or old_status.world_id != archive.world_id
+            or old_status.session_id != archive.session_id
+            or old_status.revision != archive.revision
+            or old_status.clock != archive.clock
+            or old_status.saved_at != archive.saved_at
+            or old_status.segments != archive.segments
+        ):
+            return False
+
+        # 罕见分支：旧 meta 与即将替换的 world.json 字节数和信封首尾完全一致。
+        # 再核对抽样指纹与状态摘要，只有「旧 meta 既能通过抽样校验又与新状态不一致」
+        # 时才必须先失效旧 meta。
+        with open(pending_archive_file, "rb") as pending_handle:
+            new_sample_sha256 = _sample_file_sha256(pending_handle, bytes_written)
+        if new_sample_sha256 != old_sample_sha256:
+            return False
+
+        try:
+            old_payload = json.loads(meta_blob.decode("utf-8"))
+            new_payload = _encode_status_meta(
+                archive,
+                world_bytes=bytes_written,
+                sample_sha256=new_sample_sha256,
+            )
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            TypeError,
+            ValueError,
+            ArchiveError,
+        ):
+            return True
+        return old_payload.get("meta_sha256") != new_payload.get("meta_sha256")
+
+    @classmethod
+    def _invalidate_status_meta_before_replace(
+        cls, directory: Path, meta_path: Path, world_id: str
+    ) -> None:
+        """在替换主存档前强失效旧元数据；失效失败时保留旧主存档并抛错。"""
+        if meta_path.is_symlink() or meta_path.is_dir():
+            return
+        try:
+            os.unlink(meta_path)
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            raise StorageError(
+                f"世界 '{world_id}' 的旧状态元数据无法失效（{meta_path}）: {e}"
+            ) from e
+        cls._sync_dir_before_replace(directory, world_id)
+
+    @classmethod
+    def _sync_dir_before_replace(cls, directory: Path, world_id: str) -> None:
+        """在替换主存档前同步已删除旧元数据的目录项；平台不支持时跳过，真失败抛错。"""
+        try:
+            dir_fd = os.open(str(directory), os.O_RDONLY)
+        except OSError as e:
+            if cls._is_unsupported(e):
+                return
+            raise StorageError(
+                f"世界 '{world_id}' 删除旧状态元数据后打不开存档目录: {e}"
+            ) from e
+        try:
+            os.fsync(dir_fd)
+        except OSError as e:
+            if not cls._is_unsupported(e):
+                raise StorageError(
+                    f"世界 '{world_id}' 删除旧状态元数据后目录同步失败: {e}"
+                ) from e
+        finally:
+            try:
+                os.close(dir_fd)
+            except OSError as e:
+                raise StorageError(
+                    f"世界 '{world_id}' 删除旧状态元数据后关闭存档目录失败: {e}"
+                ) from e
+
     def _write_status_meta(
         self,
         directory: Path,
@@ -826,6 +974,7 @@ class FileWorldStore(WorldStore):
         bytes_written: int,
         *,
         sync_dir: bool,
+        validated: bool = False,
     ) -> Tuple[str, ...]:
         """原子写一份轻量状态元数据（临时文件 → fsync → replace → fsync 目录）。
 
@@ -836,17 +985,7 @@ class FileWorldStore(WorldStore):
         meta_tmp: Optional[str] = None
         try:
             meta_target = self._meta_file(archive.world_id)
-            if (
-                isinstance(archive.version, bool)
-                or archive.version not in READABLE_ARCHIVE_VERSIONS
-                or archive.version < 3
-                or not isinstance(archive.saved_at, str)
-            ):
-                self._invalidate_status_meta(directory, meta_target, sync_dir=sync_dir)
-                return ()
-            try:
-                archive.validate_envelope()
-            except (ArchiveError, WorldIdError, TypeError, ValueError):
+            if not validated and not self._is_status_meta_eligible(archive):
                 self._invalidate_status_meta(directory, meta_target, sync_dir=sync_dir)
                 return ()
             with open(archive_file, "rb") as handle:

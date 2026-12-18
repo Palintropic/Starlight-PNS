@@ -13,6 +13,7 @@
 # 运行: python -m unittest discover -s tests -p test_closed_world_status_meta.py -v
 import builtins
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -26,7 +27,7 @@ from pns.runtime.persistence import archive as archive_mod
 from pns.runtime.persistence import store as store_mod
 from pns.runtime.persistence.archive import ArchiveError, WorldArchive
 from pns.runtime.persistence.lifecycle import WorldLifecycleService
-from pns.runtime.persistence.store import FileWorldStore
+from pns.runtime.persistence.store import FileWorldStore, StorageError
 from test_archive_segments import SegmentTestCase
 from test_world_lifecycle import _adapters
 
@@ -732,6 +733,188 @@ class ClosedWorldStatusMetaTests(SegmentTestCase):
                 with self.assertRaises(ArchiveError) as fast_err:
                     self.store.load_status("nightcord")
                 self.assertEqual(str(fast_err.exception), str(slow_err.exception))
+
+    def test_inconsistent_archive_with_meta_unlink_failure_preserves_equivalence(self):
+        # 奏第二轮 P2 反例：~700 KB 有效档，保持 revision / saved_at / 长度不变，
+        # 在抽样间隙篡改 state["session_id"] 并注入删除旧 meta 失败。
+        world = self.created("largegap")
+        # 260 KiB 在 metadata（session_id 之前）、440 KiB 在 world_state.metadata（之后），
+        # 使 state["session_id"] 落入第 2/3 抽样窗口之间的未抽样间隙。
+        world.state.metadata["bulk_padding"] = "P" * (260 * 1024)
+        world.state.world_state.metadata["bulk_padding"] = "Q" * (440 * 1024)
+        world.checkpoint()
+        large_state = world.state
+        world.close()
+
+        meta_file = self.meta_path("largegap")
+        archive_file = self.archive_path("largegap")
+        self.assertTrue(meta_file.is_file())
+        baseline_bytes = archive_file.read_bytes()
+        self.assertGreater(len(baseline_bytes), 680 * 1024)
+
+        baseline = self.store.load("largegap", history=False)
+        orig_sid = baseline.session_id
+        alt_sid = orig_sid[:-1] + ("0" if orig_sid[-1] != "0" else "1")
+        same_rev = WorldArchive.capture(
+            "largegap",
+            large_state,
+            revision=baseline.revision,
+            saved_at=baseline.saved_at,
+        )
+        same_rev.state["session_id"] = alt_sid
+
+        # 确认这次篡改确实落在抽样间隙：字节长度与抽样指纹与基线完全相同。
+        mutated_bytes = json.dumps(
+            same_rev._envelope(same_rev.state),
+            ensure_ascii=False,
+            sort_keys=True,
+            allow_nan=False,
+        ).encode("utf-8")
+        self.assertEqual(len(mutated_bytes), len(baseline_bytes))
+        self.assertNotEqual(mutated_bytes, baseline_bytes)
+        self.assertEqual(
+            store_mod._sample_file_sha256(io.BytesIO(mutated_bytes), len(mutated_bytes)),
+            store_mod._sample_file_sha256(io.BytesIO(baseline_bytes), len(baseline_bytes)),
+        )
+
+        real_unlink = os.unlink
+
+        def fail_meta_unlink(path, *args, **kwargs):
+            if Path(path) == meta_file:
+                raise PermissionError("injected permission denied on meta unlink")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(store_mod.os, "unlink", side_effect=fail_meta_unlink):
+            with self.assertRaises(StorageError) as save_err:
+                self.store.save(same_rev)
+
+        self.assertEqual(save_err.exception.residue, ())
+        self.assertEqual(self.store.residue("largegap"), ())
+        # 旧主存档必须保留，快慢路径都读回原有效存档的 orig_sid，等价不分裂。
+        self.assertEqual(archive_file.read_bytes(), baseline_bytes)
+        self.assertTrue(meta_file.is_file())
+        slow = self.store.load("largegap", history=False)
+        with patch.object(
+            FileWorldStore,
+            "load",
+            side_effect=AssertionError("fast path should remain valid for untouched archive"),
+        ):
+            fast = self.store.load_status("largegap")
+        self.assertEqual(slow.session_id, orig_sid)
+        self.assertEqual(fast.session_id, slow.session_id)
+        self.assertEqual(fast.revision, slow.revision)
+        report = self.service.status("largegap")
+        self.assertIsNone(report["error"])
+        self.assertEqual(report["session_id"], orig_sid)
+
+        # (b) 删除旧 meta 允许成功时，unlink 必须先于 replace world.json 完成，
+        #     不存在「旧 meta + 不一致新 world.json」同盘窗口；之后快慢路径抛相同 ArchiveError。
+        order = []
+        real_replace = os.replace
+
+        def spy_unlink(path, *args, **kwargs):
+            if Path(path) == meta_file:
+                order.append("unlink_meta")
+            return real_unlink(path, *args, **kwargs)
+
+        def spy_replace(src, dst):
+            if Path(dst) == archive_file:
+                order.append("replace_world")
+            return real_replace(src, dst)
+
+        with patch.object(store_mod.os, "unlink", side_effect=spy_unlink), patch.object(
+            store_mod.os, "replace", side_effect=spy_replace
+        ):
+            self.store.save(same_rev)
+
+        self.assertEqual(order, ["unlink_meta", "replace_world"])
+        self.assertFalse(meta_file.exists())
+        with self.assertRaises(ArchiveError) as slow_err:
+            self.store.load("largegap", history=False)
+        with self.assertRaises(ArchiveError) as fast_err:
+            self.store.load_status("largegap")
+        self.assertEqual(str(fast_err.exception), str(slow_err.exception))
+
+    def test_same_header_unsampled_status_change_invalidates_meta_before_replace(self):
+        # 即使新 archive 自身完全合法，只要同 revision / 同 saved_at / 同字节数且
+        # 状态摘要字段（time_events）改动落在抽样间隙，也必须在 replace 前先失效旧 meta。
+        world = self.created("gapvalid")
+        world.runtime.set_quiet_time_events(False)
+        world.state.metadata["bulk_padding"] = "P" * (260 * 1024)
+        world.state.world_state.metadata["bulk_padding"] = "Q" * (440 * 1024)
+        world.checkpoint()
+        base_state = world.state
+        world.close()
+
+        meta_file = self.meta_path("gapvalid")
+        archive_file = self.archive_path("gapvalid")
+        baseline_bytes = archive_file.read_bytes()
+        baseline = self.store.load("gapvalid", history=False)
+        orig_wall = baseline.state["time_events"]["records"][0]["at_wall"]
+        alt_wall = orig_wall[:-1] + ("0" if orig_wall[-1] != "0" else "1")
+
+        updated = WorldArchive.capture(
+            "gapvalid",
+            base_state,
+            revision=baseline.revision,
+            saved_at=baseline.saved_at,
+        )
+        updated.state["time_events"]["records"][0]["at_wall"] = alt_wall
+        updated_bytes = json.dumps(
+            updated._envelope(updated.state),
+            ensure_ascii=False,
+            sort_keys=True,
+            allow_nan=False,
+        ).encode("utf-8")
+        self.assertEqual(len(updated_bytes), len(baseline_bytes))
+        self.assertNotEqual(updated_bytes, baseline_bytes)
+        self.assertEqual(
+            store_mod._sample_file_sha256(io.BytesIO(updated_bytes), len(updated_bytes)),
+            store_mod._sample_file_sha256(io.BytesIO(baseline_bytes), len(baseline_bytes)),
+        )
+
+        # (a) 删旧 meta 失败：拒绝替换主存档，保留旧 world.json，快慢路径同为 orig_wall。
+        real_unlink = os.unlink
+
+        def fail_meta_unlink(path, *args, **kwargs):
+            if Path(path) == meta_file:
+                raise PermissionError("injected permission denied on meta unlink")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(store_mod.os, "unlink", side_effect=fail_meta_unlink):
+            with self.assertRaises(StorageError):
+                self.store.save(updated)
+
+        self.assertEqual(archive_file.read_bytes(), baseline_bytes)
+        self.assertEqual(
+            self.store.load_status("gapvalid").time_events["records"][0]["at_wall"],
+            orig_wall,
+        )
+        self.assertEqual(
+            self.store.load("gapvalid", history=False).state["time_events"]["records"][0]["at_wall"],
+            orig_wall,
+        )
+
+        # (b) 删旧 meta 成功但后续写新 meta 失败：主存档已耐久，save() 仍成功，
+        #     旧 meta 已先失效，load_status() 退回老路返回 alt_wall。
+        real_replace = os.replace
+
+        def fail_meta_replace(src, dst):
+            if Path(dst) == meta_file:
+                raise OSError("disk full on meta replace")
+            return real_replace(src, dst)
+
+        with patch.object(store_mod.os, "replace", side_effect=fail_meta_replace):
+            result = self.store.save(updated)
+
+        self.assertEqual(result.revision, baseline.revision)
+        self.assertEqual(result.residue, ())
+        self.assertFalse(meta_file.exists())
+        calls, patched = self._assert_fallback_used()
+        with patched:
+            status = self.store.load_status("gapvalid")
+        self.assertEqual(calls, [("gapvalid", False)])
+        self.assertEqual(status.time_events["records"][0]["at_wall"], alt_wall)
 
     # ── 5. 回滚兼容 ─────────────────────────────────────────────────────
     def test_world_json_format_is_unchanged_for_old_image_rollback(self):
