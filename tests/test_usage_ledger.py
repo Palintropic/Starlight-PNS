@@ -11,12 +11,14 @@
 #
 # 运行: python -m unittest discover -s tests -p test_usage_ledger.py
 import json
+import random
 import tempfile
 import threading
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import anthropic
 import httpx
@@ -934,6 +936,174 @@ class ActiveCardFailureStreakTest(unittest.TestCase):
             self.assertEqual(s2["failure_streak"]["since"], _at(3, minute=0).isoformat())
             self.assertEqual(s2["failure_streak"]["consecutive"], 7)
             self.assertFalse(s2["failure_streak"]["acknowledged"])
+
+
+class BackfillDayCacheTest(unittest.TestCase):
+    """P2-3：单日直开文件 + 旧日按天缓存，二次轮询不重扫历史且与全量结果逐字段一致。"""
+
+    def test_single_day_read_opens_day_file_directly_without_globbing_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = ul.UsageLedger(root, clock=lambda: _at(14, day=20))
+            for day in range(10, 21):
+                ledger.append(_record(_at(2, day=day), card="c-gen"))
+            target_day = date(2026, 10, 15)
+            missing_day = date(2026, 10, 1)
+            day_start = datetime.combine(target_day, datetime.min.time(), ul.BEIJING)
+            missing_start = datetime.combine(missing_day, datetime.min.time(), ul.BEIJING)
+
+            glob_calls = 0
+            real_glob = Path.glob
+
+            def counting_glob(path_self, pattern):
+                nonlocal glob_calls
+                glob_calls += 1
+                return real_glob(path_self, pattern)
+
+            with patch.object(Path, "glob", counting_glob):
+                rows, corrupt = ledger.read(since=day_start, until_day=target_day)
+                empty_rows, empty_corrupt = ledger.read(since=missing_start, until_day=missing_day)
+
+            self.assertEqual(glob_calls, 0)
+            self.assertEqual(corrupt, 0)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].at, _at(2, day=15))
+            self.assertEqual((empty_rows, empty_corrupt), ([], 0))
+
+    def test_second_summarize_does_not_reparse_older_day_files_when_line_never_called(self):
+        """奏 P2-3 反例：366 天账本、生成线今天成功、判分卡从未调用，二次汇总不再重读旧日文件。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            today_dt = datetime(2026, 10, 20, 6, 0, tzinfo=timezone.utc)  # 北京 2026-10-20 14:00
+            today = today_dt.astimezone(ul.BEIJING).date()
+            ledger = ul.UsageLedger(root, clock=lambda: today_dt)
+
+            # 写入 366 天账本：前 365 天只有其他卡片记录，今天生成线成功，判分卡 c-judge 从未调用
+            for offset in range(365, 0, -1):
+                d = today - timedelta(days=offset)
+                ts = datetime.combine(d, datetime.min.time(), ul.BEIJING) + timedelta(hours=10)
+                rec = _record(ts.astimezone(timezone.utc), path=ul.PATH_GENERATION, card="c-gen")
+                (root / f"{d.isoformat()}.jsonl").write_text(
+                    json.dumps(rec.to_dict(), ensure_ascii=False, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+            ledger.append(_record(today_dt - timedelta(minutes=5), path=ul.PATH_GENERATION, card="c-gen"))
+
+            opened_old_files: list[str] = []
+            today_name = f"{today.isoformat()}.jsonl"
+            real_read_text = Path.read_text
+
+            def tracking_read_text(path_self, *args, **kwargs):
+                if path_self.parent == root and path_self.suffix == ".jsonl" and path_self.name != today_name:
+                    opened_old_files.append(path_self.name)
+                return real_read_text(path_self, *args, **kwargs)
+
+            with patch.object(Path, "read_text", tracking_read_text):
+                first = ul.summarize(
+                    ledger, days=1, generation_card="c-gen", judge_card="c-judge"
+                )
+                first_reads = len(opened_old_files)
+                opened_old_files.clear()
+
+                second = ul.summarize(
+                    ledger, days=1, generation_card="c-gen", judge_card="c-judge"
+                )
+                second_reads = len(opened_old_files)
+
+            self.assertEqual(first_reads, 365)
+            self.assertEqual(second_reads, 0)
+            self.assertEqual(first["failure_streaks"], second["failure_streaks"])
+            self.assertEqual(first["failure_streak"], second["failure_streak"])
+
+            # 如果某个旧日文件真的被追加了新失败，缓存必须按 size+mtime 失效并立即生效
+            yesterday = today - timedelta(days=1)
+            y_ts = datetime.combine(yesterday, datetime.min.time(), ul.BEIJING) + timedelta(hours=18)
+            for i in range(6):
+                ledger.append(
+                    _failed(
+                        (y_ts + timedelta(minutes=i)).astimezone(timezone.utc),
+                        path=ul.PATH_JUDGE,
+                        card="c-judge",
+                    )
+                )
+            opened_old_files.clear()
+            with patch.object(Path, "read_text", tracking_read_text):
+                third = ul.summarize(
+                    ledger, days=1, generation_card="c-gen", judge_card="c-judge"
+                )
+            self.assertEqual(opened_old_files, [f"{yesterday.isoformat()}.jsonl"])
+            self.assertEqual(third["failure_streaks"]["judge"]["consecutive"], 6)
+            self.assertTrue(third["failure_streaks"]["judge"]["alert"])
+
+    def test_cached_backfill_matches_full_ledger_failure_streak_across_randomized_scenarios(self):
+        """等价性测试：多天随机账本（含平局、多卡、多路径、坏行、模拟行），缓存路径与全量读逐字段一致。"""
+        rng = random.Random(20261218)
+        failures = (ul.FAILURE_PAYMENT, ul.FAILURE_NETWORK, ul.FAILURE_SERVER, ul.FAILURE_AUTH)
+        cards = (None, "env", "card-a", "card-b")
+        paths = (ul.PATH_GENERATION, ul.PATH_JUDGE, ul.PATH_WARM)
+
+        for seed in range(25):
+            with self.subTest(seed=seed), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                now = _at(14, day=20)
+                ledger = ul.UsageLedger(root, clock=lambda: now)
+
+                for day in range(8, 21):
+                    count = rng.randint(0, 8)
+                    for _ in range(count):
+                        hour = rng.randint(0, 12 if day == 20 else 23)
+                        minute = rng.choice((0, 5, 5, 10, 15))  # 刻意制造同秒平局
+                        ts = _at(hour, minute=minute, day=day)
+                        p = rng.choice(paths)
+                        c = rng.choice(cards)
+                        src = rng.choice((ul.SOURCE_WORLD, ul.SOURCE_WORLD, ul.SOURCE_SIMULATE))
+                        op = rng.choice((
+                            ul.OPERATION_OK,
+                            ul.OPERATION_FAILED,
+                            ul.OPERATION_FAILED,
+                            ul.OPERATION_UNUSABLE,
+                            ul.OPERATION_TRUNCATED,
+                        ))
+                        if op == ul.OPERATION_OK:
+                            rec = _record(ts, path=p, card=c, source=src)
+                        elif op == ul.OPERATION_FAILED:
+                            rec = _failed(ts, failure=rng.choice(failures), path=p, card=c, source=src)
+                        else:
+                            rec = _record(ts, path=p, card=c, operation=op, source=src)
+                        ledger.append(rec)
+                    if rng.random() < 0.25:
+                        with open(root / f"2026-10-{day:02d}.jsonl", "a", encoding="utf-8") as fh:
+                            fh.write("{corrupt\n")
+
+                full_records, _ = ledger.read()
+                full_records = [r for r in full_records if r.at <= now]
+
+                for gen_card, judge_card in (
+                    ("card-a", "card-b"),
+                    ("env", "card-unused"),
+                    (None, None),
+                ):
+                    days = rng.choice((1, 3, 7))
+                    expected_gen = ul.failure_streak(
+                        full_records, card=gen_card, path=ul.PATH_GENERATION
+                    )
+                    expected_judge = ul.failure_streak(
+                        full_records, card=judge_card, path=ul.PATH_JUDGE
+                    )
+                    cold = ul.summarize(
+                        ledger, days=days, generation_card=gen_card, judge_card=judge_card
+                    )
+                    warm = ul.summarize(
+                        ledger, days=days, generation_card=gen_card, judge_card=judge_card
+                    )
+                    self.assertEqual(cold["failure_streaks"], warm["failure_streaks"])
+                    self.assertEqual(cold["failure_streak"], warm["failure_streak"])
+                    self.assertEqual(cold["corrupt_lines"], warm["corrupt_lines"])
+                    for key in ("consecutive", "since", "last_failure"):
+                        self.assertEqual(cold["failure_streaks"]["generation"][key], expected_gen[key])
+                        self.assertEqual(cold["failure_streaks"]["judge"][key], expected_judge[key])
+                        self.assertEqual(warm["failure_streaks"]["generation"][key], expected_gen[key])
+                        self.assertEqual(warm["failure_streaks"]["judge"][key], expected_judge[key])
 
 
 if __name__ == "__main__":

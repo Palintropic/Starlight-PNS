@@ -476,6 +476,97 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+@dataclass(frozen=True)
+class _DayStreakSegment:
+    """某一天某条 (path, card) 线上的连续失败摘要：有没有 ok，以及最后一次 ok 之后的非 ok 段。"""
+
+    has_ok: bool = False
+    tail_count: int = 0
+    first_at: Optional[datetime] = None
+    last_failure: Optional[str] = None
+
+
+_EMPTY_SEGMENT = _DayStreakSegment()
+
+
+@dataclass(frozen=True)
+class _DayStreakCache:
+    sig: Optional[Tuple[int, int, int]]
+    corrupt: int
+    in_day_bounds: bool
+    max_at: Optional[datetime]
+    segments: Mapping[Tuple[str, Optional[str]], _DayStreakSegment]
+
+    def segment(self, path: str, card: Optional[str]) -> _DayStreakSegment:
+        return self.segments.get((path, card), _EMPTY_SEGMENT)
+
+
+def _build_day_segments(
+    records: Iterable[LedgerRecord],
+) -> Dict[Tuple[str, Optional[str]], _DayStreakSegment]:
+    state: Dict[Tuple[str, Optional[str]], List[Any]] = {}
+    for record in records:
+        if record.path not in SERVING_PATHS:
+            continue
+        if is_simulate_record(record):
+            continue
+        failure_label = record.failure if record.failure is not None else record.operation
+        for key in ((record.path, card_of(record)), (record.path, None)):
+            entry = state.get(key)
+            if entry is None:
+                entry = [False, 0, None, None]
+                state[key] = entry
+            if record.operation == OPERATION_OK:
+                entry[0] = True
+                entry[1] = 0
+                entry[2] = None
+                entry[3] = None
+            else:
+                if entry[1] == 0:
+                    entry[2] = record.at
+                entry[1] += 1
+                entry[3] = failure_label
+    return {
+        key: _DayStreakSegment(
+            has_ok=entry[0],
+            tail_count=entry[1],
+            first_at=entry[2],
+            last_failure=entry[3],
+        )
+        for key, entry in state.items()
+    }
+
+
+def _prepend_segment(
+    older: _DayStreakSegment, newer: _DayStreakSegment
+) -> _DayStreakSegment:
+    if newer.has_ok:
+        return newer
+    if older.tail_count == 0:
+        return _DayStreakSegment(
+            has_ok=older.has_ok,
+            tail_count=newer.tail_count,
+            first_at=newer.first_at,
+            last_failure=newer.last_failure,
+        )
+    return _DayStreakSegment(
+        has_ok=older.has_ok,
+        tail_count=older.tail_count + newer.tail_count,
+        first_at=older.first_at,
+        last_failure=newer.last_failure if newer.tail_count > 0 else older.last_failure,
+    )
+
+
+def _segment_to_streak(seg: _DayStreakSegment) -> Dict[str, Any]:
+    if seg.tail_count <= 0 or seg.first_at is None:
+        return {"consecutive": 0, "since": None, "last_failure": None}
+    return {
+        "consecutive": seg.tail_count,
+        "since": seg.first_at.astimezone(timezone.utc).isoformat(),
+        "last_failure": seg.last_failure,
+    }
+
+
 class UsageLedger:
     """按北京日期分文件的追加式 JSONL 账本。
 
@@ -487,6 +578,8 @@ class UsageLedger:
         self._root = Path(root)
         self._clock = clock
         self._lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._day_cache: Dict[date, _DayStreakCache] = {}
         self._write_failures = 0
 
     @property
@@ -512,22 +605,91 @@ class UsageLedger:
                 self._root.mkdir(parents=True, exist_ok=True)
                 with open(self._file_for(day), "a", encoding="utf-8") as fh:
                     fh.write(line)
-                return True
             except Exception:
                 self._write_failures += 1
                 print(LEDGER_WRITE_FAILED, file=sys.stderr)
                 return False
+        with self._cache_lock:
+            self._day_cache.pop(day, None)
+        return True
+
+    def _parse_file(
+        self, path: Path, *, since: Optional[datetime] = None
+    ) -> Tuple[List[LedgerRecord], int]:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return [], 0
+        except (OSError, UnicodeDecodeError):
+            return [], 1
+        records: List[LedgerRecord] = []
+        corrupt = 0
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                record = _record_from_dict(json.loads(line))
+            except (ValueError, TypeError, KeyError):
+                corrupt += 1
+                continue
+            if since is not None and record.at < since:
+                continue
+            records.append(record)
+        return records, corrupt
+
+    def _day_streak_summary(self, day: date) -> _DayStreakCache:
+        """读并缓存某个旧日文件的连续失败摘要，按文件 (size, mtime_ns, ino) 判失效。"""
+        path = self._file_for(day)
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            with self._cache_lock:
+                self._day_cache.pop(day, None)
+            return _DayStreakCache(
+                sig=None, corrupt=0, in_day_bounds=True, max_at=None, segments={}
+            )
+        except OSError:
+            return _DayStreakCache(
+                sig=None, corrupt=1, in_day_bounds=True, max_at=None, segments={}
+            )
+        sig = (st.st_size, st.st_mtime_ns, st.st_ino)
+        with self._cache_lock:
+            cached = self._day_cache.get(day)
+            if cached is not None and cached.sig == sig:
+                return cached
+        records, corrupt = self._parse_file(path)
+        records.sort(key=_order)
+        in_day_bounds = all(r.at.astimezone(BEIJING).date() == day for r in records)
+        max_at = records[-1].at if records else None
+        summary = _DayStreakCache(
+            sig=sig,
+            corrupt=corrupt,
+            in_day_bounds=in_day_bounds,
+            max_at=max_at,
+            segments=_build_day_segments(records),
+        )
+        with self._cache_lock:
+            self._day_cache[day] = summary
+        return summary
 
     def read(
         self, since: Optional[datetime] = None, *, until_day: Optional[date] = None
     ) -> Tuple[List[LedgerRecord], int]:
         """读出 `since`（含）之后的所有记录，按 `at` 排序；返回 (记录, 损坏行数)。
 
-        只打开日期不早于 `since` 那天（北京日期）、且不晚于 `until_day` 的文件。
+        只打开日期不早于 `since` 那天（北京日期）、且不晚于 `until_day` 的文件；
+        单日读取直接打开对应日期文件，不枚举整个目录。
         """
         if not self._root.is_dir():
             return [], 0
         first_day = since.astimezone(BEIJING).date() if since is not None else None
+        if first_day is not None and until_day is not None:
+            if first_day > until_day:
+                return [], 0
+            if first_day == until_day:
+                records, corrupt = self._parse_file(self._file_for(first_day), since=since)
+                records.sort(key=_order)
+                return records, corrupt
         records: List[LedgerRecord] = []
         corrupt = 0
         for path in sorted(self._root.glob("*.jsonl")):
@@ -539,22 +701,9 @@ class UsageLedger:
                 continue
             if until_day is not None and day > until_day:
                 continue
-            try:
-                lines = path.read_text(encoding="utf-8").splitlines()
-            except (OSError, UnicodeDecodeError):
-                corrupt += 1
-                continue
-            for line in lines:
-                if not line.strip():
-                    continue
-                try:
-                    record = _record_from_dict(json.loads(line))
-                except (ValueError, TypeError, KeyError):
-                    corrupt += 1
-                    continue
-                if since is not None and record.at < since:
-                    continue
-                records.append(record)
+            day_records, day_corrupt = self._parse_file(path, since=since)
+            records.extend(day_records)
+            corrupt += day_corrupt
         records.sort(key=_order)
         return records, corrupt
 
@@ -1106,31 +1255,61 @@ def summarize(
     read_from = min([window_start] + [a.at for a in anchors])
     read_from = datetime.combine(read_from.astimezone(BEIJING).date(), datetime.min.time(), BEIJING)
     all_records, corrupt = ledger.read(since=read_from)
-    need_paths = [
-        (path, card)
-        for path, card in ((PATH_GENERATION, generation_card), (PATH_JUDGE, judge_card))
-        if not _has_serving_ok(all_records, path=path, card=card, now=now)
-    ]
-    if need_paths:
-        older_days = [d for d in ledger._days() if d < read_from.date()]
-        extra_records: List[LedgerRecord] = []
-        for day in reversed(older_days):
-            day_start = datetime.combine(day, datetime.min.time(), BEIJING)
-            day_records, day_corrupt = ledger.read(since=day_start, until_day=day)
-            extra_records.extend(day_records)
-            corrupt += day_corrupt
-            need_paths = [
-                (path, card)
-                for path, card in need_paths
-                if not _has_serving_ok(day_records, path=path, card=card, now=now)
-            ]
-            if not need_paths:
-                break
-        if extra_records:
-            all_records = extra_records + all_records
-            all_records.sort(key=_order)
     # 时钟跳回、或者有人手写了未来的行：还没发生的调用不算。
     all_records = [r for r in all_records if r.at <= now]
+    window_segments = _build_day_segments(all_records)
+    line_segments: Dict[str, _DayStreakSegment] = {
+        PATH_GENERATION: window_segments.get((PATH_GENERATION, generation_card), _EMPTY_SEGMENT),
+        PATH_JUDGE: window_segments.get((PATH_JUDGE, judge_card), _EMPTY_SEGMENT),
+    }
+    line_cards: Dict[str, Optional[str]] = {
+        PATH_GENERATION: generation_card,
+        PATH_JUDGE: judge_card,
+    }
+    need_paths = [p for p in SERVING_PATHS if not line_segments[p].has_ok]
+    fallback_full_streak = False
+    if need_paths:
+        older_days = [d for d in ledger._days() if d < read_from.date()]
+        corrupt_before_older = corrupt
+        for day in reversed(older_days):
+            day_cache = ledger._day_streak_summary(day)
+            if not day_cache.in_day_bounds or (
+                day_cache.max_at is not None and day_cache.max_at > now
+            ):
+                fallback_full_streak = True
+                break
+            corrupt += day_cache.corrupt
+            for path in need_paths:
+                line_segments[path] = _prepend_segment(
+                    day_cache.segment(path, line_cards[path]), line_segments[path]
+                )
+            need_paths = [p for p in need_paths if not line_segments[p].has_ok]
+            if not need_paths:
+                break
+        if fallback_full_streak:
+            # 只有手写跨日时间戳或时钟倒拨到旧日文件之前才会进这条退路：按全量回读。
+            extra_records: List[LedgerRecord] = []
+            corrupt_extra = 0
+            need_pairs = [
+                (p, line_cards[p])
+                for p in SERVING_PATHS
+                if not _has_serving_ok(all_records, path=p, card=line_cards[p], now=now)
+            ]
+            for day in reversed(older_days):
+                day_start = datetime.combine(day, datetime.min.time(), BEIJING)
+                day_records, day_corrupt = ledger.read(since=day_start, until_day=day)
+                extra_records.extend(day_records)
+                corrupt_extra += day_corrupt
+                need_pairs = [
+                    (p, c)
+                    for p, c in need_pairs
+                    if not _has_serving_ok(day_records, path=p, card=c, now=now)
+                ]
+                if not need_pairs:
+                    break
+            corrupt = corrupt_before_older + corrupt_extra
+            streak_records = [r for r in (extra_records + all_records) if r.at <= now]
+            streak_records.sort(key=_order)
     window = [r for r in all_records if r.at >= window_start]
 
     by_day: Dict[str, Dict[str, Any]] = {}
@@ -1176,8 +1355,12 @@ def summarize(
         )
         return decorated
 
-    gen_raw = failure_streak(all_records, card=generation_card, path=PATH_GENERATION)
-    judge_raw = failure_streak(all_records, card=judge_card, path=PATH_JUDGE)
+    if fallback_full_streak:
+        gen_raw = failure_streak(streak_records, card=generation_card, path=PATH_GENERATION)
+        judge_raw = failure_streak(streak_records, card=judge_card, path=PATH_JUDGE)
+    else:
+        gen_raw = _segment_to_streak(line_segments[PATH_GENERATION])
+        judge_raw = _segment_to_streak(line_segments[PATH_JUDGE])
     gen_decorated = _decorate(gen_raw, path=PATH_GENERATION, card=generation_card)
     judge_decorated = _decorate(judge_raw, path=PATH_JUDGE, card=judge_card)
     failure_streaks = {
