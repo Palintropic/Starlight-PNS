@@ -17,14 +17,80 @@
 import { useState } from 'react';
 import {
   SCOPE_OPERATE,
+  acknowledgeFailureStreak,
   setBalanceAnchor,
   type AccountBalance,
   type AnchorProblem,
   type UsageBucket,
+  type UsageSummary,
 } from './api';
 import { useCan } from './principal';
-import { alertLines, beijingMinute, percent, tokens, useUsageSummary, yuan } from './usageAlerts';
+import {
+  alertLines,
+  beijingMinute,
+  notifyUsageSummaryChanged,
+  percent,
+  tokens,
+  useUsageSummary,
+  yuan,
+  type UsageAlertStreakTarget,
+} from './usageAlerts';
 import './usage.css';
+
+function UsageAlertLines({ summary }: { summary: UsageSummary }) {
+  const canOperate = useCan(SCOPE_OPERATE);
+  const [ackingKey, setAckingKey] = useState<string | null>(null);
+  const [ackError, setAckError] = useState<string | null>(null);
+  const lines = alertLines(summary);
+
+  const ackStreak = (target: UsageAlertStreakTarget) => {
+    const key = target.path ?? 'legacy';
+    if (ackingKey !== null) return;
+    setAckingKey(key);
+    setAckError(null);
+    const request = target.path
+      ? acknowledgeFailureStreak(target.since, target.consecutive, target.path, target.card)
+      : acknowledgeFailureStreak(target.since, target.consecutive);
+    request
+      .then(() => {
+        notifyUsageSummaryChanged();
+      })
+      .catch((e: unknown) => {
+        setAckError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => setAckingKey(null));
+  };
+
+  return (
+    <>
+      {lines.map((line) => {
+        const target = line.streak;
+        const targetKey = target ? (target.path ?? 'legacy') : null;
+        return (
+          <p
+            key={targetKey ? `${line.kind}:${targetKey}` : line.text}
+            className={`usage-alert-line ${line.tone}`}
+          >
+            <span>{line.text}</span>
+            {line.kind === 'failure_streak' && canOperate && target ? (
+              <button
+                type="button"
+                className="btn usage-alert-ack"
+                disabled={ackingKey !== null}
+                onClick={() => ackStreak(target)}
+              >
+                {ackingKey === targetKey ? '确认中…' : '知道了'}
+              </button>
+            ) : null}
+          </p>
+        );
+      })}
+      {ackError && lines.some((line) => line.kind === 'failure_streak') ? (
+        <p className="usage-feedback error">{ackError}</p>
+      ) : null}
+    </>
+  );
+}
 
 export function UsageAlert() {
   const { summary } = useUsageSummary(1);
@@ -33,11 +99,7 @@ export function UsageAlert() {
   if (lines.length === 0) return null;
   return (
     <div className="usage-alert" role="alert">
-      {lines.map((line) => (
-        <p key={line.text} className={`usage-alert-line ${line.tone}`}>
-          {line.text}
-        </p>
-      ))}
+      <UsageAlertLines summary={summary} />
     </div>
   );
 }
@@ -152,7 +214,6 @@ export function UsagePanel() {
     ([, a], [, b]) => b.cost_yuan - a.cost_yuan,
   );
   const balance = summary.balance;
-  const lines = alertLines(summary);
   // 退役了、没锚点、这几天也没花钱的账户不占地方。
   const accounts = Object.entries(summary.balances ?? {}).filter(
     ([id, account]) => !account.retired || account.anchor !== null || summary.by_account?.[id],
@@ -163,11 +224,7 @@ export function UsagePanel() {
   return (
     <section className="usage">
       <h3>模型用量</h3>
-      {lines.map((line) => (
-        <p key={line.text} className={`usage-alert-line ${line.tone}`}>
-          {line.text}
-        </p>
-      ))}
+      <UsageAlertLines summary={summary} />
 
       <div className="usage-tiles">
         <Tile

@@ -88,6 +88,7 @@ from pns.runtime.usage_ledger import (
     OPERATION_TRUNCATED,
     PATH_GENERATION,
     PATH_JUDGE,
+    SOURCE_WORLD,
     UsageLedger,
 )
 from pns.world.scene_compat import SceneMappingError
@@ -611,6 +612,7 @@ class WorldControlPlane:
             host=generation.host,
             multiplier=multiplier_of(generation),
             card=generation.card,
+            source=SOURCE_WORLD,
         )
         judge_meter = UsageMeter(
             self._usage_ledger,
@@ -622,6 +624,7 @@ class WorldControlPlane:
             host=judge_line.host,
             multiplier=multiplier_of(judge_line),
             card=judge_line.card,
+            source=SOURCE_WORLD,
         )
         client = MeteredClient(raw_client, meter)
         judge_client = MeteredClient(raw_judge_client, judge_meter)

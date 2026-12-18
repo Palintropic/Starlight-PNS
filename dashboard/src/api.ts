@@ -798,6 +798,22 @@ export interface UsageFailureStreak {
   last_failure: UsageFailure | null;
   alert: boolean;
   alert_threshold: number;
+  /** 当前这段连续失败是否已被操作者确认看过；旧服务端没有这个字段。 */
+  acknowledged?: boolean;
+}
+
+export type UsageServingPath = 'generation' | 'judge';
+
+export interface UsageLineFailureStreak extends UsageFailureStreak {
+  card: string | null;
+}
+
+export interface FailureStreakAck {
+  path?: UsageServingPath;
+  card?: string;
+  since: string;
+  consecutive: number;
+  acknowledged_at?: string;
 }
 
 export interface UsageBalance {
@@ -844,6 +860,11 @@ export interface UsageSummary {
   by_character: Record<string, UsageBucket>;
   by_account?: Record<string, UsageBucket>;
   failure_streak: UsageFailureStreak;
+  /** 生成与判分两条生效线各自的连续失败段；旧服务端没有这个字段。 */
+  failure_streaks?: Record<'generation' | 'judge', UsageLineFailureStreak>;
+  /** The ack endpoint accepts `path` and `card`. Servers that return `failure_streaks`
+   *  without this flag only acknowledge the top-level streak. */
+  failure_streak_ack_by_line?: boolean;
   /** `env` 账户那一份（旧形状）。 */
   balance: UsageBalance | null;
   /** 每个计费账户一份；旧服务端没有这个字段。 */
@@ -866,6 +887,23 @@ export const setBalanceAnchor = (
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ account, balance }),
+  }).then((res) => json(res));
+
+/** 确认已经看过某条线路当前这段连续失败：记下线路、起点和当时的次数，出现新失败前不再标红。 */
+export const acknowledgeFailureStreak = (
+  since: string,
+  consecutive: number,
+  path?: UsageServingPath,
+  card?: string | null,
+): Promise<FailureStreakAck> =>
+  fetch('/api/usage/failure-streak/ack', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(
+      path
+        ? { path, ...(card ? { card } : {}), since, consecutive }
+        : { since, consecutive },
+    ),
   }).then((res) => json(res));
 
 // ── 模型卡片与计费账户（CFG-1） ─────────────────────────────────────────
