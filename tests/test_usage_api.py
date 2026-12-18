@@ -341,6 +341,76 @@ class UsageApiTests(ApiTestCase):
         )
         self.assertEqual(resp_stale.status_code, 409, resp_stale.text)
 
+    def test_streak_ack_with_path_isolates_lines_and_keeps_other_line_alerting(self):
+        ledger = self.plane.usage_ledger
+        now = datetime.now(timezone.utc)
+        self._with_active_cards("card-a", "card-b")
+        operator = self.as_operator()
+        observer = self.as_observer()
+
+        # 同起点 T：生成卡 A 失败 10 次，判分卡 B 失败 6 次（奏 P2-1 + P2-2 反例）
+        same_since = now - timedelta(minutes=20)
+        for i in range(10):
+            ledger.append(
+                _failed(same_since + timedelta(minutes=i), path=ul.PATH_GENERATION, card="card-a")
+            )
+        for i in range(6):
+            ledger.append(
+                _failed(same_since + timedelta(minutes=i), path=ul.PATH_JUDGE, card="card-b")
+            )
+
+        # 非法 path 422
+        for bad_path in ("warm", "unknown", "", 123):
+            with self.subTest(bad_path=bad_path):
+                bad = operator.post(
+                    "/api/usage/failure-streak/ack",
+                    json={"path": bad_path, "since": same_since.isoformat(), "consecutive": 6},
+                )
+                self.assertEqual(bad.status_code, 422, bad.text)
+
+        # 确认生成线：只确认 (generation, card-a, T)，不串线确认判分线
+        ack_gen = operator.post(
+            "/api/usage/failure-streak/ack",
+            json={"path": "generation", "since": same_since.isoformat(), "consecutive": 99},
+        )
+        self.assertEqual(ack_gen.status_code, 200, ack_gen.text)
+        body = ack_gen.json()
+        self.assertEqual(body["path"], "generation")
+        self.assertEqual(body["card"], "card-a")
+        self.assertEqual(body["consecutive"], 10)  # 取 min(99, 10)
+
+        after_gen = observer.get("/api/usage/summary").json()
+        self.assertTrue(after_gen["failure_streaks"]["generation"]["acknowledged"])
+        self.assertTrue(after_gen["failure_streaks"]["judge"]["alert"])
+        self.assertFalse(after_gen["failure_streaks"]["judge"]["acknowledged"])
+        # 顶层切到未确认的判分线
+        self.assertEqual(after_gen["failure_streak"]["consecutive"], 6)
+        self.assertFalse(after_gen["failure_streak"]["acknowledged"])
+
+        # 判分线用错 since 409
+        wrong = operator.post(
+            "/api/usage/failure-streak/ack",
+            json={
+                "path": "judge",
+                "since": (same_since + timedelta(minutes=1)).isoformat(),
+                "consecutive": 6,
+            },
+        )
+        self.assertEqual(wrong.status_code, 409, wrong.text)
+
+        # 旧前端不带 body：确认顶层那条未确认的判分线，且不覆盖生成线的确认
+        ack_judge = operator.post("/api/usage/failure-streak/ack")
+        self.assertEqual(ack_judge.status_code, 200, ack_judge.text)
+        self.assertEqual(ack_judge.json()["path"], "judge")
+        self.assertEqual(ack_judge.json()["card"], "card-b")
+        self.assertEqual(ack_judge.json()["consecutive"], 6)
+
+        after_both = observer.get("/api/usage/summary").json()
+        self.assertTrue(after_both["failure_streaks"]["generation"]["acknowledged"])
+        self.assertTrue(after_both["failure_streaks"]["judge"]["acknowledged"])
+        self.assertTrue(after_both["failure_streak"]["acknowledged"])
+        self.assertEqual(after_both["failure_streak"]["consecutive"], 10)
+
 
 class UsageSettingsTests(unittest.TestCase):
     def test_defaults(self):

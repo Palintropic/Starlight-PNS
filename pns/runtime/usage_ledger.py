@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 # MiMo 的账单按北京时间；中国不用夏令时，所以一个固定偏移就够，不依赖 tzdata。
 BEIJING = timezone(timedelta(hours=8), "Asia/Shanghai")
@@ -691,14 +691,18 @@ class StreakAckError(ValueError):
 
 @dataclass(frozen=True)
 class FailureStreakAck:
-    """操作者确认过的那一段连续失败（起点 + 当时的次数）。"""
+    """操作者确认过的某条线路的一段连续失败（线路 + 卡片 + 起点 + 当时的次数）。"""
 
+    path: str
+    card: str
     since: datetime
     consecutive: int
     acknowledged_at: Optional[datetime] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
+            "path": self.path,
+            "card": self.card,
             "since": self.since.astimezone(timezone.utc).isoformat(),
             "consecutive": self.consecutive,
         }
@@ -708,10 +712,16 @@ class FailureStreakAck:
 
 
 def validate_streak_ack(
+    path: Any,
+    card: Any,
     since: Any,
     consecutive: Any,
     acknowledged_at: Optional[datetime] = None,
 ) -> FailureStreakAck:
+    if path not in SERVING_PATHS:
+        raise StreakAckError("线路必须是 generation 或 judge")
+    if not isinstance(card, str) or not card.strip():
+        raise StreakAckError("模型卡片不能为空")
     if not isinstance(since, datetime) or since.tzinfo is None:
         raise StreakAckError("失败起点时间必须带时区")
     if type(consecutive) is not int or consecutive < 1:
@@ -720,30 +730,79 @@ def validate_streak_ack(
         not isinstance(acknowledged_at, datetime) or acknowledged_at.tzinfo is None
     ):
         raise StreakAckError("确认时间必须带时区")
-    return FailureStreakAck(since=since, consecutive=consecutive, acknowledged_at=acknowledged_at)
+    return FailureStreakAck(
+        path=path,
+        card=card,
+        since=since,
+        consecutive=consecutive,
+        acknowledged_at=acknowledged_at,
+    )
 
 
-def load_streak_ack(root: Path) -> Optional[FailureStreakAck]:
-    """读确认文件；不存在或坏了就当没确认过（宁可多亮一次）。"""
-    path = Path(root) / STREAK_ACK_FILE
+def _ack_from_dict(raw: Any) -> Optional[FailureStreakAck]:
+    if not isinstance(raw, dict):
+        return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return None
+        path = raw["path"]
+        card = raw["card"]
         since = _parse_at(raw["since"])
         consecutive = raw["consecutive"]
         ack_at_raw = raw.get("acknowledged_at")
         ack_at = _parse_at(ack_at_raw) if ack_at_raw is not None else None
-        return validate_streak_ack(since, consecutive, ack_at)
-    except (OSError, UnicodeDecodeError, ValueError, TypeError, KeyError):
+        return validate_streak_ack(path, card, since, consecutive, ack_at)
+    except (ValueError, TypeError, KeyError):
         return None
 
 
+def load_streak_acks(root: Path) -> Dict[str, FailureStreakAck]:
+    """按线路读确认文件；不存在、损坏或缺少 path/card 的旧格式一律当未确认。"""
+    path = Path(root) / STREAK_ACK_FILE
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    if "acks" in raw:
+        entries = raw["acks"]
+        if not isinstance(entries, dict):
+            return {}
+        acks: Dict[str, FailureStreakAck] = {}
+        for key, entry in entries.items():
+            ack = _ack_from_dict(entry)
+            if ack is not None and ack.path == key:
+                acks[key] = ack
+        return acks
+    single = _ack_from_dict(raw)
+    return {single.path: single} if single is not None else {}
+
+
+def load_streak_ack(root: Path, path: Optional[str] = None) -> Optional[FailureStreakAck]:
+    """读单条线路的确认记录；不传 path 且恰好只有一条确认记录时返回那一条。"""
+    acks = load_streak_acks(root)
+    if path is not None:
+        return acks.get(path)
+    if len(acks) == 1:
+        return next(iter(acks.values()))
+    return None
+
+
 def save_streak_ack(root: Path, ack: FailureStreakAck) -> None:
-    """原子写：唯一临时文件写完 fsync 再 replace，读的人只会看到旧的或新的。"""
+    """原子写：按线路合并后用唯一临时文件写完 fsync 再 replace，读的人只会看到旧的或新的。"""
+    validated = validate_streak_ack(
+        ack.path, ack.card, ack.since, ack.consecutive, ack.acknowledged_at
+    )
     root = Path(root)
-    payload = (json.dumps(ack.to_dict(), sort_keys=True) + "\n").encode("utf-8")
     with _STREAK_ACK_LOCK:
+        acks = load_streak_acks(root)
+        acks[validated.path] = validated
+        payload = (
+            json.dumps(
+                {"acks": {p: a.to_dict() for p, a in sorted(acks.items())}},
+                sort_keys=True,
+            )
+            + "\n"
+        ).encode("utf-8")
         root.mkdir(parents=True, exist_ok=True)
         target = root / STREAK_ACK_FILE
         fd, tmp_name = tempfile.mkstemp(
@@ -764,10 +823,20 @@ def save_streak_ack(root: Path, ack: FailureStreakAck) -> None:
 
 
 def is_streak_acknowledged(
-    streak: Mapping[str, Any], ack: Optional[FailureStreakAck]
+    streak: Mapping[str, Any],
+    ack: Optional[FailureStreakAck],
+    *,
+    path: Optional[str] = None,
+    card: Optional[str] = None,
 ) -> bool:
-    """当前连续失败段是否已被确认：必须是同一段（since 相同）且没有新增失败。"""
+    """当前连续失败段是否已被确认：必须是同一 (path, card, since) 且没有新增失败。"""
     if ack is None:
+        return False
+    target_path = path if path is not None else streak.get("path")
+    target_card = card if card is not None else streak.get("card")
+    if target_path not in SERVING_PATHS or not isinstance(target_card, str) or not target_card:
+        return False
+    if ack.path != target_path or ack.card != target_card:
         return False
     since_raw = streak.get("since")
     consecutive = streak.get("consecutive", 0)
@@ -834,6 +903,24 @@ def _is_more_severe(candidate: Mapping[str, Any], current: Mapping[str, Any]) ->
     if cand_n <= 0:
         return False
     return _parse_at(candidate["since"]) < _parse_at(current["since"])
+
+
+def select_top_failure_streak(
+    failure_streaks: Mapping[str, Mapping[str, Any]],
+) -> Tuple[str, Mapping[str, Any]]:
+    """顶层 failure_streak 选线规则：优先未确认且告警里最严重的，否则按原严重度选。"""
+    ordered = [(path, failure_streaks[path]) for path in SERVING_PATHS]
+    unacked_alerting = [
+        (path, streak)
+        for path, streak in ordered
+        if streak.get("alert") and not streak.get("acknowledged")
+    ]
+    pool = unacked_alerting or ordered
+    chosen_path, chosen = pool[0]
+    for path, candidate in pool[1:]:
+        if _is_more_severe(candidate, chosen):
+            chosen_path, chosen = path, candidate
+    return chosen_path, chosen
 
 
 def _has_serving_ok(
@@ -984,7 +1071,8 @@ def summarize(
     anchor: Optional[BalanceAnchor] = None,
     accounts: Optional[Mapping[str, AccountView]] = None,
     switched_at: Optional[datetime] = None,
-    streak_ack: Optional[FailureStreakAck] = None,
+    streak_ack: Optional[Union[FailureStreakAck, Mapping[str, FailureStreakAck]]] = None,
+    streak_acks: Optional[Mapping[str, FailureStreakAck]] = None,
     generation_card: Optional[str] = None,
     judge_card: Optional[str] = None,
     alert_threshold: int = DEFAULT_FAILURE_ALERT,
@@ -1066,23 +1154,40 @@ def summarize(
     def finish_all(table: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
         return {key: _finish(table[key]) for key in sorted(table)}
 
-    def _decorate(raw: Dict[str, Any]) -> Dict[str, Any]:
+    acks_by_path: Dict[str, FailureStreakAck] = {}
+    if isinstance(streak_ack, FailureStreakAck):
+        acks_by_path[streak_ack.path] = streak_ack
+    elif isinstance(streak_ack, Mapping):
+        acks_by_path.update(streak_ack)
+    if streak_acks is not None:
+        acks_by_path.update(streak_acks)
+
+    def _decorate(raw: Dict[str, Any], *, path: str, card: Optional[str]) -> Dict[str, Any]:
         decorated = {
             **raw,
             "alert": raw["consecutive"] >= alert_threshold,
             "alert_threshold": alert_threshold,
         }
-        decorated["acknowledged"] = is_streak_acknowledged(decorated, streak_ack)
+        decorated["acknowledged"] = is_streak_acknowledged(
+            decorated,
+            acks_by_path.get(path),
+            path=path,
+            card=card or LEGACY_CARD,
+        )
         return decorated
 
     gen_raw = failure_streak(all_records, card=generation_card, path=PATH_GENERATION)
     judge_raw = failure_streak(all_records, card=judge_card, path=PATH_JUDGE)
-    worst_raw = judge_raw if _is_more_severe(judge_raw, gen_raw) else gen_raw
-    streak = _decorate(worst_raw)
+    gen_decorated = _decorate(gen_raw, path=PATH_GENERATION, card=generation_card)
+    judge_decorated = _decorate(judge_raw, path=PATH_JUDGE, card=judge_card)
     failure_streaks = {
-        PATH_GENERATION: {"card": generation_card, **_decorate(gen_raw)},
-        PATH_JUDGE: {"card": judge_card, **_decorate(judge_raw)},
+        PATH_GENERATION: {"card": generation_card, **gen_decorated},
+        PATH_JUDGE: {"card": judge_card, **judge_decorated},
     }
+    _, top_streak = select_top_failure_streak(
+        {PATH_GENERATION: gen_decorated, PATH_JUDGE: judge_decorated}
+    )
+    streak = dict(top_streak)
     earliest = ledger.earliest() if anchors else None
     balance_rows = all_records
     balances = None
@@ -1151,10 +1256,12 @@ __all__ = [
     "is_streak_acknowledged",
     "load_anchor",
     "load_streak_ack",
+    "load_streak_acks",
     "normalize_usage",
     "parse_price_table",
     "save_anchor",
     "save_streak_ack",
+    "select_top_failure_streak",
     "summarize",
     "validate_anchor",
     "validate_streak_ack",

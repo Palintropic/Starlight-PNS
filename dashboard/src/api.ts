@@ -802,11 +802,15 @@ export interface UsageFailureStreak {
   acknowledged?: boolean;
 }
 
+export type UsageServingPath = 'generation' | 'judge';
+
 export interface UsageLineFailureStreak extends UsageFailureStreak {
   card: string | null;
 }
 
 export interface FailureStreakAck {
+  path?: UsageServingPath;
+  card?: string;
   since: string;
   consecutive: number;
   acknowledged_at?: string;
@@ -882,15 +886,16 @@ export const setBalanceAnchor = (
     body: JSON.stringify({ account, balance }),
   }).then((res) => json(res));
 
-/** 确认已经看过当前这段连续失败：记下起点和当时的次数，出现新失败前不再标红。 */
+/** 确认已经看过某条线路当前这段连续失败：记下线路、起点和当时的次数，出现新失败前不再标红。 */
 export const acknowledgeFailureStreak = (
   since: string,
   consecutive: number,
+  path?: UsageServingPath,
 ): Promise<FailureStreakAck> =>
   fetch('/api/usage/failure-streak/ack', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ since, consecutive }),
+    body: JSON.stringify(path ? { path, since, consecutive } : { since, consecutive }),
   }).then((res) => json(res));
 
 // ── 模型卡片与计费账户（CFG-1） ─────────────────────────────────────────

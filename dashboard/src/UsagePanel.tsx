@@ -33,47 +33,58 @@ import {
   tokens,
   useUsageSummary,
   yuan,
+  type UsageAlertStreakTarget,
 } from './usageAlerts';
 import './usage.css';
 
 function UsageAlertLines({ summary }: { summary: UsageSummary }) {
   const canOperate = useCan(SCOPE_OPERATE);
-  const [acking, setAcking] = useState(false);
+  const [ackingKey, setAckingKey] = useState<string | null>(null);
   const [ackError, setAckError] = useState<string | null>(null);
   const lines = alertLines(summary);
-  const streak = summary.failure_streak;
 
-  const ackStreak = () => {
-    if (!streak.since || acking) return;
-    setAcking(true);
+  const ackStreak = (target: UsageAlertStreakTarget) => {
+    const key = target.path ?? 'legacy';
+    if (ackingKey !== null) return;
+    setAckingKey(key);
     setAckError(null);
-    acknowledgeFailureStreak(streak.since, streak.consecutive)
+    const request = target.path
+      ? acknowledgeFailureStreak(target.since, target.consecutive, target.path)
+      : acknowledgeFailureStreak(target.since, target.consecutive);
+    request
       .then(() => {
         notifyUsageSummaryChanged();
       })
       .catch((e: unknown) => {
         setAckError(e instanceof Error ? e.message : String(e));
       })
-      .finally(() => setAcking(false));
+      .finally(() => setAckingKey(null));
   };
 
   return (
     <>
-      {lines.map((line) => (
-        <p key={line.text} className={`usage-alert-line ${line.tone}`}>
-          <span>{line.text}</span>
-          {line.kind === 'failure_streak' && canOperate && streak.since ? (
-            <button
-              type="button"
-              className="btn usage-alert-ack"
-              disabled={acking}
-              onClick={ackStreak}
-            >
-              {acking ? '确认中…' : '知道了'}
-            </button>
-          ) : null}
-        </p>
-      ))}
+      {lines.map((line) => {
+        const target = line.streak;
+        const targetKey = target ? (target.path ?? 'legacy') : null;
+        return (
+          <p
+            key={targetKey ? `${line.kind}:${targetKey}` : line.text}
+            className={`usage-alert-line ${line.tone}`}
+          >
+            <span>{line.text}</span>
+            {line.kind === 'failure_streak' && canOperate && target ? (
+              <button
+                type="button"
+                className="btn usage-alert-ack"
+                disabled={ackingKey !== null}
+                onClick={() => ackStreak(target)}
+              >
+                {ackingKey === targetKey ? '确认中…' : '知道了'}
+              </button>
+            ) : null}
+          </p>
+        );
+      })}
       {ackError && lines.some((line) => line.kind === 'failure_streak') ? (
         <p className="usage-feedback error">{ackError}</p>
       ) : null}

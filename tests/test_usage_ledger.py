@@ -555,9 +555,16 @@ class FailureStreakAckTest(unittest.TestCase):
     def test_save_and_load_round_trip_is_atomic(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "usage"
-            ack = ul.FailureStreakAck(since=_at(2), consecutive=12, acknowledged_at=_at(5))
+            ack = ul.FailureStreakAck(
+                path=ul.PATH_GENERATION,
+                card="env",
+                since=_at(2),
+                consecutive=12,
+                acknowledged_at=_at(5),
+            )
             ul.save_streak_ack(root, ack)
             self.assertEqual(ul.load_streak_ack(root), ack)
+            self.assertEqual(ul.load_streak_acks(root), {ul.PATH_GENERATION: ack})
             self.assertFalse(list(root.glob(".*.tmp")))
 
     def test_missing_or_corrupt_ack_file_is_treated_as_unacknowledged(self):
@@ -568,24 +575,30 @@ class FailureStreakAckTest(unittest.TestCase):
             for bad in (
                 "{broken json",
                 "[]",
-                json.dumps({"since": _at(2).isoformat()}),
-                json.dumps({"since": "2026-10-08T02:00:00", "consecutive": 6}),  # 无时区
-                json.dumps({"since": _at(2).isoformat(), "consecutive": True}),
-                json.dumps({"since": _at(2).isoformat(), "consecutive": 0}),
-                json.dumps({"since": _at(2).isoformat(), "consecutive": -3}),
-                json.dumps({"since": _at(2).isoformat(), "consecutive": "6"}),
-                json.dumps({"since": _at(2).isoformat(), "consecutive": 6, "acknowledged_at": "bad"}),
+                json.dumps({"path": ul.PATH_GENERATION, "card": "env", "since": _at(2).isoformat()}),
+                json.dumps({"path": ul.PATH_GENERATION, "card": "env", "since": "2026-10-08T02:00:00", "consecutive": 6}),  # 无时区
+                json.dumps({"path": ul.PATH_GENERATION, "card": "env", "since": _at(2).isoformat(), "consecutive": True}),
+                json.dumps({"path": ul.PATH_GENERATION, "card": "env", "since": _at(2).isoformat(), "consecutive": 0}),
+                json.dumps({"path": ul.PATH_GENERATION, "card": "env", "since": _at(2).isoformat(), "consecutive": -3}),
+                json.dumps({"path": ul.PATH_GENERATION, "card": "env", "since": _at(2).isoformat(), "consecutive": "6"}),
+                json.dumps({"path": ul.PATH_GENERATION, "card": "env", "since": _at(2).isoformat(), "consecutive": 6, "acknowledged_at": "bad"}),
             ):
                 with self.subTest(bad=bad):
                     path.write_text(bad, encoding="utf-8")
                     self.assertIsNone(ul.load_streak_ack(root))
 
     def test_validate_streak_ack_rejects_bad_inputs(self):
+        for bad_path in ("warm", "unknown", "", None, 1):
+            with self.subTest(bad_path=bad_path), self.assertRaises(ul.StreakAckError):
+                ul.validate_streak_ack(bad_path, "env", _at(2), 6)
+        for bad_card in ("", "   ", None, 123):
+            with self.subTest(bad_card=bad_card), self.assertRaises(ul.StreakAckError):
+                ul.validate_streak_ack(ul.PATH_GENERATION, bad_card, _at(2), 6)
         with self.assertRaises(ul.StreakAckError):
-            ul.validate_streak_ack(datetime(2026, 10, 8, 2, 0), 6)  # naive
+            ul.validate_streak_ack(ul.PATH_GENERATION, "env", datetime(2026, 10, 8, 2, 0), 6)  # naive
         for bad_count in (0, -1, True, 6.0, "6", None):
             with self.subTest(bad_count=bad_count), self.assertRaises(ul.StreakAckError):
-                ul.validate_streak_ack(_at(2), bad_count)
+                ul.validate_streak_ack(ul.PATH_GENERATION, "env", _at(2), bad_count)
 
     def test_summarize_acknowledged_semantics_and_alert_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -599,8 +612,13 @@ class FailureStreakAckTest(unittest.TestCase):
             self.assertTrue(s0["failure_streak"]["alert"])
             self.assertFalse(s0["failure_streak"]["acknowledged"])
 
-            # 确认当前段 (since=02:00, consecutive=6)：alert 保持 True，acknowledged=True
-            ul.save_streak_ack(root, ul.FailureStreakAck(since=_at(2, minute=0), consecutive=6))
+            # 确认当前段 (generation, env, since=02:00, consecutive=6)：alert 保持 True，acknowledged=True
+            ul.save_streak_ack(
+                root,
+                ul.FailureStreakAck(
+                    path=ul.PATH_GENERATION, card="env", since=_at(2, minute=0), consecutive=6
+                ),
+            )
             s1 = ul.summarize(ledger, days=1, streak_ack=ul.load_streak_ack(root))
             self.assertTrue(s1["failure_streak"]["alert"])
             self.assertTrue(s1["failure_streak"]["acknowledged"])
@@ -613,7 +631,12 @@ class FailureStreakAckTest(unittest.TestCase):
             self.assertFalse(s2["failure_streak"]["acknowledged"])
 
             # 确认到 7 后，再次成功归零：alert=False, acknowledged=False
-            ul.save_streak_ack(root, ul.FailureStreakAck(since=_at(2, minute=0), consecutive=7))
+            ul.save_streak_ack(
+                root,
+                ul.FailureStreakAck(
+                    path=ul.PATH_GENERATION, card="env", since=_at(2, minute=0), consecutive=7
+                ),
+            )
             ledger.append(_record(_at(3, minute=0)))
             s3 = ul.summarize(ledger, days=1, streak_ack=ul.load_streak_ack(root))
             self.assertEqual(s3["failure_streak"]["consecutive"], 0)
@@ -627,6 +650,137 @@ class FailureStreakAckTest(unittest.TestCase):
             self.assertEqual(s4["failure_streak"]["consecutive"], 6)
             self.assertTrue(s4["failure_streak"]["alert"])
             self.assertFalse(s4["failure_streak"]["acknowledged"])
+
+    def test_legacy_ack_file_without_path_or_card_is_treated_as_unacknowledged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / ul.STREAK_ACK_FILE
+            # 旧格式只有 since + consecutive（没有 path/card）：当未确认，不崩
+            for legacy in (
+                json.dumps({"since": _at(2).isoformat(), "consecutive": 6}),
+                json.dumps({"path": ul.PATH_GENERATION, "since": _at(2).isoformat(), "consecutive": 6}),
+                json.dumps({"card": "env", "since": _at(2).isoformat(), "consecutive": 6}),
+                json.dumps({"path": "warm", "card": "env", "since": _at(2).isoformat(), "consecutive": 6}),
+                json.dumps({"path": ul.PATH_GENERATION, "card": "", "since": _at(2).isoformat(), "consecutive": 6}),
+            ):
+                with self.subTest(legacy=legacy):
+                    path.write_text(legacy, encoding="utf-8")
+                    self.assertIsNone(ul.load_streak_ack(root))
+                    self.assertEqual(ul.load_streak_acks(root), {})
+
+    def test_acknowledged_longer_streak_does_not_mask_other_line_new_alert(self):
+        """奏 P2-1 反例：生成线失败 10 次并确认后，判分线失败 6 次仍须在顶层告警。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = ul.UsageLedger(root, clock=lambda: _at(14))
+            for minute in range(10):
+                ledger.append(_failed(_at(1, minute=minute), path=ul.PATH_GENERATION, card="c-gen"))
+            for minute in range(6):
+                ledger.append(_failed(_at(2, minute=minute), path=ul.PATH_JUDGE, card="c-judge"))
+
+            ul.save_streak_ack(
+                root,
+                ul.FailureStreakAck(
+                    path=ul.PATH_GENERATION,
+                    card="c-gen",
+                    since=_at(1, minute=0),
+                    consecutive=10,
+                ),
+            )
+            s1 = ul.summarize(
+                ledger,
+                days=1,
+                generation_card="c-gen",
+                judge_card="c-judge",
+                streak_acks=ul.load_streak_acks(root),
+            )
+            self.assertTrue(s1["failure_streaks"]["generation"]["acknowledged"])
+            self.assertTrue(s1["failure_streaks"]["judge"]["alert"])
+            self.assertFalse(s1["failure_streaks"]["judge"]["acknowledged"])
+            # 顶层必须选未确认且告警的判分线，不能被已确认的生成线遮住
+            self.assertEqual(s1["failure_streak"]["consecutive"], 6)
+            self.assertEqual(s1["failure_streak"]["since"], _at(2, minute=0).isoformat())
+            self.assertTrue(s1["failure_streak"]["alert"])
+            self.assertFalse(s1["failure_streak"]["acknowledged"])
+
+            # 再确认判分线：两条线都保持已确认，顶层回到更严重的生成线（且 acknowledged=True）
+            ul.save_streak_ack(
+                root,
+                ul.FailureStreakAck(
+                    path=ul.PATH_JUDGE,
+                    card="c-judge",
+                    since=_at(2, minute=0),
+                    consecutive=6,
+                ),
+            )
+            s2 = ul.summarize(
+                ledger,
+                days=1,
+                generation_card="c-gen",
+                judge_card="c-judge",
+                streak_acks=ul.load_streak_acks(root),
+            )
+            self.assertTrue(s2["failure_streaks"]["generation"]["acknowledged"])
+            self.assertTrue(s2["failure_streaks"]["judge"]["acknowledged"])
+            self.assertEqual(s2["failure_streak"]["consecutive"], 10)
+            self.assertTrue(s2["failure_streak"]["acknowledged"])
+
+    def test_ack_requires_matching_path_and_card_even_with_same_since(self):
+        """奏 P2-2 反例：生成卡 A 与判分卡 B 同起点 T，确认 A 不能串线确认 B。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = ul.UsageLedger(root, clock=lambda: _at(14))
+            same_since = _at(2, minute=0)
+            for minute in range(10):
+                ledger.append(_failed(_at(2, minute=minute), path=ul.PATH_GENERATION, card="card-a"))
+            for minute in range(6):
+                ledger.append(_failed(_at(2, minute=minute), path=ul.PATH_JUDGE, card="card-b"))
+
+            ul.save_streak_ack(
+                root,
+                ul.FailureStreakAck(
+                    path=ul.PATH_GENERATION,
+                    card="card-a",
+                    since=same_since,
+                    consecutive=10,
+                ),
+            )
+            summary = ul.summarize(
+                ledger,
+                days=1,
+                generation_card="card-a",
+                judge_card="card-b",
+                streak_acks=ul.load_streak_acks(root),
+            )
+            self.assertTrue(summary["failure_streaks"]["generation"]["acknowledged"])
+            self.assertFalse(summary["failure_streaks"]["judge"]["acknowledged"])
+            self.assertEqual(summary["failure_streak"]["consecutive"], 6)
+            self.assertFalse(summary["failure_streak"]["acknowledged"])
+
+            # 同张卡片跑两条线、同起点，也不能串线
+            for minute in range(6):
+                ledger.append(_failed(_at(2, minute=minute), path=ul.PATH_JUDGE, card="card-a"))
+            same_card = ul.summarize(
+                ledger,
+                days=1,
+                generation_card="card-a",
+                judge_card="card-a",
+                streak_acks=ul.load_streak_acks(root),
+            )
+            self.assertTrue(same_card["failure_streaks"]["generation"]["acknowledged"])
+            self.assertFalse(same_card["failure_streaks"]["judge"]["acknowledged"])
+
+            # 换卡后即便新卡同起点也不算已确认
+            for minute in range(6):
+                ledger.append(_failed(_at(2, minute=minute), path=ul.PATH_GENERATION, card="card-c"))
+            other_card = ul.summarize(
+                ledger,
+                days=1,
+                generation_card="card-c",
+                judge_card="card-b",
+                streak_acks=ul.load_streak_acks(root),
+            )
+            self.assertFalse(other_card["failure_streaks"]["generation"]["acknowledged"])
 
 
 class ActiveCardFailureStreakTest(unittest.TestCase):
@@ -757,11 +911,16 @@ class ActiveCardFailureStreakTest(unittest.TestCase):
             ledger = ul.UsageLedger(root, clock=lambda: _at(14))
             for minute in range(6):
                 ledger.append(_failed(_at(2, minute=minute), path=ul.PATH_JUDGE, card="c-judge"))
-            ul.save_streak_ack(root, ul.FailureStreakAck(since=_at(2, minute=0), consecutive=6))
+            ul.save_streak_ack(
+                root,
+                ul.FailureStreakAck(
+                    path=ul.PATH_JUDGE, card="c-judge", since=_at(2, minute=0), consecutive=6
+                ),
+            )
 
             s1 = ul.summarize(
                 ledger, days=1, generation_card="c-gen", judge_card="c-judge",
-                streak_ack=ul.load_streak_ack(root),
+                streak_acks=ul.load_streak_acks(root),
             )
             self.assertTrue(s1["failure_streak"]["acknowledged"])
 
@@ -770,7 +929,7 @@ class ActiveCardFailureStreakTest(unittest.TestCase):
                 ledger.append(_failed(_at(3, minute=minute), path=ul.PATH_GENERATION, card="c-gen"))
             s2 = ul.summarize(
                 ledger, days=1, generation_card="c-gen", judge_card="c-judge",
-                streak_ack=ul.load_streak_ack(root),
+                streak_acks=ul.load_streak_acks(root),
             )
             self.assertEqual(s2["failure_streak"]["since"], _at(3, minute=0).isoformat())
             self.assertEqual(s2["failure_streak"]["consecutive"], 7)

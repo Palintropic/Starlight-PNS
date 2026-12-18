@@ -131,6 +131,75 @@ describe('alertLines', () => {
     expect(alertLines(acked)).toEqual([]);
   });
 
+  it('shows unacknowledged line alerts per path even when the other longer line is acknowledged', () => {
+    const multi = summary({
+      failure_streak: {
+        consecutive: 6,
+        since: '2026-10-08T01:00:00+00:00',
+        last_failure: 'network',
+        alert: true,
+        alert_threshold: 6,
+        acknowledged: false,
+      },
+      failure_streaks: {
+        generation: {
+          card: 'card-a',
+          consecutive: 10,
+          since: '2026-10-08T00:00:00+00:00',
+          last_failure: 'payment',
+          alert: true,
+          alert_threshold: 6,
+          acknowledged: true,
+        },
+        judge: {
+          card: 'card-b',
+          consecutive: 6,
+          since: '2026-10-08T01:00:00+00:00',
+          last_failure: 'network',
+          alert: true,
+          alert_threshold: 6,
+          acknowledged: false,
+        },
+      },
+    });
+    const lines = alertLines(multi);
+    expect(lines).toHaveLength(1);
+    expect(lines[0].text).toContain('判分');
+    expect(lines[0].text).toContain('6 次');
+    expect(lines[0].text).toContain('连不上或超时');
+  });
+
+  it('shows both generation and judge alerts when both lines are unacknowledged', () => {
+    const both = summary({
+      failure_streaks: {
+        generation: {
+          card: 'card-a',
+          consecutive: 10,
+          since: '2026-10-08T00:00:00+00:00',
+          last_failure: 'payment',
+          alert: true,
+          alert_threshold: 6,
+          acknowledged: false,
+        },
+        judge: {
+          card: 'card-b',
+          consecutive: 6,
+          since: '2026-10-08T01:00:00+00:00',
+          last_failure: 'network',
+          alert: true,
+          alert_threshold: 6,
+          acknowledged: false,
+        },
+      },
+    });
+    const lines = alertLines(both);
+    expect(lines).toHaveLength(2);
+    expect(lines[0].text).toContain('生成');
+    expect(lines[0].text).toContain('10 次');
+    expect(lines[1].text).toContain('判分');
+    expect(lines[1].text).toContain('6 次');
+  });
+
   it('warns on a low estimated balance and on ledger write failures', () => {
     const lines = alertLines(
       summary({
@@ -232,6 +301,88 @@ describe('UsageAlert', () => {
     });
     expect(screen.getByRole('alert').textContent).toContain('说不了话');
     expect(screen.getByText('写入失败')).toBeTruthy();
+  });
+
+  it('sends path and since when acknowledging an individual line alert', async () => {
+    const both = summary({
+      failure_streak: {
+        consecutive: 10,
+        since: '2026-10-08T00:00:00+00:00',
+        last_failure: 'payment',
+        alert: true,
+        alert_threshold: 6,
+        acknowledged: false,
+      },
+      failure_streaks: {
+        generation: {
+          card: 'card-a',
+          consecutive: 10,
+          since: '2026-10-08T00:00:00+00:00',
+          last_failure: 'payment',
+          alert: true,
+          alert_threshold: 6,
+          acknowledged: false,
+        },
+        judge: {
+          card: 'card-b',
+          consecutive: 6,
+          since: '2026-10-08T01:00:00+00:00',
+          last_failure: 'network',
+          alert: true,
+          alert_threshold: 6,
+          acknowledged: false,
+        },
+      },
+    });
+    const judgeAcked = summary({
+      failure_streak: both.failure_streak,
+      failure_streaks: {
+        generation: both.failure_streaks!.generation,
+        judge: { ...both.failure_streaks!.judge, acknowledged: true },
+      },
+    });
+    vi.spyOn(api, 'fetchUsageSummary')
+      .mockResolvedValueOnce(both)
+      .mockResolvedValueOnce(judgeAcked);
+    const ackMock = vi.spyOn(api, 'acknowledgeFailureStreak').mockResolvedValue({
+      path: 'judge',
+      card: 'card-b',
+      since: '2026-10-08T01:00:00+00:00',
+      consecutive: 6,
+    });
+    await act(async () => {
+      renderAs(OPERATOR, <UsageAlert />);
+    });
+    const buttons = screen.getAllByRole('button', { name: '知道了' });
+    expect(buttons).toHaveLength(2);
+    await act(async () => {
+      fireEvent.click(buttons[1]);
+    });
+    expect(ackMock).toHaveBeenCalledWith('2026-10-08T01:00:00+00:00', 6, 'judge');
+    expect(screen.getAllByRole('button', { name: '知道了' })).toHaveLength(1);
+    expect(screen.getByRole('alert').textContent).toContain('生成');
+    expect(screen.getByRole('alert').textContent).not.toContain('判分');
+  });
+
+  it('serializes path into the ack POST body only when provided', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({ path: 'judge', card: 'card-b', since: '2026-10-08T01:00:00+00:00', consecutive: 6 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+    await api.acknowledgeFailureStreak('2026-10-08T01:00:00+00:00', 6, 'judge');
+    expect(JSON.parse(String(fetchSpy.mock.calls[0][1]?.body))).toEqual({
+      path: 'judge',
+      since: '2026-10-08T01:00:00+00:00',
+      consecutive: 6,
+    });
+    await api.acknowledgeFailureStreak('2026-10-08T01:00:00+00:00', 6);
+    expect(JSON.parse(String(fetchSpy.mock.calls[1][1]?.body))).toEqual({
+      since: '2026-10-08T01:00:00+00:00',
+      consecutive: 6,
+    });
   });
 });
 

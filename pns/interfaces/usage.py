@@ -24,7 +24,7 @@ from datetime import datetime
 from typing import Any, Dict, Optional, Tuple, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, StrictFloat, StrictInt
+from pydantic import BaseModel, StrictFloat, StrictInt, StrictStr
 
 from pns.runtime import content_registry, settings_files
 from pns.runtime.account_anchors import AccountAnchorError, account_views, save_account_anchor
@@ -35,10 +35,12 @@ from pns.runtime.usage_ledger import (
     DEFAULT_BALANCE_WARN_YUAN,
     DEFAULT_FAILURE_ALERT,
     LEGACY_CARD,
-    FailureStreakAck,
+    PATH_GENERATION,
+    SERVING_PATHS,
     StreakAckError,
-    load_streak_ack,
+    load_streak_acks,
     save_streak_ack,
+    select_top_failure_streak,
     summarize,
     validate_streak_ack,
 )
@@ -118,8 +120,10 @@ class BalanceAnchorRequest(BaseModel):
 
 
 class FailureStreakAckRequest(BaseModel):
-    # Strict：`"6"`、`true` 都不是连续失败次数。两个字段要么一起给（确认界面
-    # 当时看到的那一段和次数），要么都不给（确认账本此刻的当前失败段）。
+    # Strict：`"6"`、`true` 都不是连续失败次数；path 必须是生效线路名。
+    # since 和 consecutive 要么一起给（确认界面当时看到的那一段和次数），要么都不给
+    # （确认此刻当前段）；path 省略时按顶层告警线确认（兼容旧前端）。
+    path: Optional[StrictStr] = None
     since: Optional[datetime] = None
     consecutive: Optional[StrictInt] = None
 
@@ -145,7 +149,7 @@ def usage_summary(
         days=days,
         accounts=views,
         switched_at=read_switch(ledger.root),
-        streak_ack=load_streak_ack(ledger.root),
+        streak_acks=load_streak_acks(ledger.root),
         generation_card=gen_card,
         judge_card=judge_card,
         alert_threshold=settings.failure_alert,
@@ -204,32 +208,58 @@ def acknowledge_failure_streak(
     plane: WorldControlPlane = Depends(get_control_plane),
     settings: UsageSettings = Depends(get_usage_settings),
 ) -> Dict[str, Any]:
-    """记下操作者已经看过当前这段连续失败（起点 + 次数）。"""
+    """记下操作者已经看过某条线路当前这段连续失败（线路 + 卡片 + 起点 + 次数）。"""
     ledger = plane.usage_ledger
     now = ledger.now()
-    reported: Optional[FailureStreakAck] = None
+    requested_path: Optional[str] = None
+    if payload is not None and payload.path is not None:
+        if payload.path not in SERVING_PATHS:
+            raise HTTPException(
+                422, {"category": "invalid_streak_ack", "message": "线路必须是 generation 或 judge"}
+            )
+        requested_path = payload.path
+
+    reported_since: Optional[datetime] = None
+    reported_consecutive: Optional[int] = None
     if payload is not None and (payload.since is not None or payload.consecutive is not None):
         if payload.since is None or payload.consecutive is None:
             raise HTTPException(
                 422, {"category": "invalid_streak_ack", "message": "since 和 consecutive 要么一起给，要么都不给"}
             )
         try:
-            reported = validate_streak_ack(payload.since, payload.consecutive, now)
+            probe = validate_streak_ack(
+                requested_path or PATH_GENERATION,
+                LEGACY_CARD,
+                payload.since,
+                payload.consecutive,
+                now,
+            )
         except StreakAckError as e:
             raise HTTPException(422, {"category": "invalid_streak_ack", "message": str(e)}) from e
+        reported_since = probe.since
+        reported_consecutive = probe.consecutive
 
     gen_card, judge_card = _active_cards(plane)
-    current = summarize(
+    summary = summarize(
         ledger,
         days=1,
+        streak_acks=load_streak_acks(ledger.root),
         generation_card=gen_card,
         judge_card=judge_card,
         alert_threshold=settings.failure_alert,
         warn_yuan=settings.balance_warn_yuan,
         now=now,
-    )["failure_streak"]
+    )
+    failure_streaks = summary["failure_streaks"]
+    if requested_path is not None:
+        target_path = requested_path
+        current = failure_streaks[target_path]
+    else:
+        target_path, current = select_top_failure_streak(failure_streaks)
+    target_card = gen_card if target_path == PATH_GENERATION else judge_card
+
     if not current["since"] or current["consecutive"] <= 0:
-        if reported is not None:
+        if reported_since is not None:
             raise HTTPException(
                 409, {"category": "stale_streak_ack", "message": "界面看到的连续失败段已过时或已恢复，请刷新后再确认"}
             )
@@ -239,17 +269,17 @@ def acknowledge_failure_streak(
 
     current_since = datetime.fromisoformat(current["since"])
     current_consecutive = current["consecutive"]
-    if reported is not None:
-        if reported.since != current_since:
+    if reported_since is not None and reported_consecutive is not None:
+        if reported_since != current_since:
             raise HTTPException(
                 409, {"category": "stale_streak_ack", "message": "界面看到的连续失败段已过时，请刷新后再确认"}
             )
-        consecutive = min(reported.consecutive, current_consecutive)
+        consecutive = min(reported_consecutive, current_consecutive)
     else:
         consecutive = current_consecutive
 
     try:
-        ack = validate_streak_ack(current_since, consecutive, now)
+        ack = validate_streak_ack(target_path, target_card, current_since, consecutive, now)
     except StreakAckError as e:
         raise HTTPException(422, {"category": "invalid_streak_ack", "message": str(e)}) from e
 
