@@ -22,6 +22,7 @@
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -104,6 +105,15 @@ _STREAK_ACK_LOCK = threading.Lock()
 # 没有 account 字段的行（CFG-1 之前写的）都是 .env 那把 key 花的，归内建的 `env`
 # 账户（= provider_settings.ENV_ACCOUNT；这里不反向依赖配置模块）。
 LEGACY_ACCOUNT = "env"
+# 没有 card 字段的行（旧账本行）归内建的 `env` 卡片（= provider_settings.ENV_CARD）。
+LEGACY_CARD = "env"
+# 调用来源：持久世界（world）还是研究/模拟会话（simulate）。
+SOURCE_WORLD = "world"
+SOURCE_SIMULATE = "simulate"
+SOURCES = (SOURCE_WORLD, SOURCE_SIMULATE)
+# 历史研究/模拟会话行没有 source 字段，其 world_id 是 SessionRuntime 拼出的
+# `YYYYMMDD_HHMMSS_<scene_id>_<12位十六进制>`；新行直接带 source="simulate"。
+_SIMULATE_SESSION_ID_RE = re.compile(r"^\d{8}_\d{6}_.+_[0-9a-f]{12}$")
 # 只有这个币种的手填锚点会被减成"估算余额"：花费一律是人民币（CFG-1 §8.2）。
 SPEND_CURRENCY = "CNY"
 
@@ -345,6 +355,8 @@ class LedgerRecord:
     # 出自哪张模型卡片（`env` = .env 派生）。同一账户挂了好几张卡片时靠它分开；
     # 跟随时判分行的 line 是 judge、card 是实际用的那张生成卡片。
     card: Optional[str] = None
+    # 调用来源（"world" = 持久世界，"simulate" = 研究/模拟会话）；旧行没有。
+    source: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         usage = self.usage.to_dict() if self.usage is not None else {}
@@ -352,7 +364,7 @@ class LedgerRecord:
             key: value
             for key, value in (
                 ("line", self.line), ("account", self.account), ("host", self.host),
-                ("multiplier", self.multiplier), ("card", self.card),
+                ("multiplier", self.multiplier), ("card", self.card), ("source", self.source),
             )
             if value is not None
         }
@@ -425,9 +437,11 @@ def _record_from_dict(raw: Any) -> LedgerRecord:
         raise ValueError("strings")
     if cost is not None and (usage is None or prices is None):
         raise ValueError("consistency")
-    provenance = {key: raw.get(key) for key in ("line", "account", "host", "multiplier", "card")}
+    provenance = {key: raw.get(key) for key in ("line", "account", "host", "multiplier", "card", "source")}
     if not all(value is None or isinstance(value, str) for value in provenance.values()):
         raise ValueError("provenance")
+    if provenance["source"] is not None and provenance["source"] not in SOURCES:
+        raise ValueError("source")
     return LedgerRecord(
         at=_parse_at(raw.get("at")),
         world_id=strings[0],
@@ -612,6 +626,24 @@ def account_of(record: "LedgerRecord") -> str:
     return record.account if record.account is not None else LEGACY_ACCOUNT
 
 
+def card_of(record: "LedgerRecord") -> str:
+    """这条记录归属哪张模型卡片；没有 card 字段的旧行归内建 env 卡片。"""
+    return record.card if record.card else LEGACY_CARD
+
+
+def is_simulate_record(record: "LedgerRecord") -> bool:
+    """是否来自研究/模拟会话（不混进持久世界的断供告警）。
+
+    新行看显式的 source 字段；历史没有 source 字段的行按 SessionRuntime 的
+    session_id 形态（YYYYMMDD_HHMMSS_<scene>_<12hex>）识别。
+    """
+    if record.source == SOURCE_SIMULATE:
+        return True
+    if record.source == SOURCE_WORLD:
+        return False
+    return bool(_SIMULATE_SESSION_ID_RE.match(record.world_id))
+
+
 def validate_anchor(balance_yuan: Any, at: Optional[datetime], now: datetime) -> BalanceAnchor:
     if type(balance_yuan) not in (int, float) or not math.isfinite(balance_yuan):
         raise AnchorError("余额必须是有限的数字")
@@ -751,17 +783,32 @@ def is_streak_acknowledged(
 # ── 汇总 ─────────────────────────────────────────────────────────────────
 
 
-def failure_streak(records: Iterable[LedgerRecord]) -> Dict[str, Any]:
+def failure_streak(
+    records: Iterable[LedgerRecord],
+    *,
+    card: Optional[str] = None,
+    path: Optional[str] = None,
+    exclude_simulate: bool = True,
+) -> Dict[str, Any]:
     """最近一次 operation=ok 之后的连续不成功段。
 
     只有 ok 能归零：拿到 HTTP 200 但没文本、被过滤、判分解析失败，世界一样
     是哑的。`records` 必须已按 `at` 排好。
 
     续命（`warm`）不算：它成功不代表世界能说话，它失败也不代表世界哑了。
+    给了 `card` / `path` 时只看归属该卡片（card=None 当 env）与该路径的记录；
+    研究/模拟会话的记录默认不计入世界的断供告警。
     """
     tail: List[LedgerRecord] = []
     for record in records:
-        if record.path not in SERVING_PATHS:
+        if path is not None:
+            if record.path != path:
+                continue
+        elif record.path not in SERVING_PATHS:
+            continue
+        if exclude_simulate and is_simulate_record(record):
+            continue
+        if card is not None and card_of(record) != card:
             continue
         if record.operation == OPERATION_OK:
             tail = []
@@ -776,6 +823,38 @@ def failure_streak(records: Iterable[LedgerRecord]) -> Dict[str, Any]:
         "since": tail[0].at.astimezone(timezone.utc).isoformat(),
         "last_failure": last_failure,
     }
+
+
+def _is_more_severe(candidate: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
+    """比较两段连续失败谁更严重：次数多的更严重；次数相同时起点更早的更严重。"""
+    cand_n = candidate["consecutive"]
+    curr_n = current["consecutive"]
+    if cand_n != curr_n:
+        return cand_n > curr_n
+    if cand_n <= 0:
+        return False
+    return _parse_at(candidate["since"]) < _parse_at(current["since"])
+
+
+def _has_serving_ok(
+    records: Iterable[LedgerRecord],
+    *,
+    path: str,
+    card: Optional[str],
+    now: datetime,
+) -> bool:
+    for record in records:
+        if record.at > now:
+            continue
+        if record.path != path:
+            continue
+        if is_simulate_record(record):
+            continue
+        if card is not None and card_of(record) != card:
+            continue
+        if record.operation == OPERATION_OK:
+            return True
+    return False
 
 
 def _blank_bucket() -> Dict[str, Any]:
@@ -906,6 +985,8 @@ def summarize(
     accounts: Optional[Mapping[str, AccountView]] = None,
     switched_at: Optional[datetime] = None,
     streak_ack: Optional[FailureStreakAck] = None,
+    generation_card: Optional[str] = None,
+    judge_card: Optional[str] = None,
     alert_threshold: int = DEFAULT_FAILURE_ALERT,
     warn_yuan: float = DEFAULT_BALANCE_WARN_YUAN,
     now: Optional[datetime] = None,
@@ -915,14 +996,19 @@ def summarize(
     给了 `accounts`（CFG-1）：余额按账户算，每个账户只扣归属它的行；顶层的
     `balance` 是 `env` 账户那一份、沿用旧形状，给还没改的界面用。`anchor` 被忽略。
     没给 `accounts`：旧行为，一个锚点扣全部行。
+
+    连续失败按生成 / 判分两条线各自过滤（各自按当前生效卡片 + 各自 path，排除
+    研究/模拟会话）；顶层 `failure_streak` 报更严重的那一段（形状不变），
+    `failure_streaks` 分别列出两条线的结果。
     """
     now = now or ledger.now()
     today = now.astimezone(BEIJING).date()
     first_day = today - timedelta(days=max(days, 1) - 1)
     window_start = datetime.combine(first_day, datetime.min.time(), BEIJING)
 
-    # 只读需要的那几天：窗口起点和锚点里更早的那个。连续失败段如果一直延伸到
-    # 读取范围的开头，说明更早的文件里可能还有，才往前补读整本账。
+    # 只读需要的那几天：窗口起点和锚点里更早的那个。若任一条生效线的连续失败段
+    # 在读取范围内还没遇到 ok，说明更早的文件里可能还有，按天往前补读直到两条线
+    # 都见到 ok 或读完账本。
     if accounts is not None:
         env_view = accounts.get(LEGACY_ACCOUNT)
         anchor = env_view.anchor if env_view is not None else None
@@ -932,12 +1018,29 @@ def summarize(
     read_from = min([window_start] + [a.at for a in anchors])
     read_from = datetime.combine(read_from.astimezone(BEIJING).date(), datetime.min.time(), BEIJING)
     all_records, corrupt = ledger.read(since=read_from)
-    if not any(
-        r.operation == OPERATION_OK and r.path in SERVING_PATHS for r in all_records
-    ):
-        days = ledger._days()
-        if days and days[0] < read_from.date():
-            all_records, corrupt = ledger.read()
+    need_paths = [
+        (path, card)
+        for path, card in ((PATH_GENERATION, generation_card), (PATH_JUDGE, judge_card))
+        if not _has_serving_ok(all_records, path=path, card=card, now=now)
+    ]
+    if need_paths:
+        older_days = [d for d in ledger._days() if d < read_from.date()]
+        extra_records: List[LedgerRecord] = []
+        for day in reversed(older_days):
+            day_start = datetime.combine(day, datetime.min.time(), BEIJING)
+            day_records, day_corrupt = ledger.read(since=day_start, until_day=day)
+            extra_records.extend(day_records)
+            corrupt += day_corrupt
+            need_paths = [
+                (path, card)
+                for path, card in need_paths
+                if not _has_serving_ok(day_records, path=path, card=card, now=now)
+            ]
+            if not need_paths:
+                break
+        if extra_records:
+            all_records = extra_records + all_records
+            all_records.sort(key=_order)
     # 时钟跳回、或者有人手写了未来的行：还没发生的调用不算。
     all_records = [r for r in all_records if r.at <= now]
     window = [r for r in all_records if r.at >= window_start]
@@ -963,10 +1066,23 @@ def summarize(
     def finish_all(table: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
         return {key: _finish(table[key]) for key in sorted(table)}
 
-    streak = failure_streak(all_records)
-    streak["alert"] = streak["consecutive"] >= alert_threshold
-    streak["alert_threshold"] = alert_threshold
-    streak["acknowledged"] = is_streak_acknowledged(streak, streak_ack)
+    def _decorate(raw: Dict[str, Any]) -> Dict[str, Any]:
+        decorated = {
+            **raw,
+            "alert": raw["consecutive"] >= alert_threshold,
+            "alert_threshold": alert_threshold,
+        }
+        decorated["acknowledged"] = is_streak_acknowledged(decorated, streak_ack)
+        return decorated
+
+    gen_raw = failure_streak(all_records, card=generation_card, path=PATH_GENERATION)
+    judge_raw = failure_streak(all_records, card=judge_card, path=PATH_JUDGE)
+    worst_raw = judge_raw if _is_more_severe(judge_raw, gen_raw) else gen_raw
+    streak = _decorate(worst_raw)
+    failure_streaks = {
+        PATH_GENERATION: {"card": generation_card, **_decorate(gen_raw)},
+        PATH_JUDGE: {"card": judge_card, **_decorate(judge_raw)},
+    }
     earliest = ledger.earliest() if anchors else None
     balance_rows = all_records
     balances = None
@@ -993,6 +1109,7 @@ def summarize(
         "by_character": finish_all(by_character),
         "by_account": finish_all(by_account),
         "failure_streak": streak,
+        "failure_streaks": failure_streaks,
         "balance": balance_estimate(
             balance_rows,
             anchor,
@@ -1009,6 +1126,10 @@ __all__ = [
     "BEIJING",
     "BILLING_UNCERTAIN",
     "LEGACY_ACCOUNT",
+    "LEGACY_CARD",
+    "SOURCES",
+    "SOURCE_SIMULATE",
+    "SOURCE_WORLD",
     "STREAK_ACK_FILE",
     "AccountView",
     "AnchorError",
@@ -1022,9 +1143,11 @@ __all__ = [
     "account_balance",
     "account_of",
     "balance_estimate",
+    "card_of",
     "classify_failure",
     "estimate_cost",
     "failure_streak",
+    "is_simulate_record",
     "is_streak_acknowledged",
     "load_anchor",
     "load_streak_ack",

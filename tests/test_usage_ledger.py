@@ -36,18 +36,25 @@ def _at(hour, minute=0, day=8):
 
 def _record(at, *, operation=ul.OPERATION_OK, transport=ul.TRANSPORT_RESPONSE,
             failure=None, usage=ul.Usage(100, 0, 900, 50), prices=MIMO_PRO,
-            character="kanade", path=ul.PATH_GENERATION, world="yoake-mae"):
+            character="kanade", path=ul.PATH_GENERATION, world="yoake-mae",
+            card=None, source=None):
+    kwargs = {"card": card}
+    if source is not None:
+        kwargs["source"] = source
     return ul.LedgerRecord(
         at=at, world_id=world, character_id=character, path=path,
         model="mimo-v2.5-pro", protocol="anthropic", transport=transport,
         failure=failure, operation=operation, usage=usage, prices=prices,
         cost_yuan=ul.estimate_cost(usage, prices),
+        **kwargs,
     )
 
 
-def _failed(at, failure=ul.FAILURE_PAYMENT):
+def _failed(at, failure=ul.FAILURE_PAYMENT, *, path=ul.PATH_GENERATION,
+            world="yoake-mae", card=None, source=None):
     return _record(at, operation=ul.OPERATION_FAILED, transport=ul.TRANSPORT_ERROR,
-                   failure=failure, usage=None)
+                   failure=failure, usage=None, path=path, world=world, card=card,
+                   source=source)
 
 
 def _status_error(code, sdk="anthropic"):
@@ -499,9 +506,23 @@ class BoundedReadTest(unittest.TestCase):
         self.ledger.append(_record(_at(1, day=3)))
         self._poison(3)
         self.ledger.append(_record(_at(1, day=20)))
+        self.ledger.append(_record(_at(1, minute=1, day=20), path=ul.PATH_JUDGE))
         summary = ul.summarize(self.ledger, days=1, anchor=None)
         self.assertEqual(summary["corrupt_lines"], 0)
-        self.assertEqual(summary["total"]["calls"], 1)
+        self.assertEqual(summary["total"]["calls"], 2)
+
+    def test_judge_streak_older_than_window_found_despite_generation_ok_today(self):
+        self.ledger.append(_record(_at(1, day=10), path=ul.PATH_JUDGE, card="c-judge"))
+        for day in range(11, 20):
+            self.ledger.append(_failed(_at(2, day=day), path=ul.PATH_JUDGE, card="c-judge"))
+        self.ledger.append(_record(_at(3, day=20), path=ul.PATH_GENERATION, card="c-gen"))
+        summary = ul.summarize(
+            self.ledger, days=1, anchor=None, generation_card="c-gen", judge_card="c-judge"
+        )
+        self.assertEqual(summary["failure_streaks"]["generation"]["consecutive"], 0)
+        self.assertEqual(summary["failure_streaks"]["judge"]["consecutive"], 9)
+        self.assertEqual(summary["failure_streak"]["consecutive"], 9)
+        self.assertEqual(summary["failure_streak"]["since"], _at(2, day=11).isoformat())
 
     def test_a_streak_older_than_the_window_is_still_found(self):
         self.ledger.append(_record(_at(1, day=10)))
@@ -606,6 +627,154 @@ class FailureStreakAckTest(unittest.TestCase):
             self.assertEqual(s4["failure_streak"]["consecutive"], 6)
             self.assertTrue(s4["failure_streak"]["alert"])
             self.assertFalse(s4["failure_streak"]["acknowledged"])
+
+
+class ActiveCardFailureStreakTest(unittest.TestCase):
+    """按当前生效卡片 + 生成/判分两条线各自计算连续失败，排除研究/模拟会话。"""
+
+    def test_card_of_maps_none_to_env(self):
+        legacy = _failed(_at(1), card=None)
+        explicit = _failed(_at(2), card="c-alpha")
+        self.assertEqual(ul.card_of(legacy), ul.LEGACY_CARD)
+        self.assertEqual(ul.card_of(explicit), "c-alpha")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ul.UsageLedger(Path(tmp), clock=lambda: _at(14))
+            for minute in range(6):
+                ledger.append(_failed(_at(1, minute=minute), card=None))
+            env_summary = ul.summarize(
+                ledger, days=1, generation_card="env", judge_card="env"
+            )
+            self.assertEqual(env_summary["failure_streak"]["consecutive"], 6)
+            self.assertTrue(env_summary["failure_streak"]["alert"])
+
+            other_summary = ul.summarize(
+                ledger, days=1, generation_card="c-alpha", judge_card="c-alpha"
+            )
+            self.assertEqual(other_summary["failure_streak"]["consecutive"], 0)
+            self.assertFalse(other_summary["failure_streak"]["alert"])
+
+            # 显式 card="env" 的成功可以清掉旧行 card=None 的连续失败
+            ledger.append(_record(_at(2), card="env"))
+            cleared = ul.summarize(
+                ledger, days=1, generation_card="env", judge_card="env"
+            )
+            self.assertEqual(cleared["failure_streak"]["consecutive"], 0)
+
+    def test_old_card_failures_stop_alerting_after_card_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ul.UsageLedger(Path(tmp), clock=lambda: _at(14))
+            for minute in range(6):
+                ledger.append(_failed(_at(2, minute=minute), card="c-old"))
+            before = ul.summarize(
+                ledger, days=1, generation_card="c-old", judge_card="c-old"
+            )
+            self.assertEqual(before["failure_streak"]["consecutive"], 6)
+            self.assertTrue(before["failure_streak"]["alert"])
+
+            after = ul.summarize(
+                ledger, days=1, generation_card="c-new", judge_card="c-new"
+            )
+            self.assertEqual(after["failure_streak"]["consecutive"], 0)
+            self.assertFalse(after["failure_streak"]["alert"])
+            self.assertIsNone(after["failure_streak"]["since"])
+            self.assertEqual(after["failure_streaks"]["generation"]["card"], "c-new")
+            self.assertEqual(after["failure_streaks"]["generation"]["consecutive"], 0)
+
+    def test_generation_success_does_not_clear_judge_failure_streak(self):
+        for gen_card, judge_card in (("c-gen", "c-judge"), ("c-same", "c-same")):
+            with self.subTest(gen_card=gen_card, judge_card=judge_card), tempfile.TemporaryDirectory() as tmp:
+                ledger = ul.UsageLedger(Path(tmp), clock=lambda: _at(14))
+                for minute in range(6):
+                    ledger.append(
+                        _failed(_at(2, minute=minute), path=ul.PATH_JUDGE, card=judge_card)
+                    )
+                ledger.append(_record(_at(3), path=ul.PATH_GENERATION, card=gen_card))
+
+                summary = ul.summarize(
+                    ledger, days=1, generation_card=gen_card, judge_card=judge_card
+                )
+                self.assertEqual(summary["failure_streaks"]["generation"]["consecutive"], 0)
+                self.assertEqual(summary["failure_streaks"]["judge"]["consecutive"], 6)
+                self.assertTrue(summary["failure_streaks"]["judge"]["alert"])
+                self.assertEqual(summary["failure_streak"]["consecutive"], 6)
+                self.assertTrue(summary["failure_streak"]["alert"])
+                self.assertEqual(summary["failure_streak"]["since"], _at(2, minute=0).isoformat())
+                self.assertEqual(
+                    set(summary["failure_streak"]),
+                    {"consecutive", "since", "last_failure", "alert", "alert_threshold", "acknowledged"},
+                )
+
+    def test_summary_picks_more_severe_line_and_breaks_ties_by_earlier_since(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ul.UsageLedger(Path(tmp), clock=lambda: _at(14))
+            for minute in range(3):
+                ledger.append(_failed(_at(2, minute=minute), path=ul.PATH_GENERATION, card="c-gen"))
+            for minute in range(7):
+                ledger.append(_failed(_at(3, minute=minute), path=ul.PATH_JUDGE, card="c-judge"))
+            s1 = ul.summarize(ledger, days=1, generation_card="c-gen", judge_card="c-judge")
+            self.assertEqual(s1["failure_streak"]["consecutive"], 7)
+            self.assertEqual(s1["failure_streak"]["since"], _at(3, minute=0).isoformat())
+            self.assertEqual(s1["failure_streaks"]["generation"]["consecutive"], 3)
+            self.assertEqual(s1["failure_streaks"]["judge"]["consecutive"], 7)
+
+            # 生成补到同样 7 次，但起点更早（02:00 < 03:00）：汇总报更早起点的那一段
+            for minute in range(3, 7):
+                ledger.append(_failed(_at(2, minute=minute), path=ul.PATH_GENERATION, card="c-gen"))
+            s2 = ul.summarize(ledger, days=1, generation_card="c-gen", judge_card="c-judge")
+            self.assertEqual(s2["failure_streak"]["consecutive"], 7)
+            self.assertEqual(s2["failure_streak"]["since"], _at(2, minute=0).isoformat())
+
+    def test_simulate_session_records_excluded_from_world_failure_streak(self):
+        sim_session_id = "20261008_120000_nightcord_0123456789ab"
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = ul.UsageLedger(Path(tmp), clock=lambda: _at(14))
+            # 显式标记 source="simulate" 与历史无 source 但带 session_id 的模拟会话失败都不染红世界
+            for minute in range(3):
+                ledger.append(
+                    _failed(_at(1, minute=minute), world=sim_session_id, card="c-gen", source=ul.SOURCE_SIMULATE)
+                )
+            for minute in range(3, 6):
+                ledger.append(
+                    _failed(_at(1, minute=minute), world=sim_session_id, card="c-gen", source=None)
+                )
+            s_sim = ul.summarize(ledger, days=1, generation_card="c-gen", judge_card="c-gen")
+            self.assertEqual(s_sim["total"]["failed"], 6)
+            self.assertEqual(s_sim["failure_streak"]["consecutive"], 0)
+            self.assertFalse(s_sim["failure_streak"]["alert"])
+
+            # 真实世界失败后，模拟会话的成功也不能洗白世界的告警
+            for minute in range(6):
+                ledger.append(_failed(_at(2, minute=minute), world="yoake-mae", card="c-gen", source=ul.SOURCE_WORLD))
+            ledger.append(_record(_at(3), world=sim_session_id, card="c-gen", source=ul.SOURCE_SIMULATE))
+            s_world = ul.summarize(ledger, days=1, generation_card="c-gen", judge_card="c-gen")
+            self.assertEqual(s_world["failure_streak"]["consecutive"], 6)
+            self.assertTrue(s_world["failure_streak"]["alert"])
+
+    def test_ack_follows_active_line_since_and_consecutive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = ul.UsageLedger(root, clock=lambda: _at(14))
+            for minute in range(6):
+                ledger.append(_failed(_at(2, minute=minute), path=ul.PATH_JUDGE, card="c-judge"))
+            ul.save_streak_ack(root, ul.FailureStreakAck(since=_at(2, minute=0), consecutive=6))
+
+            s1 = ul.summarize(
+                ledger, days=1, generation_card="c-gen", judge_card="c-judge",
+                streak_ack=ul.load_streak_ack(root),
+            )
+            self.assertTrue(s1["failure_streak"]["acknowledged"])
+
+            # 生成线后来出现更严重的一段（7 次）：顶层 since 切换，acknowledged 变回 False
+            for minute in range(7):
+                ledger.append(_failed(_at(3, minute=minute), path=ul.PATH_GENERATION, card="c-gen"))
+            s2 = ul.summarize(
+                ledger, days=1, generation_card="c-gen", judge_card="c-judge",
+                streak_ack=ul.load_streak_ack(root),
+            )
+            self.assertEqual(s2["failure_streak"]["since"], _at(3, minute=0).isoformat())
+            self.assertEqual(s2["failure_streak"]["consecutive"], 7)
+            self.assertFalse(s2["failure_streak"]["acknowledged"])
 
 
 if __name__ == "__main__":

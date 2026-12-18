@@ -802,6 +802,10 @@ export interface UsageFailureStreak {
   acknowledged?: boolean;
 }
 
+export interface UsageLineFailureStreak extends UsageFailureStreak {
+  card: string | null;
+}
+
 export interface FailureStreakAck {
   since: string;
   consecutive: number;
@@ -852,6 +856,8 @@ export interface UsageSummary {
   by_character: Record<string, UsageBucket>;
   by_account?: Record<string, UsageBucket>;
   failure_streak: UsageFailureStreak;
+  /** 生成与判分两条生效线各自的连续失败段；旧服务端没有这个字段。 */
+  failure_streaks?: Record<'generation' | 'judge', UsageLineFailureStreak>;
   /** `env` 账户那一份（旧形状）。 */
   balance: UsageBalance | null;
   /** 每个计费账户一份；旧服务端没有这个字段。 */

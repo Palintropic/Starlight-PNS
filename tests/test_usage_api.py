@@ -7,6 +7,7 @@
 #   4. 阈值环境变量写错了，进程起不来。
 #
 # 运行: python -m unittest discover -s tests -p test_usage_api.py
+import dataclasses
 import os
 import tempfile
 import unittest
@@ -21,12 +22,21 @@ from pns.runtime import content_registry
 from pns.runtime import usage_ledger as ul
 
 
-def _failed(at):
+def _failed(at, *, path=ul.PATH_GENERATION, card=None, world_id="yoake-mae"):
     return ul.LedgerRecord(
-        at=at, world_id="yoake-mae", character_id="kanade", path=ul.PATH_GENERATION,
+        at=at, world_id=world_id, character_id="kanade", path=path,
         model="mimo-v2.5-pro", protocol="anthropic", transport=ul.TRANSPORT_ERROR,
         failure=ul.FAILURE_PAYMENT, operation=ul.OPERATION_FAILED, usage=None,
-        prices=None, cost_yuan=None,
+        prices=None, cost_yuan=None, card=card,
+    )
+
+
+def _ok(at, *, path=ul.PATH_GENERATION, card=None, world_id="yoake-mae"):
+    return ul.LedgerRecord(
+        at=at, world_id=world_id, character_id="kanade", path=path,
+        model="mimo-v2.5-pro", protocol="anthropic", transport=ul.TRANSPORT_RESPONSE,
+        failure=None, operation=ul.OPERATION_OK, usage=ul.Usage(10, 0, 0, 5),
+        prices=None, cost_yuan=None, card=card,
     )
 
 
@@ -175,6 +185,63 @@ class UsageApiTests(ApiTestCase):
         summary = operator.get("/api/usage/summary").json()["failure_streak"]
         self.assertTrue(summary["alert"])
         self.assertFalse(summary["acknowledged"])
+
+    def _with_active_cards(self, gen_card: str, judge_card: str):
+        base = self.registry
+        models = dataclasses.replace(
+            base.models,
+            generation=dataclasses.replace(base.models.generation, card=gen_card),
+            judge=dataclasses.replace(base.models.judge, card=judge_card),
+        )
+        switched = dataclasses.replace(base, models=models)
+        self.plane._registry_provider = lambda: switched
+
+    def test_summary_filters_failure_streak_by_active_cards_and_splits_lines(self):
+        ledger = self.plane.usage_ledger
+        now = datetime.now(timezone.utc)
+        observer = self.as_observer()
+        operator = self.as_operator()
+
+        # 默认生效 env 卡：旧行 card=None 归 env
+        for minutes in range(12, 6, -1):
+            ledger.append(_failed(now - timedelta(minutes=minutes), card=None))
+        s_env = observer.get("/api/usage/summary").json()
+        self.assertEqual(s_env["failure_streak"]["consecutive"], 6)
+        self.assertTrue(s_env["failure_streak"]["alert"])
+        self.assertEqual(s_env["failure_streaks"]["generation"]["card"], "env")
+        self.assertEqual(s_env["failure_streaks"]["judge"]["card"], "env")
+
+        # 切到新卡后，旧 env 卡的失败不再亮
+        self._with_active_cards("c-gen", "c-judge")
+        s_switched = observer.get("/api/usage/summary").json()
+        self.assertEqual(s_switched["failure_streak"]["consecutive"], 0)
+        self.assertFalse(s_switched["failure_streak"]["alert"])
+        self.assertEqual(s_switched["failure_streaks"]["generation"]["card"], "c-gen")
+        self.assertEqual(s_switched["failure_streaks"]["judge"]["card"], "c-judge")
+
+        # 判分卡连续失败 6 次后，生成卡成功一次不能清掉判分卡的告警
+        for minutes in range(6, 0, -1):
+            ledger.append(
+                _failed(now - timedelta(minutes=minutes), path=ul.PATH_JUDGE, card="c-judge")
+            )
+        ledger.append(_ok(now - timedelta(seconds=10), path=ul.PATH_GENERATION, card="c-gen"))
+        s_judge = observer.get("/api/usage/summary").json()
+        self.assertEqual(s_judge["failure_streaks"]["generation"]["consecutive"], 0)
+        self.assertEqual(s_judge["failure_streaks"]["judge"]["consecutive"], 6)
+        self.assertEqual(s_judge["failure_streak"]["consecutive"], 6)
+        self.assertTrue(s_judge["failure_streak"]["alert"])
+
+        # ack 跟着新的活跃段走（无 body 确认当前判分段）
+        self.assertEqual(operator.post("/api/usage/failure-streak/ack").status_code, 200)
+        s_acked = observer.get("/api/usage/summary").json()
+        self.assertTrue(s_acked["failure_streak"]["acknowledged"])
+
+        # 再把判分卡切走：告警归零、不再亮
+        self._with_active_cards("c-gen", "c-judge-2")
+        s_after = observer.get("/api/usage/summary").json()
+        self.assertEqual(s_after["failure_streak"]["consecutive"], 0)
+        self.assertFalse(s_after["failure_streak"]["alert"])
+        self.assertFalse(s_after["failure_streak"]["acknowledged"])
 
 
 class UsageSettingsTests(unittest.TestCase):

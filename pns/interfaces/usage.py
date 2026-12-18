@@ -21,11 +21,10 @@ import math
 import os
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, StrictFloat, StrictInt
-from typing import Union
 
 from pns.runtime import content_registry, settings_files
 from pns.runtime.account_anchors import AccountAnchorError, account_views, save_account_anchor
@@ -35,6 +34,7 @@ from pns.runtime.provider_settings import ENV_ACCOUNT, ProviderSettingsError, lo
 from pns.runtime.usage_ledger import (
     DEFAULT_BALANCE_WARN_YUAN,
     DEFAULT_FAILURE_ALERT,
+    LEGACY_CARD,
     StreakAckError,
     load_streak_ack,
     save_streak_ack,
@@ -99,6 +99,14 @@ def get_usage_settings(request: Request) -> UsageSettings:
     return settings if isinstance(settings, UsageSettings) else UsageSettings()
 
 
+def _active_cards(plane: WorldControlPlane) -> Tuple[str, str]:
+    models = plane.registry().models
+    return (
+        models.generation.card or LEGACY_CARD,
+        models.judge.card or LEGACY_CARD,
+    )
+
+
 class BalanceAnchorRequest(BaseModel):
     # Strict：`"100"`、`true` 都不是余额。数额是账户原币种；`balance_yuan` 是旧
     # 面板的字段名，和 `balance` 只能给一个。
@@ -130,12 +138,15 @@ def usage_summary(
         # 账户目录或锚点文件读不出来：用量照给，余额一个都不估（不退回"一个锚点
         # 扣全部行"），并且说出来。
         views, unavailable = {}, True
+    gen_card, judge_card = _active_cards(plane)
     summary = summarize(
         ledger,
         days=days,
         accounts=views,
         switched_at=read_switch(ledger.root),
         streak_ack=load_streak_ack(ledger.root),
+        generation_card=gen_card,
+        judge_card=judge_card,
         alert_threshold=settings.failure_alert,
         warn_yuan=settings.balance_warn_yuan,
     )
@@ -196,9 +207,12 @@ def acknowledge_failure_streak(
     ledger = plane.usage_ledger
     now = ledger.now()
     if payload is None or (payload.since is None and payload.consecutive is None):
+        gen_card, judge_card = _active_cards(plane)
         current = summarize(
             ledger,
             days=1,
+            generation_card=gen_card,
+            judge_card=judge_card,
             alert_threshold=settings.failure_alert,
             warn_yuan=settings.balance_warn_yuan,
             now=now,
