@@ -300,6 +300,78 @@ class ClosedWorldStatusMetaTests(SegmentTestCase):
         ):
             self.assertEqual(self.store.load_status("nightcord").revision, 3)
 
+    def test_meta_replace_interrupt_with_cleanup_failure_reports_residue(self):
+        world = self.created()
+        self.addCleanup(world.close)
+        real_replace = os.replace
+        real_unlink = os.unlink
+
+        # (a) 直接 store.save()：meta replace 遇 KeyboardInterrupt 且 unlink 失败，
+        #     中断继续传播，同时残留路径通过异常 .residue（及 __notes__）交给上层。
+        seen_tmp = []
+
+        def interrupt_meta_replace(src, dst):
+            if Path(dst).name == FileWorldStore.META_NAME:
+                seen_tmp.append(str(src))
+                raise KeyboardInterrupt("SIGINT during meta replace")
+            return real_replace(src, dst)
+
+        def fail_meta_tmp_unlink(path, *args, **kwargs):
+            if str(path) in seen_tmp:
+                raise OSError("read-only filesystem")
+            return real_unlink(path, *args, **kwargs)
+
+        archive2 = WorldArchive.capture("nightcord", world.state, revision=2)
+        with patch.object(
+            store_mod.os, "replace", side_effect=interrupt_meta_replace
+        ), patch.object(
+            store_mod.os, "unlink", side_effect=fail_meta_tmp_unlink
+        ):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                self.store.save(archive2)
+
+        self.assertEqual(len(seen_tmp), 1)
+        meta_tmp = seen_tmp[0]
+        self.assertEqual(caught.exception.residue, (meta_tmp,))
+        self.assertTrue(
+            any(meta_tmp in note for note in getattr(caught.exception, "__notes__", ()))
+        )
+        self.assertEqual(self.store.residue("nightcord"), (meta_tmp,))
+        self.assertEqual(self.store.load("nightcord", history=False).revision, 2)
+        real_unlink(meta_tmp)
+
+        # (b) 经由 world.checkpoint()：同样传播 KeyboardInterrupt 并带回 .residue，
+        #     且生命周期层按磁盘已落盘对账，不把修订号留在旧版。
+        seen_tmp.clear()
+        world.state.scheduler.advance_by(5)
+        with patch.object(
+            store_mod.os, "replace", side_effect=interrupt_meta_replace
+        ), patch.object(
+            store_mod.os, "unlink", side_effect=fail_meta_tmp_unlink
+        ):
+            with self.assertRaises(KeyboardInterrupt) as caught_cp:
+                world.checkpoint()
+
+        self.assertEqual(len(seen_tmp), 1)
+        cp_meta_tmp = seen_tmp[0]
+        self.assertEqual(caught_cp.exception.residue, (cp_meta_tmp,))
+        self.assertIn(cp_meta_tmp, world.status()["residue"])
+        self.assertEqual(world.revision, self.archive_json()["revision"])
+        self.assertFalse(world.status()["durable"])
+        real_unlink(cp_meta_tmp)
+
+        # (c) 中断时若 unlink 清理成功，中断仍传播且 .residue 为空元组。
+        seen_tmp.clear()
+        archive_next = WorldArchive.capture(
+            "nightcord", world.state, revision=world.revision + 1
+        )
+        with patch.object(store_mod.os, "replace", side_effect=interrupt_meta_replace):
+            with self.assertRaises(KeyboardInterrupt) as caught_clean:
+                self.store.save(archive_next)
+
+        self.assertEqual(caught_clean.exception.residue, ())
+        self.assertEqual(self.store.residue("nightcord"), ())
+
     # ── 3. 逐字段等价测试 ───────────────────────────────────────────────
     def test_fast_path_equals_full_load_with_segments_time_events_and_residue(self):
         world = self.sealed_world(hours=30)

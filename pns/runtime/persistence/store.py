@@ -888,9 +888,11 @@ class FileWorldStore(WorldStore):
                 self._sync_dir_best_effort(directory)
         except Exception:
             return self._discard(meta_tmp) if meta_tmp is not None else ()
-        except BaseException:
-            if meta_tmp is not None:
-                self._discard(meta_tmp)
+        except BaseException as e:
+            residue = self._discard(meta_tmp) if meta_tmp is not None else ()
+            e.residue = tuple(getattr(e, "residue", ())) + residue
+            if residue and hasattr(e, "add_note"):
+                e.add_note(f"残留待处理: {', '.join(residue)}")
             raise
         return ()
 
