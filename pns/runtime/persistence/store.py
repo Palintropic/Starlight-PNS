@@ -894,7 +894,8 @@ class FileWorldStore(WorldStore):
             or old_status.revision != archive.revision
             or old_status.clock != archive.clock
             or old_status.saved_at != archive.saved_at
-            or old_status.segments != archive.segments
+            or [s.to_dict() for s in old_status.segments]
+            != [s.to_dict() for s in archive.segments]
         ):
             return False
 

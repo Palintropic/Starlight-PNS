@@ -12,6 +12,7 @@
 #
 # 运行: python -m unittest discover -s tests -p test_closed_world_status_meta.py -v
 import builtins
+import dataclasses
 import hashlib
 import io
 import json
@@ -915,6 +916,52 @@ class ClosedWorldStatusMetaTests(SegmentTestCase):
             status = self.store.load_status("gapvalid")
         self.assertEqual(calls, [("gapvalid", False)])
         self.assertEqual(status.time_events["records"][0]["at_wall"], alt_wall)
+
+    def test_conflict_check_compares_segments_by_content_not_container_type(self):
+        # segments 用 list 而不是 tuple 时，序列化结果完全一样；冲突判定不能因为
+        # () != [] 就判「不冲突」而留下能误放行的旧 meta。
+        world = self.created("seglist")
+        world.runtime.set_quiet_time_events(False)
+        world.state.metadata["bulk_padding"] = "P" * (260 * 1024)
+        world.state.world_state.metadata["bulk_padding"] = "Q" * (440 * 1024)
+        world.checkpoint()
+        base_state = world.state
+        world.close()
+
+        meta_file = self.meta_path("seglist")
+        baseline = self.store.load("seglist", history=False)
+        orig_wall = baseline.state["time_events"]["records"][0]["at_wall"]
+        alt_wall = orig_wall[:-1] + ("0" if orig_wall[-1] != "0" else "1")
+
+        captured = WorldArchive.capture(
+            "seglist",
+            base_state,
+            revision=baseline.revision,
+            saved_at=baseline.saved_at,
+        )
+        captured.state["time_events"]["records"][0]["at_wall"] = alt_wall
+        updated = dataclasses.replace(captured, segments=list(captured.segments))
+        self.assertIsInstance(updated.segments, list)
+
+        real_replace = os.replace
+
+        def fail_meta_replace(src, dst):
+            if Path(dst) == meta_file:
+                raise OSError("disk full on meta replace")
+            return real_replace(src, dst)
+
+        with patch.object(store_mod.os, "replace", side_effect=fail_meta_replace):
+            self.store.save(updated)
+
+        self.assertFalse(meta_file.exists())
+        self.assertEqual(
+            self.store.load_status("seglist").time_events["records"][0]["at_wall"],
+            alt_wall,
+        )
+        self.assertEqual(
+            self.store.load("seglist", history=False).state["time_events"]["records"][0]["at_wall"],
+            alt_wall,
+        )
 
     # ── 5. 回滚兼容 ─────────────────────────────────────────────────────
     def test_world_json_format_is_unchanged_for_old_image_rollback(self):
