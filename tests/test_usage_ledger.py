@@ -1044,6 +1044,26 @@ class BackfillDayCacheTest(unittest.TestCase):
             self.assertEqual(rows[0].at, _at(2, day=15))
             self.assertEqual((empty_rows, empty_corrupt), ([], 0))
 
+    def test_fallback_reads_rows_stamped_before_their_file_day(self):
+        """奏 round-2 P3: rows stamped 10-08 sitting in 2026-10-09.jsonl. The fallback
+        must count them exactly like a full read does."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = datetime(2026, 10, 20, 6, 0, tzinfo=timezone.utc)
+            ledger = ul.UsageLedger(root, clock=lambda: now)
+            misplaced = datetime(2026, 10, 8, 3, 0, tzinfo=timezone.utc)
+            with (root / "2026-10-09.jsonl").open("w", encoding="utf-8") as fh:
+                for i in range(6):
+                    rec = _failed(misplaced + timedelta(minutes=i), card="c-gen")
+                    fh.write(json.dumps(rec.to_dict(), ensure_ascii=False, sort_keys=True) + "\n")
+
+            got = ul.summarize(ledger, days=1, generation_card="c-gen", judge_card="c-judge")
+            all_records, _ = ledger.read()
+            expected = ul.failure_streak(all_records, card="c-gen", path=ul.PATH_GENERATION)
+            self.assertEqual(expected["consecutive"], 6)
+            self.assertEqual(got["failure_streaks"][ul.PATH_GENERATION]["consecutive"], 6)
+            self.assertEqual(got["failure_streaks"][ul.PATH_GENERATION]["since"], expected["since"])
+
     def test_external_append_to_cached_older_day_file_invalidates_cache(self):
         """A write to an older day file that does not go through this UsageLedger
         (another process sharing the ledger directory) must still be seen: the day

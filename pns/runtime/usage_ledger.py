@@ -1322,7 +1322,6 @@ def summarize(
     fallback_full_streak = False
     if need_paths:
         older_days = [d for d in ledger._days() if d < read_from.date()]
-        corrupt_before_older = corrupt
         for day in reversed(older_days):
             day_cache = ledger._day_streak_summary(day, known_world_ids=known_worlds_set)
             if not day_cache.in_day_bounds or (
@@ -1339,40 +1338,11 @@ def summarize(
             if not need_paths:
                 break
         if fallback_full_streak:
-            # 只有手写跨日时间戳或时钟倒拨到旧日文件之前才会进这条退路：按全量回读。
-            extra_records: List[LedgerRecord] = []
-            corrupt_extra = 0
-            need_pairs = [
-                (p, line_cards[p])
-                for p in SERVING_PATHS
-                if not _has_serving_ok(
-                    all_records,
-                    path=p,
-                    card=line_cards[p],
-                    now=now,
-                    known_world_ids=known_worlds_set,
-                )
-            ]
-            for day in reversed(older_days):
-                day_start = datetime.combine(day, datetime.min.time(), BEIJING)
-                day_records, day_corrupt = ledger.read(since=day_start, until_day=day)
-                extra_records.extend(day_records)
-                corrupt_extra += day_corrupt
-                need_pairs = [
-                    (p, c)
-                    for p, c in need_pairs
-                    if not _has_serving_ok(
-                        day_records,
-                        path=p,
-                        card=c,
-                        now=now,
-                        known_world_ids=known_worlds_set,
-                    )
-                ]
-                if not need_pairs:
-                    break
-            corrupt = corrupt_before_older + corrupt_extra
-            streak_records = [r for r in (extra_records + all_records) if r.at <= now]
+            # Only reached when an older day file holds rows stamped outside its own day
+            # (hand-written rows, clock rollback). Per-day reads filter by the file's date
+            # and would drop those rows, so read the whole ledger once and sort.
+            full_records, corrupt = ledger.read()
+            streak_records = [r for r in full_records if r.at <= now]
             streak_records.sort(key=_order)
     window = [r for r in all_records if r.at >= window_start]
 
@@ -1472,6 +1442,7 @@ def summarize(
         "by_account": finish_all(by_account),
         "failure_streak": streak,
         "failure_streaks": failure_streaks,
+        "failure_streak_ack_by_line": True,
         "balance": balance_estimate(
             balance_rows,
             anchor,
