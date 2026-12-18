@@ -35,6 +35,7 @@ from pns.runtime.usage_ledger import (
     DEFAULT_BALANCE_WARN_YUAN,
     DEFAULT_FAILURE_ALERT,
     LEGACY_CARD,
+    FailureStreakAck,
     StreakAckError,
     load_streak_ack,
     save_streak_ack,
@@ -206,33 +207,49 @@ def acknowledge_failure_streak(
     """记下操作者已经看过当前这段连续失败（起点 + 次数）。"""
     ledger = plane.usage_ledger
     now = ledger.now()
-    if payload is None or (payload.since is None and payload.consecutive is None):
-        gen_card, judge_card = _active_cards(plane)
-        current = summarize(
-            ledger,
-            days=1,
-            generation_card=gen_card,
-            judge_card=judge_card,
-            alert_threshold=settings.failure_alert,
-            warn_yuan=settings.balance_warn_yuan,
-            now=now,
-        )["failure_streak"]
-        if not current["since"] or current["consecutive"] <= 0:
+    reported: Optional[FailureStreakAck] = None
+    if payload is not None and (payload.since is not None or payload.consecutive is not None):
+        if payload.since is None or payload.consecutive is None:
             raise HTTPException(
-                409, {"category": "no_active_streak", "message": "当前没有连续失败段，不需要确认"}
+                422, {"category": "invalid_streak_ack", "message": "since 和 consecutive 要么一起给，要么都不给"}
             )
-        since_dt = datetime.fromisoformat(current["since"])
-        consecutive = current["consecutive"]
-    elif payload.since is None or payload.consecutive is None:
+        try:
+            reported = validate_streak_ack(payload.since, payload.consecutive, now)
+        except StreakAckError as e:
+            raise HTTPException(422, {"category": "invalid_streak_ack", "message": str(e)}) from e
+
+    gen_card, judge_card = _active_cards(plane)
+    current = summarize(
+        ledger,
+        days=1,
+        generation_card=gen_card,
+        judge_card=judge_card,
+        alert_threshold=settings.failure_alert,
+        warn_yuan=settings.balance_warn_yuan,
+        now=now,
+    )["failure_streak"]
+    if not current["since"] or current["consecutive"] <= 0:
+        if reported is not None:
+            raise HTTPException(
+                409, {"category": "stale_streak_ack", "message": "界面看到的连续失败段已过时或已恢复，请刷新后再确认"}
+            )
         raise HTTPException(
-            422, {"category": "invalid_streak_ack", "message": "since 和 consecutive 要么一起给，要么都不给"}
+            409, {"category": "no_active_streak", "message": "当前没有连续失败段，不需要确认"}
         )
+
+    current_since = datetime.fromisoformat(current["since"])
+    current_consecutive = current["consecutive"]
+    if reported is not None:
+        if reported.since != current_since:
+            raise HTTPException(
+                409, {"category": "stale_streak_ack", "message": "界面看到的连续失败段已过时，请刷新后再确认"}
+            )
+        consecutive = min(reported.consecutive, current_consecutive)
     else:
-        since_dt = payload.since
-        consecutive = payload.consecutive
+        consecutive = current_consecutive
 
     try:
-        ack = validate_streak_ack(since_dt, consecutive, now)
+        ack = validate_streak_ack(current_since, consecutive, now)
     except StreakAckError as e:
         raise HTTPException(422, {"category": "invalid_streak_ack", "message": str(e)}) from e
 

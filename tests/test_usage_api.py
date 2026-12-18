@@ -106,7 +106,11 @@ class UsageApiTests(ApiTestCase):
         self.assertEqual(observer.get("/api/usage/summary?days=91").status_code, 422)
 
     def test_streak_ack_requires_auth_and_operate_scope(self):
-        since = datetime.now(timezone.utc).isoformat()
+        ledger = self.plane.usage_ledger
+        now = datetime.now(timezone.utc)
+        for minutes in range(6, 0, -1):
+            ledger.append(_failed(now - timedelta(minutes=minutes)))
+        since = (now - timedelta(minutes=6)).isoformat()
         self.assertEqual(
             self.client.post("/api/usage/failure-streak/ack", json={"since": since, "consecutive": 6}).status_code,
             401,
@@ -242,6 +246,100 @@ class UsageApiTests(ApiTestCase):
         self.assertEqual(s_after["failure_streak"]["consecutive"], 0)
         self.assertFalse(s_after["failure_streak"]["alert"])
         self.assertFalse(s_after["failure_streak"]["acknowledged"])
+
+    def test_streak_ack_caps_consecutive_at_server_current_count(self):
+        ledger = self.plane.usage_ledger
+        now = datetime.now(timezone.utc)
+        for minutes in range(10, 4, -1):
+            ledger.append(_failed(now - timedelta(minutes=minutes)))
+
+        operator = self.as_operator()
+        observer = self.as_observer()
+        before = observer.get("/api/usage/summary").json()["failure_streak"]
+        self.assertEqual(before["consecutive"], 6)
+
+        # 上报夸大的 consecutive=99999：服务器必须压到当前实际值 6
+        resp = operator.post(
+            "/api/usage/failure-streak/ack",
+            json={"since": before["since"], "consecutive": 99999},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["consecutive"], 6)
+        self.assertEqual(ul.load_streak_ack(ledger.root).consecutive, 6)
+        self.assertTrue(observer.get("/api/usage/summary").json()["failure_streak"]["acknowledged"])
+
+        # 再来一次新失败（第 7 次）：必须重新亮红（acknowledged=False）
+        ledger.append(_failed(now - timedelta(minutes=3)))
+        after = observer.get("/api/usage/summary").json()["failure_streak"]
+        self.assertEqual(after["consecutive"], 7)
+        self.assertTrue(after["alert"])
+        self.assertFalse(after["acknowledged"])
+
+    def test_streak_ack_keeps_smaller_reported_consecutive_when_newer_failures_exist(self):
+        ledger = self.plane.usage_ledger
+        now = datetime.now(timezone.utc)
+        for minutes in range(10, 3, -1):
+            ledger.append(_failed(now - timedelta(minutes=minutes)))
+
+        operator = self.as_operator()
+        observer = self.as_observer()
+        current = observer.get("/api/usage/summary").json()["failure_streak"]
+        self.assertEqual(current["consecutive"], 7)
+
+        # 界面只看到 6 次并确认，但服务器已有 7 次：取 min(6, 7)=6，第 7 次仍未确认
+        resp = operator.post(
+            "/api/usage/failure-streak/ack",
+            json={"since": current["since"], "consecutive": 6},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["consecutive"], 6)
+        after = observer.get("/api/usage/summary").json()["failure_streak"]
+        self.assertEqual(after["consecutive"], 7)
+        self.assertFalse(after["acknowledged"])
+
+    def test_streak_ack_rejects_mismatched_or_stale_since_with_409(self):
+        ledger = self.plane.usage_ledger
+        now = datetime.now(timezone.utc)
+        operator = self.as_operator()
+
+        # 当前没有活跃失败段时带 since/consecutive 返回 409，且不写确认文件
+        resp_empty = operator.post(
+            "/api/usage/failure-streak/ack",
+            json={"since": (now - timedelta(minutes=10)).isoformat(), "consecutive": 6},
+        )
+        self.assertEqual(resp_empty.status_code, 409, resp_empty.text)
+        self.assertIsNone(ul.load_streak_ack(ledger.root))
+
+        # 有活跃段时，since 对不上返回 409，且不写确认文件
+        for minutes in range(10, 4, -1):
+            ledger.append(_failed(now - timedelta(minutes=minutes)))
+        current = operator.get("/api/usage/summary").json()["failure_streak"]
+        wrong_since = (datetime.fromisoformat(current["since"]) - timedelta(minutes=1)).isoformat()
+        resp_mismatch = operator.post(
+            "/api/usage/failure-streak/ack",
+            json={"since": wrong_since, "consecutive": 6},
+        )
+        self.assertEqual(resp_mismatch.status_code, 409, resp_mismatch.text)
+        self.assertIsNone(ul.load_streak_ack(ledger.root))
+
+        # 同一时刻换时区写法（+08:00）视为同一个 since，允许确认
+        beijing_since = datetime.fromisoformat(current["since"]).astimezone(ul.BEIJING).isoformat()
+        resp_tz = operator.post(
+            "/api/usage/failure-streak/ack",
+            json={"since": beijing_since, "consecutive": 6},
+        )
+        self.assertEqual(resp_tz.status_code, 200, resp_tz.text)
+        self.assertTrue(operator.get("/api/usage/summary").json()["failure_streak"]["acknowledged"])
+
+        # 旧段恢复后进入新段：拿旧 since 来确认返回 409
+        ledger.append(_ok(now - timedelta(minutes=3)))
+        for minutes in range(2, 0, -1):
+            ledger.append(_failed(now - timedelta(minutes=minutes)))
+        resp_stale = operator.post(
+            "/api/usage/failure-streak/ack",
+            json={"since": current["since"], "consecutive": 6},
+        )
+        self.assertEqual(resp_stale.status_code, 409, resp_stale.text)
 
 
 class UsageSettingsTests(unittest.TestCase):
