@@ -232,6 +232,12 @@ def acknowledge_failure_streak(
                 422, {"category": "invalid_streak_ack", "message": "线路必须是 generation 或 judge"}
             )
         requested_path = payload.path
+        # A per-line ack names the card the panel showed. Without it the server would
+        # fall back to whatever card is active now, which may not be the one on screen.
+        if not payload.card:
+            raise HTTPException(
+                422, {"category": "invalid_streak_ack", "message": "按线确认必须带上界面显示的模型卡片"}
+            )
 
     reported_since: Optional[datetime] = None
     reported_consecutive: Optional[int] = None

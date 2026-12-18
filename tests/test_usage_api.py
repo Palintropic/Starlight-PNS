@@ -371,7 +371,7 @@ class UsageApiTests(ApiTestCase):
         # 确认生成线：只确认 (generation, card-a, T)，不串线确认判分线
         ack_gen = operator.post(
             "/api/usage/failure-streak/ack",
-            json={"path": "generation", "since": same_since.isoformat(), "consecutive": 99},
+            json={"path": "generation", "card": "card-a", "since": same_since.isoformat(), "consecutive": 99},
         )
         self.assertEqual(ack_gen.status_code, 200, ack_gen.text)
         body = ack_gen.json()
@@ -392,6 +392,7 @@ class UsageApiTests(ApiTestCase):
             "/api/usage/failure-streak/ack",
             json={
                 "path": "judge",
+                "card": "card-b",
                 "since": (same_since + timedelta(minutes=1)).isoformat(),
                 "consecutive": 6,
             },
@@ -430,7 +431,7 @@ class UsageApiTests(ApiTestCase):
         before = observer.get("/api/usage/summary").json()
         self.assertEqual(before["failure_streak"]["consecutive"], 10)
 
-        ack = operator.post("/api/usage/failure-streak/ack", json={"path": "judge"})
+        ack = operator.post("/api/usage/failure-streak/ack", json={"path": "judge", "card": "card-b"})
         self.assertEqual(ack.status_code, 200, ack.text)
         self.assertEqual(ack.json()["path"], "judge")
         self.assertEqual(ack.json()["card"], "card-b")
@@ -467,6 +468,17 @@ class UsageApiTests(ApiTestCase):
         after = observer.get("/api/usage/summary").json()
         self.assertFalse(after["failure_streaks"]["generation"]["acknowledged"])
 
+        # 奏 round 3: a per-line ack without a card (omitted, null or empty) must not
+        # fall through to the now-active card B.
+        for missing in ({}, {"card": None}, {"card": ""}):
+            with self.subTest(missing=missing):
+                bare = operator.post(
+                    "/api/usage/failure-streak/ack",
+                    json={"path": "generation", "since": since.isoformat(), "consecutive": 6, **missing},
+                )
+                self.assertEqual(bare.status_code, 422, bare.text)
+        self.assertFalse(observer.get("/api/usage/summary").json()["failure_streaks"]["generation"]["acknowledged"])
+
         ok = operator.post(
             "/api/usage/failure-streak/ack",
             json={"path": "generation", "card": "card-b", "since": since.isoformat(), "consecutive": 6},
@@ -497,6 +509,7 @@ class UsageApiTests(ApiTestCase):
             "/api/usage/failure-streak/ack",
             json={
                 "path": "generation",
+                "card": summary["failure_streaks"]["generation"]["card"],
                 "since": summary["failure_streaks"]["generation"]["since"],
                 "consecutive": 6,
             },
