@@ -1044,6 +1044,37 @@ class BackfillDayCacheTest(unittest.TestCase):
             self.assertEqual(rows[0].at, _at(2, day=15))
             self.assertEqual((empty_rows, empty_corrupt), ([], 0))
 
+    def test_external_append_to_cached_older_day_file_invalidates_cache(self):
+        """A write to an older day file that does not go through this UsageLedger
+        (another process sharing the ledger directory) must still be seen: the day
+        cache is keyed on the file signature, not only on in-process appends."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            today_dt = datetime(2026, 10, 20, 6, 0, tzinfo=timezone.utc)
+            today = today_dt.astimezone(ul.BEIJING).date()
+            ledger = ul.UsageLedger(root, clock=lambda: today_dt)
+            yesterday = today - timedelta(days=1)
+            y_file = root / f"{yesterday.isoformat()}.jsonl"
+            y_ts = datetime.combine(yesterday, datetime.min.time(), ul.BEIJING) + timedelta(hours=10)
+            y_file.write_text(
+                json.dumps(_record(y_ts.astimezone(timezone.utc), path=ul.PATH_JUDGE, card="c-judge").to_dict(),
+                           ensure_ascii=False, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            ledger.append(_record(today_dt - timedelta(minutes=5), path=ul.PATH_GENERATION, card="c-gen"))
+
+            first = ul.summarize(ledger, days=1, generation_card="c-gen", judge_card="c-judge")
+            self.assertEqual(first["failure_streaks"][ul.PATH_JUDGE]["consecutive"], 0)
+
+            with y_file.open("a", encoding="utf-8") as fh:
+                for i in range(6):
+                    rec = _failed((y_ts + timedelta(hours=1, minutes=i)).astimezone(timezone.utc),
+                                  path=ul.PATH_JUDGE, card="c-judge")
+                    fh.write(json.dumps(rec.to_dict(), ensure_ascii=False, sort_keys=True) + "\n")
+
+            second = ul.summarize(ledger, days=1, generation_card="c-gen", judge_card="c-judge")
+            self.assertEqual(second["failure_streaks"][ul.PATH_JUDGE]["consecutive"], 6)
+
     def test_second_summarize_does_not_reparse_older_day_files_when_line_never_called(self):
         """奏 P2-3 反例：366 天账本、生成线今天成功、判分卡从未调用，二次汇总不再重读旧日文件。"""
         with tempfile.TemporaryDirectory() as tmp:

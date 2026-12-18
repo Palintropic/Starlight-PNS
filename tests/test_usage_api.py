@@ -411,6 +411,37 @@ class UsageApiTests(ApiTestCase):
         self.assertTrue(after_both["failure_streak"]["acknowledged"])
         self.assertEqual(after_both["failure_streak"]["consecutive"], 10)
 
+    def test_streak_ack_with_path_targets_that_line_even_when_other_line_is_top(self):
+        """Both lines unacknowledged and alerting, generation is the top line: acking
+        path=judge must record the judge segment, not the top-level one."""
+        ledger = self.plane.usage_ledger
+        now = datetime.now(timezone.utc)
+        self._with_active_cards("card-a", "card-b")
+        operator = self.as_operator()
+        observer = self.as_observer()
+
+        gen_since = now - timedelta(minutes=30)
+        judge_since = now - timedelta(minutes=20)
+        for i in range(10):
+            ledger.append(_failed(gen_since + timedelta(minutes=i), path=ul.PATH_GENERATION, card="card-a"))
+        for i in range(6):
+            ledger.append(_failed(judge_since + timedelta(minutes=i), path=ul.PATH_JUDGE, card="card-b"))
+
+        before = observer.get("/api/usage/summary").json()
+        self.assertEqual(before["failure_streak"]["consecutive"], 10)
+
+        ack = operator.post("/api/usage/failure-streak/ack", json={"path": "judge"})
+        self.assertEqual(ack.status_code, 200, ack.text)
+        self.assertEqual(ack.json()["path"], "judge")
+        self.assertEqual(ack.json()["card"], "card-b")
+        self.assertEqual(ack.json()["consecutive"], 6)
+
+        after = observer.get("/api/usage/summary").json()
+        self.assertTrue(after["failure_streaks"]["judge"]["acknowledged"])
+        self.assertFalse(after["failure_streaks"]["generation"]["acknowledged"])
+        self.assertFalse(after["failure_streak"]["acknowledged"])
+        self.assertEqual(after["failure_streak"]["consecutive"], 10)
+
     def test_summary_and_ack_keep_legacy_rows_for_existing_persistent_world(self):
         """奏 P3 反例：已存在的持久世界撞上旧模拟会话形态时，接口汇总与确认都必须计入。"""
         ledger = self.plane.usage_ledger
