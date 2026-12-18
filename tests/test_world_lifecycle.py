@@ -592,11 +592,15 @@ class AtomicSaveTests(WorldTestCase):
 
         with patch.object(store_mod.os, "replace", spy):
             result = self.store.save(self._archive(1))
-        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(seen), 2)
         src, dst = seen[0]
         self.assertTrue(src.endswith(FileWorldStore.TMP_SUFFIX), src)
         self.assertEqual(Path(src).parent, Path(dst).parent)
         self.assertEqual(Path(dst), self.archive_path())
+        meta_src, meta_dst = seen[1]
+        self.assertTrue(meta_src.endswith(FileWorldStore.TMP_SUFFIX), meta_src)
+        self.assertEqual(Path(meta_src).parent, Path(meta_dst).parent)
+        self.assertEqual(Path(meta_dst), self.store.meta_path("nightcord"))
         self.assertEqual(result.revision, 1)
         self.assertEqual(self.archive_json()["revision"], 1)
 

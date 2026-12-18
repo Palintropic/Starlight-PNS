@@ -45,6 +45,7 @@ from pns.runtime.persistence.ownership import (
 from pns.runtime.persistence.store import (
     ArchiveNotDurable,
     ArchiveNotFound,
+    ArchiveStatus,
     FileWorldStore,
     SaveResult,
     StorageError,
@@ -58,6 +59,7 @@ __all__ = [
     "ArchiveError",
     "ArchiveNotDurable",
     "ArchiveNotFound",
+    "ArchiveStatus",
     "CheckpointError",
     "ContentNotAdopted",
     "CheckpointPolicy",
