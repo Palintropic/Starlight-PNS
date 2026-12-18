@@ -141,6 +141,7 @@ describe('alertLines', () => {
         alert_threshold: 6,
         acknowledged: false,
       },
+      failure_streak_ack_by_line: true,
       failure_streaks: {
         generation: {
           card: 'card-a',
@@ -169,8 +170,46 @@ describe('alertLines', () => {
     expect(lines[0].text).toContain('连不上或超时');
   });
 
+  it('falls back to the top-level streak when the server lists lines but cannot ack per line', () => {
+    // affb6db-era servers return failure_streaks but ignore `path` on ack.
+    const older = summary({
+      failure_streak: {
+        consecutive: 10,
+        since: '2026-10-08T00:00:00+00:00',
+        last_failure: 'payment',
+        alert: true,
+        alert_threshold: 6,
+        acknowledged: false,
+      },
+      failure_streaks: {
+        generation: {
+          card: 'card-a',
+          consecutive: 10,
+          since: '2026-10-08T00:00:00+00:00',
+          last_failure: 'payment',
+          alert: true,
+          alert_threshold: 6,
+          acknowledged: false,
+        },
+        judge: {
+          card: 'card-b',
+          consecutive: 6,
+          since: '2026-10-08T01:00:00+00:00',
+          last_failure: 'network',
+          alert: true,
+          alert_threshold: 6,
+          acknowledged: false,
+        },
+      },
+    });
+    const lines = alertLines(older);
+    expect(lines).toHaveLength(1);
+    expect(lines[0].streak).toEqual({ since: '2026-10-08T00:00:00+00:00', consecutive: 10 });
+  });
+
   it('shows both generation and judge alerts when both lines are unacknowledged', () => {
     const both = summary({
+      failure_streak_ack_by_line: true,
       failure_streaks: {
         generation: {
           card: 'card-a',
@@ -313,6 +352,7 @@ describe('UsageAlert', () => {
         alert_threshold: 6,
         acknowledged: false,
       },
+      failure_streak_ack_by_line: true,
       failure_streaks: {
         generation: {
           card: 'card-a',
@@ -336,6 +376,7 @@ describe('UsageAlert', () => {
     });
     const judgeAcked = summary({
       failure_streak: both.failure_streak,
+      failure_streak_ack_by_line: true,
       failure_streaks: {
         generation: both.failure_streaks!.generation,
         judge: { ...both.failure_streaks!.judge, acknowledged: true },
@@ -358,7 +399,7 @@ describe('UsageAlert', () => {
     await act(async () => {
       fireEvent.click(buttons[1]);
     });
-    expect(ackMock).toHaveBeenCalledWith('2026-10-08T01:00:00+00:00', 6, 'judge');
+    expect(ackMock).toHaveBeenCalledWith('2026-10-08T01:00:00+00:00', 6, 'judge', 'card-b');
     expect(screen.getAllByRole('button', { name: '知道了' })).toHaveLength(1);
     expect(screen.getByRole('alert').textContent).toContain('生成');
     expect(screen.getByRole('alert').textContent).not.toContain('判分');
@@ -380,6 +421,13 @@ describe('UsageAlert', () => {
     });
     await api.acknowledgeFailureStreak('2026-10-08T01:00:00+00:00', 6);
     expect(JSON.parse(String(fetchSpy.mock.calls[1][1]?.body))).toEqual({
+      since: '2026-10-08T01:00:00+00:00',
+      consecutive: 6,
+    });
+    await api.acknowledgeFailureStreak('2026-10-08T01:00:00+00:00', 6, 'judge', 'card-b');
+    expect(JSON.parse(String(fetchSpy.mock.calls[2][1]?.body))).toEqual({
+      path: 'judge',
+      card: 'card-b',
       since: '2026-10-08T01:00:00+00:00',
       consecutive: 6,
     });

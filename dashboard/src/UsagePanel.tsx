@@ -49,7 +49,7 @@ function UsageAlertLines({ summary }: { summary: UsageSummary }) {
     setAckingKey(key);
     setAckError(null);
     const request = target.path
-      ? acknowledgeFailureStreak(target.since, target.consecutive, target.path)
+      ? acknowledgeFailureStreak(target.since, target.consecutive, target.path, target.card)
       : acknowledgeFailureStreak(target.since, target.consecutive);
     request
       .then(() => {

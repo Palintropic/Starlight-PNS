@@ -442,6 +442,38 @@ class UsageApiTests(ApiTestCase):
         self.assertFalse(after["failure_streak"]["acknowledged"])
         self.assertEqual(after["failure_streak"]["consecutive"], 10)
 
+    def test_streak_ack_rejects_card_the_panel_showed_when_active_card_changed(self):
+        """The panel showed card A's segment; the active card is now B with a segment
+        starting at the same instant. Acking with card=A must not record B's segment."""
+        ledger = self.plane.usage_ledger
+        now = datetime.now(timezone.utc)
+        operator = self.as_operator()
+        observer = self.as_observer()
+        since = now - timedelta(minutes=20)
+        for i in range(6):
+            ledger.append(_failed(since + timedelta(minutes=i), path=ul.PATH_GENERATION, card="card-a"))
+            ledger.append(_failed(since + timedelta(minutes=i), path=ul.PATH_GENERATION, card="card-b"))
+
+        self._with_active_cards("card-b", "card-j")
+        summary = observer.get("/api/usage/summary").json()
+        self.assertTrue(summary["failure_streak_ack_by_line"])
+
+        stale = operator.post(
+            "/api/usage/failure-streak/ack",
+            json={"path": "generation", "card": "card-a", "since": since.isoformat(), "consecutive": 6},
+        )
+        self.assertEqual(stale.status_code, 409, stale.text)
+        self.assertEqual(stale.json()["detail"]["category"], "stale_streak_ack")
+        after = observer.get("/api/usage/summary").json()
+        self.assertFalse(after["failure_streaks"]["generation"]["acknowledged"])
+
+        ok = operator.post(
+            "/api/usage/failure-streak/ack",
+            json={"path": "generation", "card": "card-b", "since": since.isoformat(), "consecutive": 6},
+        )
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual(ok.json()["card"], "card-b")
+
     def test_summary_and_ack_keep_legacy_rows_for_existing_persistent_world(self):
         """奏 P3 反例：已存在的持久世界撞上旧模拟会话形态时，接口汇总与确认都必须计入。"""
         ledger = self.plane.usage_ledger

@@ -93,6 +93,7 @@ export function useUsageSummary(days = 7) {
 
 export interface UsageAlertStreakTarget {
   path?: UsageServingPath;
+  card?: string | null;
   since: string;
   consecutive: number;
 }
@@ -114,7 +115,7 @@ const SERVING_PATHS: readonly UsageServingPath[] = ['generation', 'judge'];
 /** 横幅里要说的几句话。纯函数，单独可测。 */
 export function alertLines(summary: UsageSummary): UsageAlertLine[] {
   const lines: UsageAlertLine[] = [];
-  if (summary.failure_streaks) {
+  if (summary.failure_streaks && summary.failure_streak_ack_by_line) {
     for (const path of SERVING_PATHS) {
       const streak = summary.failure_streaks[path];
       if (!streak || !streak.alert || streak.acknowledged || !streak.since) continue;
@@ -123,7 +124,7 @@ export function alertLines(summary: UsageSummary): UsageAlertLine[] {
       lines.push({
         tone: 'bad',
         kind: 'failure_streak',
-        streak: { path, since: streak.since, consecutive: streak.consecutive },
+        streak: { path, card: streak.card, since: streak.since, consecutive: streak.consecutive },
         text:
           `模型调用（${PATH_LABEL[path]}）从北京时间 ${beijingMinute(streak.since)} 起连续失败 ${streak.consecutive} 次：${reason}。` +
           '世界里的人现在说不了话。',

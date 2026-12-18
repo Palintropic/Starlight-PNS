@@ -134,6 +134,9 @@ class FailureStreakAckRequest(BaseModel):
     # since 和 consecutive 要么一起给（确认界面当时看到的那一段和次数），要么都不给
     # （确认此刻当前段）；path 省略时按顶层告警线确认（兼容旧前端）。
     path: Optional[StrictStr] = None
+    # The card the panel showed for that line. If the active card has changed since,
+    # the segment on screen is not the one that would be recorded: 409.
+    card: Optional[StrictStr] = None
     since: Optional[datetime] = None
     consecutive: Optional[StrictInt] = None
 
@@ -269,6 +272,10 @@ def acknowledge_failure_streak(
     else:
         target_path, current = select_top_failure_streak(failure_streaks)
     target_card = gen_card if target_path == PATH_GENERATION else judge_card
+    if payload is not None and payload.card is not None and payload.card != target_card:
+        raise HTTPException(
+            409, {"category": "stale_streak_ack", "message": "界面看到的连续失败段属于另一张模型卡片，请刷新后再确认"}
+        )
 
     if not current["since"] or current["consecutive"] <= 0:
         if reported_since is not None:

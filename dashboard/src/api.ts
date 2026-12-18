@@ -862,6 +862,9 @@ export interface UsageSummary {
   failure_streak: UsageFailureStreak;
   /** 生成与判分两条生效线各自的连续失败段；旧服务端没有这个字段。 */
   failure_streaks?: Record<'generation' | 'judge', UsageLineFailureStreak>;
+  /** The ack endpoint accepts `path` and `card`. Servers that return `failure_streaks`
+   *  without this flag only acknowledge the top-level streak. */
+  failure_streak_ack_by_line?: boolean;
   /** `env` 账户那一份（旧形状）。 */
   balance: UsageBalance | null;
   /** 每个计费账户一份；旧服务端没有这个字段。 */
@@ -891,11 +894,16 @@ export const acknowledgeFailureStreak = (
   since: string,
   consecutive: number,
   path?: UsageServingPath,
+  card?: string | null,
 ): Promise<FailureStreakAck> =>
   fetch('/api/usage/failure-streak/ack', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(path ? { path, since, consecutive } : { since, consecutive }),
+    body: JSON.stringify(
+      path
+        ? { path, ...(card ? { card } : {}), since, consecutive }
+        : { since, consecutive },
+    ),
   }).then((res) => json(res));
 
 // ── 模型卡片与计费账户（CFG-1） ─────────────────────────────────────────
