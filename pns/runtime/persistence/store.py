@@ -884,14 +884,14 @@ class FileWorldStore(WorldStore):
                 os.fsync(handle.fileno())
             os.replace(meta_tmp, meta_target)
             meta_tmp = None
+            if sync_dir:
+                self._sync_dir_best_effort(directory)
         except Exception:
             return self._discard(meta_tmp) if meta_tmp is not None else ()
         except BaseException:
             if meta_tmp is not None:
                 self._discard(meta_tmp)
             raise
-        if sync_dir:
-            self._sync_dir_best_effort(directory)
         return ()
 
     @classmethod

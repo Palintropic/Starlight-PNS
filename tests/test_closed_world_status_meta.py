@@ -257,6 +257,49 @@ class ClosedWorldStatusMetaTests(SegmentTestCase):
         self.assertIsNone(disk_status["error"])
         self.assertEqual(disk_status["revision"], 2)
 
+    def test_meta_dir_sync_non_oserror_does_not_fail_durable_world_save(self):
+        world = self.created()
+        self.addCleanup(world.close)
+        world_dir = str(self.root / "nightcord")
+        real_open = os.open
+        dir_open_calls = 0
+
+        def fail_second_dir_open(path, flags, *args, **kwargs):
+            nonlocal dir_open_calls
+            if str(path) == world_dir:
+                dir_open_calls += 1
+                if dir_open_calls == 2:
+                    raise RuntimeError("injected non-OSError on meta dir sync")
+            return real_open(path, flags, *args, **kwargs)
+
+        world.state.scheduler.advance_by(5)
+        with patch.object(store_mod.os, "open", side_effect=fail_second_dir_open):
+            status = world.checkpoint()
+
+        self.assertEqual(dir_open_calls, 2)
+        self.assertEqual(status["revision"], 2)
+        self.assertTrue(status["durable"])
+        self.assertTrue(status["directory_synced"])
+        self.assertEqual(self.store.residue("nightcord"), ())
+        self.assertTrue(self.meta_path().is_file())
+
+        # 直接调用 store.save() 时同样隔离 _sync_dir_best_effort 的非 OSError 异常。
+        archive3 = WorldArchive.capture("nightcord", world.state, revision=3)
+        dir_open_calls = 0
+        with patch.object(store_mod.os, "open", side_effect=fail_second_dir_open):
+            result = self.store.save(archive3)
+
+        self.assertEqual(dir_open_calls, 2)
+        self.assertEqual(result.revision, 3)
+        self.assertTrue(result.directory_synced)
+        self.assertEqual(result.residue, ())
+        with patch.object(
+            FileWorldStore,
+            "load",
+            side_effect=AssertionError("meta should still be usable via fast path"),
+        ):
+            self.assertEqual(self.store.load_status("nightcord").revision, 3)
+
     # ── 3. 逐字段等价测试 ───────────────────────────────────────────────
     def test_fast_path_equals_full_load_with_segments_time_events_and_residue(self):
         world = self.sealed_world(hours=30)
