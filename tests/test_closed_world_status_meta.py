@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 from pns.runtime.persistence import archive as archive_mod
 from pns.runtime.persistence import store as store_mod
-from pns.runtime.persistence.archive import WorldArchive
+from pns.runtime.persistence.archive import ArchiveError, WorldArchive
 from pns.runtime.persistence.lifecycle import WorldLifecycleService
 from pns.runtime.persistence.store import FileWorldStore
 from test_archive_segments import SegmentTestCase
@@ -533,6 +533,90 @@ class ClosedWorldStatusMetaTests(SegmentTestCase):
         report = self.service.status("nightcord")
         self.assertEqual(report["error"], "世界 'nightcord' 还没有存档")
         self.assertIsNone(report["revision"])
+
+    def test_mutated_archive_state_skips_meta_invalidates_old_and_matches_load_error(self):
+        world = self.created()
+        state = world.state
+        world.close()
+        self.assertTrue(self.meta_path().is_file())
+
+        # (a) 捕获后篡改 state.session_id：save 照常成功，不发布新 meta 且旧 meta 失效，
+        #     load_status() 与 load(history=False) 报完全相同的 ArchiveError。
+        mutated_session = WorldArchive.capture("nightcord", state, revision=2)
+        mutated_session.state["session_id"] = "s2-tampered"
+        result = self.store.save(mutated_session)
+        self.assertEqual(result.revision, 2)
+        self.assertEqual(result.residue, ())
+        self.assertFalse(self.meta_path().exists())
+
+        with self.assertRaises(ArchiveError) as slow_ctx:
+            self.store.load("nightcord", history=False)
+        with self.assertRaises(ArchiveError) as fast_ctx:
+            self.store.load_status("nightcord")
+        self.assertEqual(str(fast_ctx.exception), str(slow_ctx.exception))
+        self.assertEqual(
+            self.service.status("nightcord")["error"],
+            f"ArchiveError: {slow_ctx.exception}",
+        )
+
+        # (b) 大文件同 revision / 同 saved_at / 等长 session_id 篡改：
+        #     若不失效旧 meta，旧 meta 的抽样指纹与前缀可能仍对得上。
+        world2 = self.created("largeworld")
+        world2.state.metadata["bulk_padding"] = "P" * (600 * 1024)
+        world2.checkpoint()
+        large_state = world2.state
+        world2.close()
+        self.assertTrue(self.meta_path("largeworld").is_file())
+
+        baseline = self.store.load("largeworld", history=False)
+        orig_sid = baseline.session_id
+        alt_sid = orig_sid[:-1] + ("0" if orig_sid[-1] != "0" else "1")
+        same_rev = WorldArchive.capture(
+            "largeworld",
+            large_state,
+            revision=baseline.revision,
+            saved_at=baseline.saved_at,
+        )
+        same_rev.state["session_id"] = alt_sid
+        self.store.save(same_rev)
+        self.assertFalse(self.meta_path("largeworld").exists())
+
+        with self.assertRaises(ArchiveError) as slow_large:
+            self.store.load("largeworld", history=False)
+        with self.assertRaises(ArchiveError) as fast_large:
+            self.store.load_status("largeworld")
+        self.assertEqual(str(fast_large.exception), str(slow_large.exception))
+
+        # (c) 其它交叉校验失败（状态时钟不一致、活动段序号断层）同样不发布 meta，
+        #     且快路径与老路径报错一致。
+        for label, mutate in (
+            (
+                "clock_mismatch",
+                lambda a: a.state["world_state"].__setitem__("clock", "2099-01-01T00:00:00"),
+            ),
+            (
+                "active_sequence_mismatch",
+                lambda a: a.state["events"].__setitem__(
+                    "events",
+                    [{"sequence": 999, "occurred_at": a.clock.isoformat()}],
+                ),
+            ),
+        ):
+            with self.subTest(case=label):
+                clean = WorldArchive.capture("nightcord", state, revision=3)
+                self.store.save(clean)
+                self.assertTrue(self.meta_path().is_file())
+
+                broken = WorldArchive.capture("nightcord", state, revision=4)
+                mutate(broken)
+                self.store.save(broken)
+                self.assertFalse(self.meta_path().exists())
+
+                with self.assertRaises(ArchiveError) as slow_err:
+                    self.store.load("nightcord", history=False)
+                with self.assertRaises(ArchiveError) as fast_err:
+                    self.store.load_status("nightcord")
+                self.assertEqual(str(fast_err.exception), str(slow_err.exception))
 
     # ── 5. 回滚兼容 ─────────────────────────────────────────────────────
     def test_world_json_format_is_unchanged_for_old_image_rollback(self):

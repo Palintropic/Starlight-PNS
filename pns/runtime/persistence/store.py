@@ -833,14 +833,28 @@ class FileWorldStore(WorldStore):
         写失败绝不否定已经落盘的 world.json（读状态时对不上会自动退回老路）。
         清理不掉的临时文件仍通过 SaveResult.residue 如实回报。
         """
-        if archive.version not in READABLE_ARCHIVE_VERSIONS or archive.version < 3:
-            return ()
         meta_tmp: Optional[str] = None
         try:
             meta_target = self._meta_file(archive.world_id)
+            if (
+                isinstance(archive.version, bool)
+                or archive.version not in READABLE_ARCHIVE_VERSIONS
+                or archive.version < 3
+                or not isinstance(archive.saved_at, str)
+            ):
+                self._invalidate_status_meta(directory, meta_target, sync_dir=sync_dir)
+                return ()
+            try:
+                archive.validate_envelope()
+            except (ArchiveError, WorldIdError, TypeError, ValueError):
+                self._invalidate_status_meta(directory, meta_target, sync_dir=sync_dir)
+                return ()
             with open(archive_file, "rb") as handle:
                 info = os.fstat(handle.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_size != bytes_written:
+                    self._invalidate_status_meta(
+                        directory, meta_target, sync_dir=sync_dir
+                    )
                     return ()
                 sample_sha256 = _sample_file_sha256(handle, bytes_written)
             payload = _encode_status_meta(
@@ -879,6 +893,18 @@ class FileWorldStore(WorldStore):
         if sync_dir:
             self._sync_dir_best_effort(directory)
         return ()
+
+    @classmethod
+    def _invalidate_status_meta(
+        cls, directory: Path, meta_target: Path, *, sync_dir: bool
+    ) -> None:
+        """不发布新元数据时删除旧元数据，避免旧摘要与新 world.json 碰巧对上。"""
+        try:
+            os.unlink(meta_target)
+        except FileNotFoundError:
+            return
+        if sync_dir:
+            cls._sync_dir_best_effort(directory)
 
     @staticmethod
     def _sync_dir_best_effort(directory: Path) -> None:
