@@ -30,6 +30,59 @@ class AgencyContextError(ValueError):
     """无法为这个角色构造上下文（世界不认识它、到期记录对不上等）。"""
 
 
+# 下一段作息离现在多近才告诉角色。太远的预告只会让模型开始安排自己的一天；
+# 一个半小时够覆盖"深夜说晚安、其实一会儿还要上线"这种情况。
+UPCOMING_ROUTINE_HORIZON = timedelta(minutes=90)
+
+
+@dataclass(frozen=True)
+class UpcomingRoutine:
+    """作息表里即将开始的那一段：几点起、做什么、在哪个地点 / 频道。
+
+    只有这四样。作息段的出处（official / inferred）和作者注释不进来。
+    """
+
+    at: datetime
+    activity: str
+    location_id: Optional[str] = None
+    channel_id: Optional[str] = None
+
+    def to_dict(self) -> Dict:
+        return {
+            "at": self.at.isoformat(),
+            "activity": self.activity,
+            "location_id": self.location_id,
+            "channel_id": self.channel_id,
+        }
+
+
+def upcoming_routine(
+    rhythm, clock: datetime, horizon: timedelta = UPCOMING_ROUTINE_HORIZON
+) -> Optional[UpcomingRoutine]:
+    """作息表在 `clock` 之后的下一段，在 `horizon` 之内开始才返回。纯函数。
+
+    下一段跟当前这段的活动、地点、频道都一样时不返回：没有可说的变化。
+    """
+    if rhythm is None:
+        return None
+    current, start = rhythm.occurrence_at(clock)
+    following, at = rhythm.next_after(start)
+    if at <= clock or at - clock > horizon:
+        return None
+    if (
+        following.activity,
+        following.location_id,
+        following.channel_id,
+    ) == (current.activity, current.location_id, current.channel_id):
+        return None
+    return UpcomingRoutine(
+        at=at,
+        activity=following.activity.value,
+        location_id=following.location_id,
+        channel_id=following.channel_id,
+    )
+
+
 @dataclass(frozen=True)
 class AgencyContext:
     """一次"要不要行动"的判断所能依据的全部信息。
@@ -66,6 +119,9 @@ class AgencyContext:
     # 严格按 world.picshare.interactable_post_ids(character_id, now) 派生，
     # 零 actor_id、零 author_character_id、零内部 source_event_id（WORLD-3 S2 §7.2）。
     picshare_target_snapshots: Mapping[str, Mapping] = field(default_factory=dict)
+    # 作息表里即将开始的下一段（FIX-62）。只是习惯，不是承诺：作息只提议，
+    # 类型化事件才成真。没有作息、或下一段还远，就是 None。
+    upcoming_routine: Optional["UpcomingRoutine"] = None
 
     def has_legal(self, action_id, target_id: Optional[str] = None) -> bool:
         candidate = LegalAction(action_id=action_id, target_id=target_id)
@@ -107,6 +163,11 @@ class AgencyContext:
                 for actor, at in self.recent_departures
             ],
             "picshare_target_snapshots": thaw_json_value(self.picshare_target_snapshots),
+            "upcoming_routine": (
+                self.upcoming_routine.to_dict()
+                if self.upcoming_routine is not None
+                else None
+            ),
         }
 
 
@@ -285,6 +346,9 @@ __all__ = [
     "AgencyContext",
     "AgencyContextError",
     "RECENT_DEPARTURE_WINDOW",
+    "UPCOMING_ROUTINE_HORIZON",
+    "UpcomingRoutine",
+    "upcoming_routine",
     "build_agency_context",
     "recent_departures",
 ]

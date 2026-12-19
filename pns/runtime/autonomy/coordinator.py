@@ -85,6 +85,7 @@ from pns.runtime.formal_world import (
     check_roster_runnable,
     evaluate_rhythm_gate,
 )
+from pns.runtime.agency.context import upcoming_routine
 from pns.runtime.rhythm import RhythmDirector
 from pns.runtime.scheduler import PersistentScheduler
 
@@ -190,6 +191,9 @@ class AutonomousRuntime:
             self._agency = state.agency_engine
         else:
             self._agency = AgencyEngine(state, policy=policy, budget=budget)
+        # 引擎从这里读作息（"接下来按习惯要做什么"，FIX-62）。绑的是查询，
+        # 入住换掉 self._rhythm 之后引擎自然读到新的那份。
+        self._agency.bind_rhythm(self._rhythm_for)
 
         self._memory = (
             state.memory_encoder
@@ -1416,10 +1420,21 @@ class AutonomousRuntime:
                 }
             )
         )
+        upcoming = upcoming_routine(self._rhythm_for(actor), plan.proposed_at)
         situation_facts = (
             f"模拟时间：{plan.proposed_at.isoformat(timespec='minutes')}",
             f"自己的 location_id：{location_id or 'unknown'}",
             f"自己的当前活动：{self.world.activity_of(actor).kind.value}",
+            # FIX-62：生成时看得到"接下来按习惯要做什么"，判分也要看得到，
+            # 否则一句"一会儿线上见"会被当成没有依据的日程。
+            (
+                f"作息里即将开始的下一段：{upcoming.at.isoformat(timespec='minutes')} 起"
+                f" {upcoming.activity}"
+                f"（location_id：{upcoming.location_id or 'none'}，"
+                f"channel_id：{upcoming.channel_id or 'none'}）"
+                if upcoming is not None
+                else "作息里即将开始的下一段：none"
+            ),
             f"自己加入的 channel_id：{', '.join(channels) if channels else 'none'}",
             f"与自己同处一地的角色 ID：{', '.join(co_located) if co_located else 'none'}",
             f"仅与自己同在线频道、并非同处一地的角色 ID："
@@ -1436,6 +1451,14 @@ class AutonomousRuntime:
             task_instructions=DIALOGUE_OUTPUT_RULES,
             situation_facts=situation_facts,
             grounded_evidence=plan.grounded_evidence,
+        )
+
+    def _rhythm_for(self, character_id: str):
+        """这个角色的作息表（内容作者写的），没有就是 None。"""
+        return (
+            self._rhythm.rhythm_for(character_id)
+            if self._rhythm is not None
+            else None
         )
 
     @staticmethod

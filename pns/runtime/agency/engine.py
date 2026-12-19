@@ -53,7 +53,11 @@ from pns.models.event import AUTHORITY_EVENT_TYPES, EventType
 from pns.models.frozen import thaw_json_value
 from pns.models.session import SessionState
 from pns.models.world_state import WorldState
-from pns.runtime.agency.context import AgencyContext, build_agency_context
+from pns.runtime.agency.context import (
+    AgencyContext,
+    build_agency_context,
+    upcoming_routine,
+)
 from pns.runtime.agency.effects import event_for_proposal
 from pns.runtime.agency.policy import (
     AgencyPolicy,
@@ -336,12 +340,25 @@ class AgencyEngine:
         # 那次没提交成的认知本来也就没有记录可依）。
         self._asked: Set[str] = set()
         self._carried: Dict[str, Tuple] = {}
+        # 角色 ID → 内容作者写的作息表（或 None）。由协调器绑定；没绑就没有
+        # "接下来按习惯要做什么"这一行（FIX-62）。
+        self._rhythm_lookup = None
         # 绑定只允许一次。两个引擎会给同一条到期两个互相看不见的结论，
         # 而其中一个的审计记录会说"我处理过了"。
         try:
             state.attach_agency(self)
         except RuntimeError as e:
             raise AgencyEngineError(str(e)) from e
+
+    def bind_rhythm(self, lookup) -> None:
+        """绑定"这个角色的作息表"查询（角色 ID → DailyRhythm 或 None）。
+
+        作息归协调器管（入住会换一份），所以这里存的是查询而不是表本身。
+        重复绑定以最后一次为准：同一个会话的协调器重建时会重新绑。
+        """
+        if lookup is not None and not callable(lookup):
+            raise AgencyEngineError("作息查询必须是可调用对象")
+        self._rhythm_lookup = lookup
 
     # ── 读 ──────────────────────────────────────────────────────────────
     @property
@@ -401,7 +418,16 @@ class AgencyEngine:
         carried = self._state.arrangements.carried(
             character_id, self.clock, self._state.catch_up_target or self.clock
         )
-        return replace(context, arrangement_cues=self._state.arrangements.cues(carried))
+        rhythm = (
+            self._rhythm_lookup(character_id)
+            if self._rhythm_lookup is not None
+            else None
+        )
+        return replace(
+            context,
+            arrangement_cues=self._state.arrangements.cues(carried),
+            upcoming_routine=upcoming_routine(rhythm, self.clock),
+        )
 
     # ── 前置门 ──────────────────────────────────────────────────────────
     def _plan(self, due: ActivationDue, character_id: str, context: AgencyContext) -> PlanProposal:

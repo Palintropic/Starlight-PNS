@@ -268,6 +268,8 @@ class GenerationContext:
     picshare_target_snapshot: Optional[Mapping] = None
     # 本次生成前冻结的证据快照，Router 判分直接复用。
     grounded_evidence: Optional[GroundedEvidenceSnapshot] = None
+    # FIX-62：作息表里即将开始的下一段（UpcomingRoutine 或 None）。
+    upcoming_routine: Optional[object] = None
 
     def __post_init__(self) -> None:
         set_ = object.__setattr__
@@ -383,6 +385,11 @@ class GenerationContext:
             "picshare_target_snapshot": (
                 thaw_json_value(self.picshare_target_snapshot)
                 if self.picshare_target_snapshot is not None
+                else None
+            ),
+            "upcoming_routine": (
+                self.upcoming_routine.to_dict()
+                if self.upcoming_routine is not None
                 else None
             ),
             "grounded_evidence": (
@@ -518,6 +525,7 @@ def build_generation_context(
         recent_departures=tuple(getattr(agency_context, "recent_departures", ())),
         picshare_target_snapshot=target_snapshot,
         grounded_evidence=grounded,
+        upcoming_routine=getattr(agency_context, "upcoming_routine", None),
     )
 
 

@@ -298,6 +298,21 @@ def render_situation(
         "【你此刻正在做的事】"
         + _ACTIVITY_LABELS.get(context.activity, context.activity)
     )
+    upcoming = context.upcoming_routine
+    if upcoming is not None:
+        # FIX-62：深夜在房间里作词、身边就一个人，模型最自然的一句是"晚安"——
+        # 它不知道一会儿还要上线。只说下一段、只说是习惯；不让它在台词里预告。
+        if upcoming.channel_id:
+            where = f"在「{_display(channels, upcoming.channel_id)}」线上"
+        elif upcoming.location_id:
+            where = f"在{view.locations.get(upcoming.location_id).display}"
+        else:
+            where = ""
+        parts.append(
+            f"【按平时的习惯】{upcoming.at.strftime('%H:%M')} 起你一般会{where}"
+            f"（{_ACTIVITY_LABELS.get(upcoming.activity, upcoming.activity)}）。"
+            "这只是你知道的接下来的安排，不用特意在台词里提。"
+        )
 
     def visible_names(character_ids) -> str:
         return "、".join((names or {}).get(cid, cid) for cid in character_ids)
