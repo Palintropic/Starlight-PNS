@@ -270,6 +270,9 @@ class GenerationContext:
     grounded_evidence: Optional[GroundedEvidenceSnapshot] = None
     # FIX-62：作息表里即将开始的下一段（UpcomingRoutine 或 None）。
     upcoming_routine: Optional[object] = None
+    # FIX-62：observations 里哪几条（下标）是说话人标明的告别。用下标不用事件
+    # ID：事件 ID 是系统侧身份，不进生成上下文。
+    farewell_observations: Tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         set_ = object.__setattr__
@@ -392,6 +395,7 @@ class GenerationContext:
                 if self.upcoming_routine is not None
                 else None
             ),
+            "farewell_observations": list(self.farewell_observations),
             "grounded_evidence": (
                 self.grounded_evidence.to_dict()
                 if self.grounded_evidence is not None
@@ -526,6 +530,12 @@ def build_generation_context(
         picshare_target_snapshot=target_snapshot,
         grounded_evidence=grounded,
         upcoming_routine=getattr(agency_context, "upcoming_routine", None),
+        farewell_observations=tuple(
+            index
+            for index, observation in enumerate(observations_tuple)
+            if observation.source_event_id
+            in getattr(agency_context, "farewell_event_ids", frozenset())
+        ),
     )
 
 

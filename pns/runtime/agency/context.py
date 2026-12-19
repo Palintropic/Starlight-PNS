@@ -122,6 +122,9 @@ class AgencyContext:
     # 作息表里即将开始的下一段（FIX-62）。只是习惯，不是承诺：作息只提议，
     # 类型化事件才成真。没有作息、或下一段还远，就是 None。
     upcoming_routine: Optional["UpcomingRoutine"] = None
+    # 此刻这个角色的观察里，哪些台词是说话人自己标明的告别（FIX-62）。
+    # 只含这个角色已经观察到的事件 ID，不带任何别的东西。
+    farewell_event_ids: frozenset = frozenset()
 
     def has_legal(self, action_id, target_id: Optional[str] = None) -> bool:
         candidate = LegalAction(action_id=action_id, target_id=target_id)
@@ -168,6 +171,7 @@ class AgencyContext:
                 if self.upcoming_routine is not None
                 else None
             ),
+            "farewell_event_ids": sorted(self.farewell_event_ids),
         }
 
 

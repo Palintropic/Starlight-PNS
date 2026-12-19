@@ -1181,7 +1181,7 @@ class TerminalOutcomeTests(unittest.TestCase):
 
     def test_unexpected_parser_failure_records_metadata_without_raw_text(self):
         canary = "CANARY-PARSER-RAW-OUTPUT"
-        with patch("pns.runtime.autonomy.generation.parse_line", side_effect=TypeError(canary)):
+        with patch("pns.runtime.autonomy.generation.parse_utterance", side_effect=TypeError(canary)):
             state, _, record = self._generation_failure_record("一句话", "生成输出解析失败:")
         self.assertIn("TypeError", record.detail["error"])
         self.assertNotIn(canary, json.dumps(state.to_dict(), ensure_ascii=False))
