@@ -29,7 +29,7 @@ from typing import Callable, Optional
 
 from pns.runtime import settings_files
 from pns.runtime.provider_settings import PROVIDER_FILE
-from pns.runtime.reload import ConfigBoundary, ProviderTransaction, ReloadResult
+from pns.runtime.reload import ConfigBoundary, ProviderCardsTransaction, ProviderTransaction, ReloadResult
 from pns.runtime.settings_files import NotPublished, PublishedNotDurable, SettingsWriteError
 
 TXN_FILE = "provider.txn"
@@ -212,7 +212,67 @@ def _save(
     return SaveOutcome(OUTCOME_OK, result)
 
 
-def _abandon(tx: ProviderTransaction, files: _Files) -> SaveOutcome:
+def save_cards_only(
+    boundary: ConfigBoundary,
+    settings_dir: Path,
+    candidate: bytes,
+    models: object,
+    *,
+    reason: str,
+) -> SaveOutcome:
+    """发布一份只改了备用卡片的候选，不重建、不停会话（世界开着时用）。
+
+    调用方已证明候选不碰生效线路，并给出换好卡片文件的模型设定 `models`。
+    恢复材料、发布、收尾跟 save() 完全一样；第 3 步换成只替换快照里的模型
+    设定（内存赋值，不读磁盘上的其它配置）。ReloadBusy / SettingsQuarantined
+    由 provider_cards_transaction() 原样抛出，此时什么都没写。
+    """
+    with boundary.provider_cards_transaction() as tx:
+        files = _Files(settings_dir)
+        if files.txn.exists():
+            tx.quarantine()
+            return SaveOutcome(OUTCOME_QUARANTINED)
+        previous = _read(files.target)
+        record = json.dumps(
+            {
+                "op": OP_PUT,
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "previous": digest(previous),
+                "candidate": digest(candidate),
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        try:
+            _publish(files.prev, previous)
+            settings_files.durable_write(files.txn, record)
+            material_ok = digest(_read(files.prev)) == digest(previous)
+        except (SettingsWriteError, OSError):
+            material_ok = False
+        if not material_ok:
+            return _abandon(tx, files)
+        try:
+            _publish(files.target, candidate)
+        except NotPublished:
+            return _abandon(tx, files)
+        except PublishedNotDurable:
+            return _roll_back(tx, files, previous, None)
+        before = boundary.active_or_none()
+        try:
+            result = tx.replace_models(models, reason)
+        except Exception:
+            if boundary.active_or_none() is not before:
+                tx.quarantine()
+                return SaveOutcome(OUTCOME_QUARANTINED)
+            return _roll_back(tx, files, previous, None)
+        try:
+            files.clear_record()
+        except SettingsWriteError:
+            tx.quarantine()
+            return SaveOutcome(OUTCOME_QUARANTINED, result)
+        return SaveOutcome(OUTCOME_OK, result)
+
+
+def _abandon(tx: "ProviderTransaction | ProviderCardsTransaction", files: _Files) -> SaveOutcome:
     """候选还没发布：清掉恢复材料就等于什么都没发生。清不掉就隔离。"""
     try:
         files.clear_record()
@@ -223,7 +283,7 @@ def _abandon(tx: ProviderTransaction, files: _Files) -> SaveOutcome:
 
 
 def _roll_back(
-    tx: ProviderTransaction,
+    tx: "ProviderTransaction | ProviderCardsTransaction",
     files: _Files,
     previous: Optional[bytes],
     result: Optional[ReloadResult],
