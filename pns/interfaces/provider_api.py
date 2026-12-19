@@ -115,8 +115,11 @@ def _cards_only_models(
     """世界开着时这次写操作能不能只改卡片。能就返回换好卡片文件的快照模型设定。
 
     条件全部成立才算：生效引用不变（磁盘、候选与当前快照三者一致）；被引用的
-    卡片原样；按候选展开的线路与当前快照相同、来源相同。返回的设定除卡片文件
-    外就是当前快照那一份（同一组线路对象），不按磁盘重新展开。
+    卡片原样；按候选展开的线路与当前快照相同。返回的设定是当前快照那一份，只换
+    卡片文件和来源标记（env / panel，只影响面板显示，跟完整重建保持一致），
+    线路还是同一组对象，不按磁盘重新展开。
+
+    锁外调用只能当预判；真正放行以 save_cards_only 持锁时再调一次的结果为准。
     """
     live = BOUNDARY.active().models
     if not (before.active == after.active == live.active):
@@ -131,9 +134,9 @@ def _cards_only_models(
         )
     except ProviderSettingsError:
         return None
-    if new.source != live.source or _lines_differ_from_live(new, live):
+    if _lines_differ_from_live(new, live):
         return None
-    return replace(live, document=after)
+    return replace(live, document=after, source=new.source)
 
 
 def _updated_by(request: Request) -> str:
@@ -297,16 +300,24 @@ def _commit(
     return _outcome(outcome)
 
 
-def _commit_cards_only(candidate: bytes, models: ModelSettings, reason: str) -> Dict[str, Any]:
-    """世界开着时只改卡片：P7 同一把锁，不停会话、不重建。调用方已持闸门。"""
+def _commit_cards_only(
+    candidate: bytes, decide: Callable[[], Optional[ModelSettings]], reason: str
+) -> Optional[Dict[str, Any]]:
+    """世界开着时只改卡片：P7 同一把锁，不停会话、不重建。调用方已持闸门。
+
+    持锁复判不通过（期间有重载换了快照）就返回 None，什么都没写，由调用方
+    改走「要求关世界」的完整保存。
+    """
     try:
         outcome = provider_txn.save_cards_only(
-            BOUNDARY, content_registry.SETTINGS_DIR, candidate, models, reason=reason
+            BOUNDARY, content_registry.SETTINGS_DIR, candidate, decide, reason=reason
         )
     except ReloadBusy:
         raise _error(409, "reload_in_progress", "配置正在重新加载，本次保存未写入任何内容，请稍后重试") from None
     except SettingsQuarantined as e:
         raise _error(503, "settings_quarantined", str(e)) from None
+    if outcome.status == provider_txn.OUTCOME_NOT_ELIGIBLE:
+        return None
     return _outcome(outcome)
 
 
@@ -352,14 +363,15 @@ def _write(
                 raise _error(400, "invalid_settings", str(e)) from None
             live_models = BOUNDARY.active().models
             publish_check = _check(before, after, catalog, activation=activation)
-            if worlds_open:
-                models = _cards_only_models(before, after, catalog)
-                if models is None:
-                    _require_all_closed(plane)
-                else:
-                    return _commit_cards_only(
-                        candidate_payload(after, updated_by=_updated_by(request)), models, reason
-                    )
+            if worlds_open and _cards_only_models(before, after, catalog) is not None:
+                result = _commit_cards_only(
+                    candidate_payload(after, updated_by=_updated_by(request)),
+                    lambda: _cards_only_models(before, after, catalog),
+                    reason,
+                )
+                if result is not None:
+                    return result
+            _require_all_closed(plane)
             return _commit(
                 candidate_payload(after, updated_by=_updated_by(request)),
                 reason,
@@ -481,16 +493,15 @@ def post_card(
                 live_models = BOUNDARY.active().models
                 after = put_card(before, card_id, body, catalog, create=True)
                 publish_check = _check(before, after, catalog)
-                models = _cards_only_models(before, after, catalog) if worlds_open else None
-                if worlds_open and models is None:
-                    _require_all_closed(plane)
-                if models is not None:
+                result = None
+                if worlds_open and _cards_only_models(before, after, catalog) is not None:
                     result = _commit_cards_only(
                         candidate_payload(after, updated_by=_updated_by(request)),
-                        models,
+                        lambda: _cards_only_models(before, after, catalog),
                         "面板新建模型卡片",
                     )
-                else:
+                if result is None:
+                    _require_all_closed(plane)
                     result = _commit(
                         candidate_payload(after, updated_by=_updated_by(request)),
                         "面板新建模型卡片",
