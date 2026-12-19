@@ -542,7 +542,7 @@ class WorldInteractionTests(ProviderApiTestBase):
         self.assertGreater(now.revision, reloaded["registry"].revision)
         self.assertIn("备用", {c["name"] for c in self.client.get(URL).json()["settings"]["cards"]})
 
-    def test_a_reload_that_changes_live_lines_sends_the_write_back_to_world_open(self):
+    def test_a_reload_that_changes_live_lines_rejects_the_write(self):
         gen, _ = self.two_cards()
         self.assertEqual(self.client.post("/api/persistent-worlds", json=LEGACY).status_code, 201)
         real = provider_txn.save_cards_only
@@ -557,9 +557,44 @@ class WorldInteractionTests(ProviderApiTestBase):
         with patch.object(provider_txn, "save_cards_only", change_lines_then_save):
             response = self.client.post(CARDS, json=_card(name="备用"))
         self.assertEqual(response.status_code, 409, response.text)
-        self.assertEqual(response.json()["detail"]["category"], "world_open")
+        # 复核 F1-R：不回落到完整保存（那条路的校验依据是锁外的），直接让面板重来。
+        self.assertEqual(response.json()["detail"]["category"], "provider_changed")
         self.assertNotIn("备用", {c["name"] for c in self.stored()["cards"].values()})
         self.assertEqual(self.boundary.active().models.generation.model, "gen-b")
+
+    def test_a_stale_precheck_does_not_fall_back_to_a_full_save_after_close(self):
+        # 复核 F1-R：复判失败时就算世界已经关了，也不拿锁外的校验依据去做完整保存。
+        gen, _ = self.two_cards()
+        self.assertEqual(self.client.post("/api/persistent-worlds", json=LEGACY).status_code, 201)
+        real = provider_txn.save_cards_only
+        calls = []
+        real_save = provider_txn.save
+
+        def change_lines_close_then_save(*args, **kwargs):
+            doc = self.stored()
+            doc["cards"][gen]["model"] = "gen-b"
+            self.file.write_text(json.dumps(doc), encoding="utf-8")
+            self.assertEqual(self.boundary.reload("测试：磁盘线路变了").status, "ok")
+            self.assertEqual(self.client.post("/api/persistent-worlds/nightcord/close").status_code, 200)
+            return real(*args, **kwargs)
+
+        with patch.object(provider_txn, "save_cards_only", change_lines_close_then_save), \
+                patch.object(provider_txn, "save", lambda *a, **k: calls.append(1) or real_save(*a, **k)):
+            response = self.client.post(CARDS, json=_card(name="备用"))
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["detail"]["category"], "provider_changed")
+        self.assertEqual(calls, [])
+        self.assertNotIn("备用", {c["name"] for c in self.stored()["cards"].values()})
+
+    def test_clearing_every_card_still_needs_every_world_closed(self):
+        # 复核 F2-R：清空全部卡片显式要求全关，不靠来源变化间接挡住。
+        self.add(_card(name="备用", token=SPARE_KEY))
+        self.assertEqual(self.client.post("/api/persistent-worlds", json=LEGACY).status_code, 201)
+        before, snapshot = self.file.read_bytes(), self.boundary.active()
+        response = self.client.delete(URL)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["detail"]["category"], "world_open")
+        self.assert_unchanged(before, snapshot)
 
     def test_first_and_last_spare_card_while_env_lines_are_live(self):
         # 审查 F2：.env 生效、还没有 provider.json 时建第一张；删掉最后一张。

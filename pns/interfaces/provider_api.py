@@ -24,7 +24,8 @@
 # 不碰生效线路的写操作（新建卡片、编辑或删除没在用的卡片）：生效引用不变、被
 # 引用的卡片原样、按候选展开的两条线路与当前快照相同。这类写操作走只改卡片的
 # 事务——同一把锁、同样的恢复材料与隔离，但不停会话、不读磁盘上的其它配置，
-# 快照里只换卡片文件。切换、清空全部卡片、解除隔离仍要求世界全关。
+# 快照里只换卡片文件；拿锁后复判不通过就回 409 provider_changed、什么都不写。
+# 切换、清空全部卡片、解除隔离仍要求世界全关。
 #
 # 对外文字都是固定措辞或校验的固定文案，不带请求里的值，也不带 token。
 import os
@@ -302,11 +303,12 @@ def _commit(
 
 def _commit_cards_only(
     candidate: bytes, decide: Callable[[], Optional[ModelSettings]], reason: str
-) -> Optional[Dict[str, Any]]:
+) -> Dict[str, Any]:
     """世界开着时只改卡片：P7 同一把锁，不停会话、不重建。调用方已持闸门。
 
-    持锁复判不通过（期间有重载换了快照）就返回 None，什么都没写，由调用方
-    改走「要求关世界」的完整保存。
+    持锁复判不通过（期间有重载换了快照）就回 409 provider_changed，什么都没写。
+    不回落到完整保存：那条路的发布校验依据是锁外算的，已经跟此刻的快照对不上
+    （复核 F1-R），让调用方刷新后重新提交。
     """
     try:
         outcome = provider_txn.save_cards_only(
@@ -317,7 +319,10 @@ def _commit_cards_only(
     except SettingsQuarantined as e:
         raise _error(503, "settings_quarantined", str(e)) from None
     if outcome.status == provider_txn.OUTCOME_NOT_ELIGIBLE:
-        return None
+        raise _error(
+            409, "provider_changed",
+            "模型设置刚刚被重新加载过，这次没有写入任何内容；请刷新后重新提交",
+        )
     return _outcome(outcome)
 
 
@@ -343,11 +348,12 @@ def _write(
     reason: str,
     *,
     activation: bool = False,
+    always_closed: bool = False,
 ) -> Dict[str, Any]:
     """一次卡片写操作：闸门 → 读 → 改 → 校验 → 事务（世界开着只许只改卡片）。"""
     try:
         with plane.switch_gate.switch():
-            if activation:
+            if activation or always_closed:
                 _require_all_closed(plane)
             worlds_open = bool(list(plane.service.open_world_ids()))
             if BOUNDARY.quarantined:
@@ -363,14 +369,12 @@ def _write(
                 raise _error(400, "invalid_settings", str(e)) from None
             live_models = BOUNDARY.active().models
             publish_check = _check(before, after, catalog, activation=activation)
-            if worlds_open and _cards_only_models(before, after, catalog) is not None:
-                result = _commit_cards_only(
+            if worlds_open and not always_closed and _cards_only_models(before, after, catalog) is not None:
+                return _commit_cards_only(
                     candidate_payload(after, updated_by=_updated_by(request)),
                     lambda: _cards_only_models(before, after, catalog),
                     reason,
                 )
-                if result is not None:
-                    return result
             _require_all_closed(plane)
             return _commit(
                 candidate_payload(after, updated_by=_updated_by(request)),
@@ -419,7 +423,9 @@ def delete_card_route(
 @router.delete("", dependencies=_admin)
 def delete_provider_settings(request: Request, plane: WorldControlPlane = Depends(get_control_plane)):
     """删掉全部卡片、回到 .env。只想换回 .env 而留着卡片，用 PUT /active。"""
-    return _write(plane, request, lambda doc, _: clear_cards(doc), "面板删除全部模型卡片")
+    return _write(
+        plane, request, lambda doc, _: clear_cards(doc), "面板删除全部模型卡片", always_closed=True
+    )
 
 
 @router.post("/cards", status_code=201, dependencies=_admin)
@@ -493,14 +499,13 @@ def post_card(
                 live_models = BOUNDARY.active().models
                 after = put_card(before, card_id, body, catalog, create=True)
                 publish_check = _check(before, after, catalog)
-                result = None
                 if worlds_open and _cards_only_models(before, after, catalog) is not None:
                     result = _commit_cards_only(
                         candidate_payload(after, updated_by=_updated_by(request)),
                         lambda: _cards_only_models(before, after, catalog),
                         "面板新建模型卡片",
                     )
-                if result is None:
+                else:
                     _require_all_closed(plane)
                     result = _commit(
                         candidate_payload(after, updated_by=_updated_by(request)),
