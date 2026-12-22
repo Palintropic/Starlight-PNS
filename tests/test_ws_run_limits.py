@@ -16,7 +16,7 @@ for _path in (str(REPO_ROOT), str(REPO_ROOT / "scripts"), str(REPO_ROOT / "tests
 from pns.interfaces import simulate  # noqa: E402
 from pns.interfaces.authz import PRINCIPAL_SCOPE_KEY  # noqa: E402
 from pns.logic.simulation import MAX_GENERATION_TOKENS  # noqa: E402
-from pns.runtime.reload import SessionLimitReached, SessionSupervisor  # noqa: E402
+from pns.runtime.reload import DEFAULT_STOP_TIMEOUT, SessionLimitReached, SessionSupervisor  # noqa: E402
 from pns.runtime.session_runtime import (  # noqa: E402
     MAX_API_DELAY_SECONDS,
     MAX_SESSION_TURNS,
@@ -116,6 +116,17 @@ class OwnerWiringTests(unittest.IsolatedAsyncioTestCase):
         ) as create:
             await simulate.run_simulation(ws)
         self.assertEqual(create.call_args.kwargs["owner"], "u-7")
+
+    async def test_connections_without_a_principal_still_share_a_cap(self):
+        ws, _ = _socket([_params()], sends_before_gone=99)
+        with patch.object(
+            simulate.SessionRuntime, "create", return_value=_FakeRuntime()
+        ) as create:
+            await simulate.run_simulation(ws)
+        self.assertTrue(create.call_args.kwargs["owner"])
+
+    def test_a_sleeping_session_can_still_leave_within_the_reload_timeout(self):
+        self.assertLessEqual(MAX_API_DELAY_SECONDS * 2, DEFAULT_STOP_TIMEOUT)
 
 
 if __name__ == "__main__":

@@ -57,6 +57,7 @@ _DEFAULT_DRIFT_SCORES_FILE = _ROOT_DIR / "data" / "drift_scores.jsonl"
 
 # 会话参数来自客户端，每一项都会变成模型额度或占用时间，所以都有服务端上限。
 # api_delay 的上限还护着配置重载：重载要等会话退出，一个睡得太久的会话会让它超时。
+# 所以它要明显小于 reload.DEFAULT_STOP_TIMEOUT，改其中一个时两个一起看。
 MAX_SESSION_TURNS = 50
 MAX_API_DELAY_SECONDS = 30.0
 MAX_TEMPERATURE = 2.0
