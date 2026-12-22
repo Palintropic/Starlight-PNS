@@ -46,7 +46,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from uuid import uuid4
 
 import pns.logic.router as router_mod
-from pns.logic.simulation import GenerationTruncated, call_character
+from pns.logic.simulation import MAX_GENERATION_TOKENS, GenerationTruncated, call_character
 from pns.models.agency import AgencyBudget, AgencyError
 from pns.models.event import Event, EventScope, EventType, new_event_id
 from pns.models.session import SessionState
@@ -129,11 +129,6 @@ WARM_INTERVAL_ENV = "PNS_CACHE_WARM_INTERVAL_SECONDS"
 # `now` = 按下开局的那一分钟，世界时间从第一分钟起就与现实对齐。认不出来的值
 # 让开局响亮失败，不悄悄回落。
 FORMAL_START_ENV = "PNS_FORMAL_START"
-
-# 一次生成能配到的 token 上限（配置的上界，不是默认值；默认 1024）。
-# 撞到这个上限**不会**变成一句被砍掉一半的台词：那种情况在
-# pns/logic/simulation.py 里响亮失败，再由这一层翻译成一次可重试的生成失败。
-MAX_GENERATION_TOKENS = 8192
 
 # 一个世界**一生**能提交多少个动作的上界（配置的上界，不是默认值）。
 # 它跟单次 Start 的额度是两件事，见 AutonomySettings.world_action_cap。

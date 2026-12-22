@@ -7,7 +7,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from pns.runtime.session_runtime import SessionRuntime, SessionSetupError
 
-from .authz import required_scope
+from .authz import PRINCIPAL_SCOPE_KEY, required_scope
 from .recheck import IdentityGate, RecheckSlots
 
 router = APIRouter(tags=["simulate"])
@@ -73,10 +73,15 @@ async def run_simulation(ws: WebSocket):
         app = scope.get("app") if isinstance(scope, dict) else None
         plane = getattr(getattr(app, "state", None), "control_plane", None)
         usage_ledger = getattr(plane, "usage_ledger", None)
+        # 同时开几个会话按账户数，不按连接数。
+        principal = scope.get(PRINCIPAL_SCOPE_KEY) if isinstance(scope, dict) else None
+        owner = getattr(principal, "principal_id", None)
         if usage_ledger is not None:
-            runtime = SessionRuntime.create(params, authorize=gate, usage_ledger=usage_ledger)
+            runtime = SessionRuntime.create(
+                params, authorize=gate, usage_ledger=usage_ledger, owner=owner
+            )
         else:
-            runtime = SessionRuntime.create(params, authorize=gate)
+            runtime = SessionRuntime.create(params, authorize=gate, owner=owner)
     except SessionSetupError as e:
         if await _sent(ws.send_json({"type": "error", "message": str(e)})):
             await _sent(ws.close())
