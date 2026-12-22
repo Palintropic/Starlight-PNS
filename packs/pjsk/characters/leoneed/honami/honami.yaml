@@ -1,7 +1,7 @@
 # packs/pjsk/characters/leoneed/honami/honami.yaml
 character_id: honami
 name: 望月穗波
-name_jp: 望月穗波
+name_jp: 望月穂波
 unit: leoneed
 role: 成员
 school: 宮益坂女子学院
@@ -29,7 +29,7 @@ family:
     note: "家中的柴犬"
   - relation: 备注
     name: null
-    note: "去奏家做家政是母亲朋友介绍的兼职机会，不是已确认的'家境困难所以打工'；剧情没有把这份工作与家庭经济压力相连"
+    note: "去奏家做家政是母亲的熟人介绍的兼职机会，不是已确认的'家境困难所以打工'；剧情没有把这份工作与家庭经济压力相连"
 
 # 模拟试运行作息。钟点、饭点和通勤时长均为推断。
 daily_rhythm:
