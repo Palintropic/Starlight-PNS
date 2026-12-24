@@ -390,6 +390,69 @@ def _check_active(segments: Sequence[EventSegment], state: Mapping) -> None:
             raise ArchiveError("活动段第一条事件早于最后一卷的末尾（时间倒流）")
 
 
+def _validate_envelope_header(
+    payload: Mapping,
+) -> Tuple[int, str, str, int, datetime, str, Tuple[EventSegment, ...]]:
+    for required in _ENVELOPE_FIELDS:
+        if required not in payload:
+            raise ArchiveError(f"世界存档缺少必填字段: {required}")
+
+    version = payload["version"]
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ArchiveError("version 必须是整数")
+    if version in RETIRED_ARCHIVE_VERSIONS:
+        raise ArchiveError(
+            f"世界存档格式版本 {version} 属于已退役的世界（WORLD-1 之前）。"
+            "存档保留在磁盘上未被改动；本进程不再加载它"
+        )
+    if version not in READABLE_ARCHIVE_VERSIONS:
+        raise ArchiveError(
+            f"不支持的世界存档格式版本 {version}（本进程只认 "
+            f"{sorted(READABLE_ARCHIVE_VERSIONS)}）。升级存档是一次明确的人为决定，"
+            "不是恢复路径可以替人做的猜测。"
+        )
+    if version == 2:
+        # 版本 2 没有分卷：带着清单的"版本 2"是两种格式拼出来的东西。
+        if "segments" in payload:
+            raise ArchiveError("版本 2 的存档不该有分卷清单")
+        segments: Tuple[EventSegment, ...] = ()
+    else:
+        if "segments" not in payload:
+            raise ArchiveError("世界存档缺少必填字段: segments")
+        segments = _parse_segments(payload["segments"])
+
+    world_id = validate_world_id(payload["world_id"])
+    session_id = payload["session_id"]
+    if not isinstance(session_id, str) or not session_id:
+        raise ArchiveError("session_id 必须是非空字符串")
+    revision = _require_revision(payload["revision"])
+    clock = _parse_clock(payload["clock"], "存档时钟")
+    saved_at = payload.get("saved_at")
+    if saved_at is not None and not isinstance(saved_at, str):
+        raise ArchiveError("saved_at 必须是 ISO 时间字符串")
+    return (
+        version,
+        world_id,
+        session_id,
+        revision,
+        clock,
+        saved_at if saved_at is not None else "",
+        segments,
+    )
+
+
+def _validate_envelope_state(
+    world_id: str,
+    session_id: str,
+    clock: datetime,
+    segments: Sequence[EventSegment],
+    state: Mapping,
+) -> None:
+    """信封和状态的交叉校验：from_dict 老路与状态元数据发布共用。"""
+    _cross_check(world_id, session_id, clock, state)
+    _check_active(segments, state)
+
+
 def _legacy_time_events(payload: Dict, clock: datetime) -> None:
     """版本 2 没记时间事件链的起点，补一个。
 
@@ -617,57 +680,30 @@ class WorldArchive:
             "segments": [segment.to_dict() for segment in self.segments],
         }
 
+    def validate_envelope(self) -> None:
+        """按 from_dict 老路同一套规则重验信封与状态交叉一致性（不复制整棵状态树）。"""
+        envelope = self._envelope(self.state)
+        _, world_id, session_id, _, clock, _, segments = _validate_envelope_header(
+            envelope
+        )
+        _validate_envelope_state(world_id, session_id, clock, segments, self.state)
+
     @classmethod
     def from_dict(cls, payload, *, _owned: bool = False) -> "WorldArchive":
         """从磁盘形状恢复信封。**只校验信封**，状态的校验在 restore_state()。"""
         if not isinstance(payload, Mapping):
             raise ArchiveError("世界存档必须是字典")
-        for required in _ENVELOPE_FIELDS:
-            if required not in payload:
-                raise ArchiveError(f"世界存档缺少必填字段: {required}")
-
-        version = payload["version"]
-        if isinstance(version, bool) or not isinstance(version, int):
-            raise ArchiveError("version 必须是整数")
-        if version in RETIRED_ARCHIVE_VERSIONS:
-            raise ArchiveError(
-                f"世界存档格式版本 {version} 属于已退役的世界（WORLD-1 之前）。"
-                "存档保留在磁盘上未被改动；本进程不再加载它"
-            )
-        if version not in READABLE_ARCHIVE_VERSIONS:
-            raise ArchiveError(
-                f"不支持的世界存档格式版本 {version}（本进程只认 "
-                f"{sorted(READABLE_ARCHIVE_VERSIONS)}）。升级存档是一次明确的人为决定，"
-                "不是恢复路径可以替人做的猜测。"
-            )
-        if version == 2:
-            # 版本 2 没有分卷：带着清单的"版本 2"是两种格式拼出来的东西。
-            if "segments" in payload:
-                raise ArchiveError("版本 2 的存档不该有分卷清单")
-            segments: Tuple[EventSegment, ...] = ()
-        else:
-            if "segments" not in payload:
-                raise ArchiveError("世界存档缺少必填字段: segments")
-            segments = _parse_segments(payload["segments"])
-
-        world_id = validate_world_id(payload["world_id"])
-        session_id = payload["session_id"]
-        if not isinstance(session_id, str) or not session_id:
-            raise ArchiveError("session_id 必须是非空字符串")
-        revision = _require_revision(payload["revision"])
-        clock = _parse_clock(payload["clock"], "存档时钟")
-        saved_at = payload.get("saved_at")
-        if saved_at is not None and not isinstance(saved_at, str):
-            raise ArchiveError("saved_at 必须是 ISO 时间字符串")
+        version, world_id, session_id, revision, clock, saved_at, segments = (
+            _validate_envelope_header(payload)
+        )
         state = _plain(payload["state"], owned=_owned)
-        _cross_check(world_id, session_id, clock, state)
-        _check_active(segments, state)
+        _validate_envelope_state(world_id, session_id, clock, segments, state)
         return cls(
             world_id=world_id,
             session_id=session_id,
             revision=revision,
             clock=clock,
-            saved_at=saved_at if saved_at is not None else "",
+            saved_at=saved_at,
             state=state,
             version=version,
             segments=segments,
