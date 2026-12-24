@@ -42,6 +42,7 @@ from pns.runtime.autonomy.generation import (
     GenerationError, LineGenerator, _FailureReason, _LocalGenerationError,
 )
 from pns.world.context import render_world_context
+from pns.world.occasions import describe_today, is_special
 
 # 对外那句固定的失败原文。它们是**常量**，不是模板 —— 没有任何 provider 侧
 # 的数据能拼进来。
@@ -294,6 +295,16 @@ def render_situation(
         # 只读这个角色自己的位置与频道 —— 问它别人在哪，这份投影会抛错。
         "【此刻】" + render_world_context(view, context.character_id)
     ]
+    today = "【今天】" + describe_today(context.now, context.character_id, names) + "。"
+    if is_special(context.now, context.character_id):
+        # 措辞是拿真模型试出来的（12-25，MiMo v2.6-pro，25 時四人，每种场面 12 次）：
+        # 写"不用特意提"，两种场面加起来 24 次只有 1 次提到圣诞；写成下面这样，刚上线
+        # 没人说话时 7 次提到，正聊着别的时 2 次，大家已经互相祝过之后 0 次。
+        today += (
+            "你知道今天是什么日子，要不要提、怎么提，照你自己的性子来；"
+            "大家已经互相说过的祝福不用再说一遍，没发生过的约定、礼物和活动别编。"
+        )
+    parts.append(today)
     parts.append(
         "【你此刻正在做的事】"
         + _ACTIVITY_LABELS.get(context.activity, context.activity)

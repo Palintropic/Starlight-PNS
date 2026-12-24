@@ -87,6 +87,7 @@ from pns.runtime.formal_world import (
 )
 from pns.runtime.rhythm import RhythmDirector
 from pns.runtime.scheduler import PersistentScheduler
+from pns.world.occasions import describe_today
 
 # 已经是这些原因时 Stop 什么都不写：授权本来就没开，或已经关了。
 _STOP_IS_NOOP = frozenset({CognitionCause.NOT_STARTED, CognitionCause.OPERATOR_PAUSED})
@@ -1418,6 +1419,8 @@ class AutonomousRuntime:
         )
         situation_facts = (
             f"模拟时间：{plan.proposed_at.isoformat(timespec='minutes')}",
+            # 跟生成看到的是同一句：否则一句"圣诞快乐"会被当成没有依据的补写。
+            f"日历：{describe_today(plan.proposed_at, actor, own='本人')}",
             f"自己的 location_id：{location_id or 'unknown'}",
             f"自己的当前活动：{self.world.activity_of(actor).kind.value}",
             f"自己加入的 channel_id：{', '.join(channels) if channels else 'none'}",
