@@ -287,8 +287,11 @@ class ProposalPlan:
 
         提案对象留着不动：commit() 只会给 acted 记录写提案，被拒记录的细节
         全在 detail 里（见 AgencyRecord 的字段一致性约束）。
+
+        告别标记不跟过来：这句话没说出口，也就没有谁道过别。
         """
         merged = dict(self.detail)
+        merged.pop(FAREWELL_DETAIL_KEY, None)
         merged.update(detail)
         return replace(self, verdict=AgencyOutcome(verdict), detail=merged)
 
@@ -492,7 +495,7 @@ class AgencyEngine:
         horizon = self.clock - FAREWELL_HOLD_MAX
         farewell = None
         for record in reversed(self._state.agency.for_character(character_id)):
-            if record.decided_at < horizon:
+            if record.decided_at <= horizon:   # 满上限的那一刻就算到期
                 return False
             proposal = record.proposal
             if not record.outcome.acted or proposal is None:

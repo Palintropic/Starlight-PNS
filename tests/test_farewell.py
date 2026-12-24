@@ -24,6 +24,7 @@ from pns.models.exposure import ExposureReason  # noqa: E402
 from pns.models.observation import Observation  # noqa: E402
 from pns.runtime.agency.context import UpcomingRoutine, upcoming_routine  # noqa: E402
 from pns.runtime.agency.engine import FAREWELL_HOLD_MAX  # noqa: E402
+from pns.runtime.autonomy.audit import AuditError  # noqa: E402
 from pns.runtime.autonomy.generation import (  # noqa: E402
     FAREWELL_TOKEN,
     GenerationError,
@@ -193,8 +194,24 @@ class FarewellTests(_FarewellWorld):
         with patch("pns.runtime.agency.engine.FAREWELL_HOLD_MAX", timedelta(minutes=30)):
             self.advance(world, 29)
             self.assertTrue(engine.signed_off("mizuki"))
-            self.advance(world, 2)
+            self.advance(world, 1)  # 正好满上限
             self.assertFalse(engine.signed_off("mizuki"))
+
+    def test_a_goodbye_that_was_never_said_leaves_no_mark(self):
+        # 判分一直给不出结果：这句话没落地，拒绝记录里也不该写着 ta 道过别。
+        world = self.create()
+        gone = AuditError("no judge", retryable=False)
+        with patch.object(world.runtime.auditor, "audit", side_effect=gone):
+            self.advance(world, 5)
+        refused = [
+            r for r in self.records(world, "mizuki")
+            if r.detail.get("reason") == "audit_unavailable"
+        ]
+        self.assertTrue(refused)
+        for record in refused:
+            self.assertNotIn("farewell", record.detail)
+        self.assertEqual(_spoken(world, "mizuki"), [])
+        self.assertFalse(world.state.agency_engine.signed_off("mizuki"))
 
     def test_others_hear_it_as_a_goodbye(self):
         world = self.create()
