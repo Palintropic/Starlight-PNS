@@ -3,7 +3,7 @@
 #     GET    /api/settings/provider              卡片（公开投影）、active、展开后的两条线路、隔离状态
 #     PUT    /api/settings/provider/active       切换：生成用哪张、判分跟随还是用哪张（可覆盖模型）
 #     POST   /api/settings/provider/cards        新建卡片（只保存不启用；可顺手建同 id 的账户）
-#     PUT    /api/settings/provider/cards/{id}   编辑卡片（token 留空 = 沿用已存的）
+#     PUT    /api/settings/provider/cards/{id}   编辑卡片（token 留空 = 沿用已存的；换了服务器必须重填）
 #     DELETE /api/settings/provider/cards/{id}   删除卡片（生成或判分正引用着就拒绝）
 #     DELETE /api/settings/provider              删掉全部卡片，回到 .env
 #     POST   /api/settings/provider/resolve      解除隔离：选定保留哪一份

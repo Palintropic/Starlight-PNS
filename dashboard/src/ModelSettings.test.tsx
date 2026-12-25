@@ -205,6 +205,31 @@ describe('模型卡片', () => {
     expect(document.body.innerHTML).not.toContain('sk-rotated-deepseek');
   });
 
+  it('编辑时换了服务器：token 变成必填；只改路径照旧可以留空', async () => {
+    stub();
+    const update = vi.spyOn(api, 'updateModelCard').mockResolvedValue(view());
+    render(<ModelSettings />);
+    await flush();
+    fireEvent.click(within(cardEl('DeepSeek')).getByRole('button', { name: '编辑' }));
+    const url = () => screen.getByLabelText('地址（Base URL）');
+    const save = () => screen.getByRole('button', { name: '保存' }) as HTMLButtonElement;
+
+    fireEvent.change(url(), { target: { value: 'https://api.deepseek.com/v1' } });
+    expect(save().disabled).toBe(false);
+    expect(tokenInput().placeholder).toContain('wxyz');
+
+    fireEvent.change(url(), { target: { value: 'https://relay.example/v1' } });
+    expect(save().disabled).toBe(true);
+    expect(tokenInput().placeholder).toBe('换了服务器，要重新填');
+    expect(update).not.toHaveBeenCalled();
+
+    fireEvent.change(tokenInput(), { target: { value: 'sk-relay' } });
+    expect(save().disabled).toBe(false);
+    fireEvent.click(save());
+    expect(update).toHaveBeenCalledWith('c-ds000002', expect.objectContaining({ token: 'sk-relay', base_url: 'https://relay.example/v1' }));
+    await flush();
+  });
+
   it('失败、取消、换编辑对象都清掉 token', async () => {
     stub();
     vi.spyOn(api, 'updateModelCard').mockRejectedValue(new api.ApiError('新设置没有生效', 400, 'rolled_back'));

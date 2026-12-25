@@ -1296,6 +1296,9 @@ def put_card(
 ) -> ProviderDocument:
     """新建或编辑一张卡片。token 留空 = 沿用这张卡片已存的；新建时必填。
 
+    沿用只限同一个服务器：Base URL 的协议、主机或端口变了就必须重填，否则下一次
+    模型调用会把旧服务商的 key 发给新地址。只改路径照旧沿用。
+
     新建或改挂账户时，不许指向已退役的账户；账户没变的编辑照收（备用卡片可以
     留着后来被退役的账户，启用时才拒绝）。
     """
@@ -1318,7 +1321,8 @@ def put_card(
         token = ""
     if not isinstance(token, str):
         raise ProviderSettingsError("token 必须是字符串")
-    if not token and current is not None:
+    reused = not token and current is not None
+    if reused:
         token = current.token.reveal()
     if not token:
         raise ProviderSettingsError("新建卡片需要填写 token")
@@ -1326,6 +1330,8 @@ def put_card(
     raw["judge_thinking"] = request.get("judge_thinking")
     raw["created_at"] = current.created_at if current is not None else _now()
     card = _parse_card(card_id, raw, catalog)
+    if reused and _origin(card.base_url) != _origin(current.base_url):
+        raise ProviderSettingsError("Base URL 换了服务器（协议、主机或端口），需要重新填写 token")
     if card.account == SIWC_ACCOUNT:
         acc = catalog.get(SIWC_ACCOUNT)
         if acc is None or acc.kind == "siwc":
@@ -1393,6 +1399,15 @@ def _split_url(url: str) -> Optional[SplitResult]:
     except ValueError:
         return None
     return parts
+
+
+def _origin(url: str) -> Optional[Tuple[str, str, int]]:
+    """（协议, 主机, 端口），默认端口补全；key 会发给谁就看这三样。"""
+    parts = _split_url(url)
+    if parts is None or not parts.hostname:
+        return None
+    port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
+    return parts.scheme, parts.hostname, port
 
 
 # ── 文件 ─────────────────────────────────────────────────────────────────
