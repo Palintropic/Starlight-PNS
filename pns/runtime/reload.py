@@ -22,7 +22,7 @@ import os
 import tempfile
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
@@ -371,6 +371,23 @@ class ConfigBoundary:
         finally:
             self._reload_lock.release()
 
+    @contextmanager
+    def provider_cards_transaction(self) -> Iterator["ProviderCardsTransaction"]:
+        """只改备用卡片、不换线路的持锁入口（世界开着时新建 / 编辑 / 删除备用卡片）。
+
+        跟 provider_transaction() 同一把锁、同样拿不到就 ReloadBusy、隔离中同样
+        拒绝；区别是**不关准入、不停会话、不从磁盘重建**：调用方已经证明生效线路
+        不变，这里只把快照里的卡片文件换成刚写下的那一份。收不了尾照样进隔离。
+        """
+        if not self._reload_lock.acquire(blocking=False):
+            raise ReloadBusy("已有一次配置重载或模型设置保存正在进行，请等它结束。")
+        try:
+            if self._quarantined:
+                raise SettingsQuarantined(QUARANTINE_MESSAGE)
+            yield ProviderCardsTransaction(self)
+        finally:
+            self._reload_lock.release()
+
     def _reload_locked(self, reason: str) -> ReloadResult:
         """普通重载：关准入 → 切换 → 开准入。调用方必须已经持有 _reload_lock。"""
         try:
@@ -469,6 +486,42 @@ class ProviderTransaction:
         """解除隔离成功、磁盘与内存一致之后调用。出门后准入重新打开。"""
         self._boundary._quarantined = False
         self._boundary._supervisor.close_gate(RELOADING_MESSAGE)
+
+
+class ProviderCardsTransaction:
+    """provider_cards_transaction() 里拿到的句柄。没有 swap：这条路不从磁盘重建。"""
+
+    def __init__(self, boundary: ConfigBoundary) -> None:
+        self._boundary = boundary
+
+    def replace_models(self, models: object, reason: str) -> ReloadResult:
+        """把快照里的模型设定换成 `models`，其余部分原样保留，revision 前进一位。
+
+        `models` 必须是调用方从当前快照的模型设定只换了卡片文件得来的：两条
+        生效线路、凭据投影都跟旧快照是同一份对象。正在跑的会话手里的旧快照
+        照常可用，不停任何人。
+        """
+        boundary = self._boundary
+        with boundary._swap_lock:
+            active = boundary._active
+            if active is None:
+                raise RuntimeError("还没有生效的配置快照，不能只替换卡片")
+            boundary._revision += 1
+            candidate = replace(active, models=models, revision=boundary._revision, built_at=_now())
+            boundary._active = candidate
+            result = ReloadResult(
+                status="ok",
+                revision=candidate.revision,
+                finished_at=_now(),
+                registry=candidate.to_dict(),
+            )
+            boundary._last_result = result
+        return result
+
+    def quarantine(self) -> None:
+        """事务收不了尾：进入隔离（与 ProviderTransaction.quarantine 相同）。"""
+        self._boundary._quarantined = True
+        self._boundary._supervisor.close_gate(QUARANTINE_MESSAGE)
 
 
 def _now() -> str:

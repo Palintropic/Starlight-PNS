@@ -15,14 +15,21 @@
 #
 # 写操作要 `accounts:manage`（只有管理员有）：换的是整台服务器的模型凭据。
 #
-# 每个卡片写操作（新建、编辑、删除、切换，不分生效没生效）的顺序都是固定的：
-# 进 ProviderSwitchGate → 所有持久世界都已关闭（判据是服务的已打开句柄集合）→
-# 读当前 provider.json（坏了就停，不当成空的接着写）→ 在内存里改 → 校验 →
-# P7 持锁入口里的文件事务（provider_txn）。"这张卡片有没有生效"在拿到闸门之后
-# 才读。锁顺序先闸门后 P7；世界入口只拿闸门。
+# 每个卡片写操作的顺序都是固定的：进 ProviderSwitchGate → 读当前 provider.json
+# （坏了就停，不当成空的接着写）→ 在内存里改 → 校验 → P7 持锁入口里的文件事务
+# （provider_txn）。"这张卡片有没有生效"在拿到闸门之后才读。锁顺序先闸门后 P7；
+# 世界入口只拿闸门。
+#
+# 世界全关时走完整保存（写盘 + 从磁盘重建快照）。有世界开着时，只放行能证明
+# 不碰生效线路的写操作（新建卡片、编辑或删除没在用的卡片）：生效引用不变、被
+# 引用的卡片原样、按候选展开的两条线路与当前快照相同。这类写操作走只改卡片的
+# 事务——同一把锁、同样的恢复材料与隔离，但不停会话、不读磁盘上的其它配置，
+# 快照里只换卡片文件；拿锁后复判不通过就回 409 provider_changed、什么都不写。
+# 切换、清空全部卡片、解除隔离仍要求世界全关。
 #
 # 对外文字都是固定措辞或校验的固定文案，不带请求里的值，也不带 token。
 import os
+from dataclasses import replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
@@ -101,6 +108,36 @@ def _require_all_closed(plane: WorldControlPlane) -> None:
             "换模型要先关闭所有世界，保存后再恢复；恢复时会照常检查内容采用、补跑离线时间",
             worlds=open_worlds,
         )
+
+
+def _cards_only_models(
+    before: ProviderDocument, after: ProviderDocument, catalog: AccountCatalog
+) -> Optional[ModelSettings]:
+    """世界开着时这次写操作能不能只改卡片。能就返回换好卡片文件的快照模型设定。
+
+    条件全部成立才算：生效引用不变（磁盘、候选与当前快照三者一致）；被引用的
+    卡片原样；按候选展开的线路与当前快照相同。返回的设定是当前快照那一份，只换
+    卡片文件和来源标记（env / panel，只影响面板显示，跟完整重建保持一致），
+    线路还是同一组对象，不按磁盘重新展开。
+
+    锁外调用只能当预判；真正放行以 save_cards_only 持锁时再调一次的结果为准。
+    """
+    live = BOUNDARY.active().models
+    if not (before.active == after.active == live.active):
+        return None
+    for card_id in before.active.cards():
+        if before.cards.get(card_id) != after.cards.get(card_id):
+            return None
+    try:
+        new = settings_from_document(
+            None if after.is_default else after, catalog, os.environ,
+            ooc_threshold=live.ooc_threshold, settings_dir=content_registry.SETTINGS_DIR,
+        )
+    except ProviderSettingsError:
+        return None
+    if _lines_differ_from_live(new, live):
+        return None
+    return replace(live, document=after, source=new.source)
 
 
 def _updated_by(request: Request) -> str:
@@ -261,6 +298,35 @@ def _commit(
         raise _error(409, "reload_in_progress", "配置正在重新加载，本次保存未写入任何内容，请稍后重试") from None
     except SettingsQuarantined as e:
         raise _error(503, "settings_quarantined", str(e)) from None
+    return _outcome(outcome)
+
+
+def _commit_cards_only(
+    candidate: bytes, decide: Callable[[], Optional[ModelSettings]], reason: str
+) -> Dict[str, Any]:
+    """世界开着时只改卡片：P7 同一把锁，不停会话、不重建。调用方已持闸门。
+
+    持锁复判不通过（期间有重载换了快照）就回 409 provider_changed，什么都没写。
+    不回落到完整保存：那条路的发布校验依据是锁外算的，已经跟此刻的快照对不上
+    （复核 F1-R），让调用方刷新后重新提交。
+    """
+    try:
+        outcome = provider_txn.save_cards_only(
+            BOUNDARY, content_registry.SETTINGS_DIR, candidate, decide, reason=reason
+        )
+    except ReloadBusy:
+        raise _error(409, "reload_in_progress", "配置正在重新加载，本次保存未写入任何内容，请稍后重试") from None
+    except SettingsQuarantined as e:
+        raise _error(503, "settings_quarantined", str(e)) from None
+    if outcome.status == provider_txn.OUTCOME_NOT_ELIGIBLE:
+        raise _error(
+            409, "provider_changed",
+            "模型设置刚刚被重新加载过，这次没有写入任何内容；请刷新后重新提交",
+        )
+    return _outcome(outcome)
+
+
+def _outcome(outcome: "provider_txn.SaveOutcome") -> Dict[str, Any]:
     reload = outcome.reload.to_dict() if outcome.reload is not None else None
     if outcome.status == provider_txn.OUTCOME_OK:
         return {**_view(), "reload": reload}
@@ -282,11 +348,14 @@ def _write(
     reason: str,
     *,
     activation: bool = False,
+    always_closed: bool = False,
 ) -> Dict[str, Any]:
-    """一次卡片写操作：闸门 → 世界全关 → 读 → 改 → 校验 → 事务。"""
+    """一次卡片写操作：闸门 → 读 → 改 → 校验 → 事务（世界开着只许只改卡片）。"""
     try:
         with plane.switch_gate.switch():
-            _require_all_closed(plane)
+            if activation or always_closed:
+                _require_all_closed(plane)
+            worlds_open = bool(list(plane.service.open_world_ids()))
             if BOUNDARY.quarantined:
                 raise _error(503, "settings_quarantined", QUARANTINE_MESSAGE)
             catalog, before = _read_for_write(content_registry.SETTINGS_DIR)
@@ -300,6 +369,13 @@ def _write(
                 raise _error(400, "invalid_settings", str(e)) from None
             live_models = BOUNDARY.active().models
             publish_check = _check(before, after, catalog, activation=activation)
+            if worlds_open and not always_closed and _cards_only_models(before, after, catalog) is not None:
+                return _commit_cards_only(
+                    candidate_payload(after, updated_by=_updated_by(request)),
+                    lambda: _cards_only_models(before, after, catalog),
+                    reason,
+                )
+            _require_all_closed(plane)
             return _commit(
                 candidate_payload(after, updated_by=_updated_by(request)),
                 reason,
@@ -347,7 +423,9 @@ def delete_card_route(
 @router.delete("", dependencies=_admin)
 def delete_provider_settings(request: Request, plane: WorldControlPlane = Depends(get_control_plane)):
     """删掉全部卡片、回到 .env。只想换回 .env 而留着卡片，用 PUT /active。"""
-    return _write(plane, request, lambda doc, _: clear_cards(doc), "面板删除全部模型卡片")
+    return _write(
+        plane, request, lambda doc, _: clear_cards(doc), "面板删除全部模型卡片", always_closed=True
+    )
 
 
 @router.post("/cards", status_code=201, dependencies=_admin)
@@ -378,7 +456,7 @@ def post_card(
     settings_dir = content_registry.SETTINGS_DIR
     try:
         with plane.switch_gate.switch():
-            _require_all_closed(plane)
+            worlds_open = bool(list(plane.service.open_world_ids()))
             if BOUNDARY.quarantined:
                 raise _error(503, "settings_quarantined", QUARANTINE_MESSAGE)
             catalog, before = _read_for_write(settings_dir)
@@ -395,9 +473,13 @@ def post_card(
                     })
                     # 先在假设账户已建的目录上把卡片校验完：卡片本身不合法就一个都不建。
                     trial = AccountCatalog(accounts={**catalog.accounts, card_id: account})
-                    _check(before, put_card(before, card_id, body, trial, create=True), trial)
+                    trial_after = put_card(before, card_id, body, trial, create=True)
+                    _check(before, trial_after, trial)
                 except ProviderSettingsError as e:
                     raise _error(400, "invalid_settings", str(e)) from None
+                if worlds_open and _cards_only_models(before, trial_after, trial) is None:
+                    # 建账户之前就判：开着世界又只能完整保存，一个都不建。
+                    _require_all_closed(plane)
                 try:
                     written = create_account(settings_dir, card_id, account.to_dict())
                 except NotPublished:
@@ -417,14 +499,22 @@ def post_card(
                 live_models = BOUNDARY.active().models
                 after = put_card(before, card_id, body, catalog, create=True)
                 publish_check = _check(before, after, catalog)
-                result = _commit(
-                    candidate_payload(after, updated_by=_updated_by(request)),
-                    "面板新建模型卡片",
-                    publish_check=publish_check,
-                    require_publish_check=lambda candidate_models: _lines_differ_from_live(
-                        candidate_models, live_models
-                    ),
-                )
+                if worlds_open and _cards_only_models(before, after, catalog) is not None:
+                    result = _commit_cards_only(
+                        candidate_payload(after, updated_by=_updated_by(request)),
+                        lambda: _cards_only_models(before, after, catalog),
+                        "面板新建模型卡片",
+                    )
+                else:
+                    _require_all_closed(plane)
+                    result = _commit(
+                        candidate_payload(after, updated_by=_updated_by(request)),
+                        "面板新建模型卡片",
+                        publish_check=publish_check,
+                        require_publish_check=lambda candidate_models: _lines_differ_from_live(
+                            candidate_models, live_models
+                        ),
+                    )
             except HTTPException as e:
                 if created is None:
                     raise

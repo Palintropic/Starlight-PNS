@@ -42,6 +42,7 @@ from pns.interfaces import provider_api  # noqa: E402
 from pns.interfaces.app import create_app  # noqa: E402
 from pns.interfaces.composition import AutonomySettings, WorldControlPlane  # noqa: E402
 from pns.runtime import content_registry, provider_settings, provider_txn  # noqa: E402
+from pns.runtime import reload as reload_module  # noqa: E402
 from pns.runtime.autonomy.clock_worker import ClockConfig  # noqa: E402
 from pns.runtime.autonomy.seeding import ActivationCadence  # noqa: E402
 from pns.runtime.provider_settings import ACCOUNTS_FILE, PROVIDER_FILE, ensure_env_account  # noqa: E402
@@ -450,29 +451,175 @@ class DiskEnvTests(ProviderApiTestBase):
 
 
 class WorldInteractionTests(ProviderApiTestBase):
-    def test_an_open_world_refuses_every_card_write(self):
+    def test_an_open_world_refuses_writes_that_touch_live_lines(self):
         gen, judge = self.two_cards()
         spare = self.add(_card(name="备用", token=SPARE_KEY))
         self.assertEqual(self.client.post("/api/persistent-worlds", json=LEGACY).status_code, 201)
         before, snapshot = self.file.read_bytes(), self.boundary.active()
         for name, call in (
-            ("新建", lambda: self.client.post(CARDS, json=_card())),
-            ("新建并建账户", lambda: self.client.post(CARDS, json={**_card(), "create_account": {}})),
-            ("编辑备用", lambda: self.client.put(f"{CARDS}/{spare}", json=_card(name="改名", token=""))),
             ("编辑生效", lambda: self.client.put(f"{CARDS}/{gen}", json=_card(model="x", token=""))),
-            ("删除备用", lambda: self.client.delete(f"{CARDS}/{spare}")),
+            ("编辑判分卡片", lambda: self.client.put(f"{CARDS}/{judge}", json=_judge_card(model="y", token=""))),
+            ("删除生效", lambda: self.client.delete(f"{CARDS}/{gen}")),
             ("切换", lambda: self.client.put(ACTIVE, json={"generation": spare, "judge": FOLLOW})),
             ("只改判分", lambda: self.client.put(ACTIVE, json={"generation": gen, "judge": {"card": spare}})),
             ("清空", lambda: self.client.delete(URL)),
         ):
             with self.subTest(name):
                 response = call()
+                if name == "删除生效":
+                    # 正被引用的卡片本来就删不掉（card_in_use），开不开世界都一样。
+                    self.assertEqual(response.status_code, 409, response.text)
+                    self.assertEqual(response.json()["detail"]["category"], "card_in_use")
+                    self.assert_unchanged(before, snapshot)
+                    continue
                 self.assertEqual(response.status_code, 409, response.text)
                 detail = response.json()["detail"]
                 self.assertEqual((detail["category"], detail["worlds"]), ("world_open", ["nightcord"]))
                 self.assert_unchanged(before, snapshot)
         self.assertFalse([a for a in self.accounts_on_disk() if a.startswith("c-")])
         self.assertIsNotNone(self.plane.service.opened("nightcord"))
+
+    def test_an_open_world_allows_spare_card_writes_without_touching_live_lines(self):
+        gen, judge = self.two_cards()
+        spare = self.add(_card(name="备用", token=SPARE_KEY))
+        self.assertEqual(self.client.post("/api/persistent-worlds", json=LEGACY).status_code, 201)
+        live = self.boundary.active()
+        stopped = []
+        real_stop_all = self.supervisor.stop_all
+        self.supervisor.stop_all = lambda reason: stopped.append(reason) or real_stop_all(reason)
+        self.addCleanup(setattr, self.supervisor, "stop_all", real_stop_all)
+        self.built.clear()
+        with patch.object(reload_module, "build_content_registry",
+                          side_effect=AssertionError("只改卡片不该从磁盘重建")):
+            created = self.client.post(CARDS, json=_card(name="新卡"))
+            self.assertEqual(created.status_code, 201, created.text)
+            with_account = self.client.post(CARDS, json={**_card(name="带账户"), "create_account": {}})
+            self.assertEqual(with_account.status_code, 201, with_account.text)
+            edited = self.client.put(f"{CARDS}/{spare}", json=_card(name="改名", token=""))
+            self.assertEqual(edited.status_code, 200, edited.text)
+            deleted = self.client.delete(f"{CARDS}/{created.json()['card']}")
+            self.assertEqual(deleted.status_code, 200, deleted.text)
+        now = self.boundary.active()
+        # 生效线路是同一组对象，世界、会话、客户端都没动。
+        self.assertIs(now.models.generation, live.models.generation)
+        self.assertIs(now.models.judge, live.models.judge)
+        self.assertEqual(now.models.active, live.models.active)
+        self.assertGreater(now.revision, live.revision)
+        self.assertEqual(stopped, [])
+        self.assertEqual(self.built, [])
+        self.assertIsNotNone(self.plane.service.opened("nightcord"))
+        # 磁盘与快照都看得见改动；恢复材料收干净了。
+        cards = self.stored()["cards"]
+        names = {c["name"] for c in (cards.values() if isinstance(cards, dict) else cards)}
+        self.assertIn("改名", names)
+        self.assertIn("带账户", names)
+        self.assertNotIn("新卡", names)
+        view = {c["name"] for c in self.client.get(URL).json()["settings"]["cards"]}
+        self.assertEqual(view, names)
+        self.assertFalse(provider_txn.pending(self.dir))
+        self.assertFalse((self.dir / provider_txn.PREV_FILE).exists())
+        self.assertIn(with_account.json()["account"], self.accounts_on_disk())
+        self.assert_no_tokens(edited)
+
+    def test_a_reload_between_precheck_and_lock_is_not_overwritten(self):
+        # 审查 F1：锁外算好的旧设定不能盖到随后重载出来的新快照上。
+        self.two_cards()
+        self.assertEqual(self.client.post("/api/persistent-worlds", json=LEGACY).status_code, 201)
+        real = provider_txn.save_cards_only
+        reloaded = {}
+
+        def reload_then_save(*args, **kwargs):
+            result = self.boundary.reload("测试：插进来的一次完整重载")
+            self.assertEqual(result.status, "ok")
+            reloaded["registry"] = self.boundary.active()
+            return real(*args, **kwargs)
+
+        with patch.object(provider_txn, "save_cards_only", reload_then_save):
+            self.add(_card(name="备用"))
+        now = self.boundary.active()
+        self.assertIs(now.models.generation, reloaded["registry"].models.generation)
+        self.assertIs(now.models.judge, reloaded["registry"].models.judge)
+        self.assertGreater(now.revision, reloaded["registry"].revision)
+        self.assertIn("备用", {c["name"] for c in self.client.get(URL).json()["settings"]["cards"]})
+
+    def test_a_reload_that_changes_live_lines_rejects_the_write(self):
+        gen, _ = self.two_cards()
+        self.assertEqual(self.client.post("/api/persistent-worlds", json=LEGACY).status_code, 201)
+        real = provider_txn.save_cards_only
+
+        def change_lines_then_save(*args, **kwargs):
+            doc = self.stored()
+            doc["cards"][gen]["model"] = "gen-b"
+            self.file.write_text(json.dumps(doc), encoding="utf-8")
+            self.assertEqual(self.boundary.reload("测试：磁盘线路变了").status, "ok")
+            return real(*args, **kwargs)
+
+        with patch.object(provider_txn, "save_cards_only", change_lines_then_save):
+            response = self.client.post(CARDS, json=_card(name="备用"))
+        self.assertEqual(response.status_code, 409, response.text)
+        # 复核 F1-R：不回落到完整保存（那条路的校验依据是锁外的），直接让面板重来。
+        self.assertEqual(response.json()["detail"]["category"], "provider_changed")
+        self.assertNotIn("备用", {c["name"] for c in self.stored()["cards"].values()})
+        self.assertEqual(self.boundary.active().models.generation.model, "gen-b")
+
+    def test_a_stale_precheck_does_not_fall_back_to_a_full_save_after_close(self):
+        # 复核 F1-R：复判失败时就算世界已经关了，也不拿锁外的校验依据去做完整保存。
+        gen, _ = self.two_cards()
+        self.assertEqual(self.client.post("/api/persistent-worlds", json=LEGACY).status_code, 201)
+        real = provider_txn.save_cards_only
+        calls = []
+        real_save = provider_txn.save
+
+        def change_lines_close_then_save(*args, **kwargs):
+            doc = self.stored()
+            doc["cards"][gen]["model"] = "gen-b"
+            self.file.write_text(json.dumps(doc), encoding="utf-8")
+            self.assertEqual(self.boundary.reload("测试：磁盘线路变了").status, "ok")
+            self.assertEqual(self.client.post("/api/persistent-worlds/nightcord/close").status_code, 200)
+            return real(*args, **kwargs)
+
+        with patch.object(provider_txn, "save_cards_only", change_lines_close_then_save), \
+                patch.object(provider_txn, "save", lambda *a, **k: calls.append(1) or real_save(*a, **k)):
+            response = self.client.post(CARDS, json=_card(name="备用"))
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["detail"]["category"], "provider_changed")
+        self.assertEqual(calls, [])
+        self.assertNotIn("备用", {c["name"] for c in self.stored()["cards"].values()})
+
+    def test_clearing_every_card_still_needs_every_world_closed(self):
+        # 复核 F2-R：清空全部卡片显式要求全关，不靠来源变化间接挡住。
+        self.add(_card(name="备用", token=SPARE_KEY))
+        self.assertEqual(self.client.post("/api/persistent-worlds", json=LEGACY).status_code, 201)
+        before, snapshot = self.file.read_bytes(), self.boundary.active()
+        response = self.client.delete(URL)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["detail"]["category"], "world_open")
+        self.assert_unchanged(before, snapshot)
+
+    def test_first_and_last_spare_card_while_env_lines_are_live(self):
+        # 审查 F2：.env 生效、还没有 provider.json 时建第一张；删掉最后一张。
+        self.assertEqual(self.client.post("/api/persistent-worlds", json=LEGACY).status_code, 201)
+        live = self.boundary.active().models
+        self.assertEqual(live.source, "env")
+        card = self.add(_card(name="第一张", token=SPARE_KEY))
+        now = self.boundary.active().models
+        self.assertIs(now.generation, live.generation)
+        self.assertEqual(now.source, "panel")
+        response = self.client.delete(f"{CARDS}/{card}")
+        self.assertEqual(response.status_code, 200, response.text)
+        now = self.boundary.active().models
+        self.assertIs(now.generation, live.generation)
+        self.assertEqual(now.source, "env")
+        self.assertEqual(self.client.get(URL).json()["settings"]["cards"], [])
+        self.assertIsNotNone(self.plane.service.opened("nightcord"))
+
+    def test_a_spare_card_saved_while_open_can_be_activated_after_close(self):
+        self.two_cards()
+        self.assertEqual(self.client.post("/api/persistent-worlds", json=LEGACY).status_code, 201)
+        spare = self.add(_card(name="备用", model="spare-model", token=SPARE_KEY))
+        self.assertEqual(self.client.post("/api/persistent-worlds/nightcord/close").status_code, 200)
+        self.activate(spare)
+        self.assertEqual(self.boundary.active().models.generation.model, "spare-model")
 
     def test_a_restored_world_uses_the_new_card(self):
         self.assertEqual(self.client.post("/api/persistent-worlds", json=LEGACY).status_code, 201)
@@ -1004,6 +1151,25 @@ class SiwcCardStatusTest(ProviderApiTestBase):
 
         self.activate("env")
         self.assertEqual(self.client.get(URL).json()["settings"]["active"]["generation"], "env")
+
+    def test_spare_and_rescue_cards_while_siwc_is_live_and_a_world_is_open(self):
+        from pns.runtime.provider_settings import SIWC_CARD
+
+        self._connect_siwc()
+        self.activate(SIWC_CARD)
+        self.assertEqual(self.client.post("/api/persistent-worlds", json=LEGACY).status_code, 201)
+        live = self.boundary.active().models
+        spare = self.add(_card(name="备用"))
+        self.assertIs(self.boundary.active().models.generation, live.generation)
+        # SIWC 登录坏了：开着世界照样能先存一张救援卡片，切过去再关世界。
+        (self.dir / "siwc_profiles.json").write_text("{not json", encoding="utf-8")
+        rescue = self.add(_card(name="救援"))
+        self.assertIs(self.boundary.active().models.generation, live.generation)
+        self.assertEqual(self.boundary.active().models.active.generation, SIWC_CARD)
+        names = {c["name"] for c in self.client.get(URL).json()["settings"]["cards"]}
+        self.assertTrue({"备用", "救援"} <= names)
+        self.assertIsNotNone(self.plane.service.opened("nightcord"))
+        self.assertTrue(spare and rescue)
 
     def _rewrite_profile(self, **fields):
         import json

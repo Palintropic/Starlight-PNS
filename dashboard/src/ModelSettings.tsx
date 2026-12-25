@@ -451,7 +451,7 @@ export default function ModelSettings() {
     <div className="mcards entrance">
       <div className="accounts-head">
         <p className="accounts-note">
-          切换、添加、编辑、删除卡片都要先<strong>关闭所有世界</strong>，做完再恢复；恢复时会照常检查内容采用、补跑离线时间。
+          添加卡片、编辑或删除没在用的卡片，世界开着也可以做；切换卡片、编辑正在用的卡片要先<strong>关闭所有世界</strong>，做完再恢复，恢复时会照常检查内容采用、补跑离线时间。
           token 提交后不回显，也不会保存在浏览器里。
         </p>
         <button className="btn" onClick={refresh}>刷新</button>
