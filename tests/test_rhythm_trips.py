@@ -391,6 +391,7 @@ class TripRuntimeTests(unittest.TestCase):
         rhythm = DailyRhythm(
             character_id="mizuki",
             segments=(
+                _segment("01:00", ActivityKind.ONLINE_CHATTING, "mizuki_home_room", "nightcord"),
                 _segment("04:00", ActivityKind.RESTING, "mizuki_home_room"),
                 _segment("12:00", ActivityKind.STUDYING, "kamiyama_high"),
                 _segment("12:23", ActivityKind.IDLE, "clothing_store_floor"),
@@ -449,6 +450,27 @@ class TripRuntimeTests(unittest.TestCase):
                 runtime.advance(6 * 60)  # 下一段照常接管
                 self.assertEqual(world.location_of("mizuki"), "mizuki_home_room")
                 self.assertIs(world.activity_of("mizuki").kind, ActivityKind.RESTING)
+                self.assertFalse(world.is_in_channel("mizuki", "nightcord"))
+
+    def test_a_decision_about_one_segment_does_not_cancel_the_next(self):
+        # 12:00 段还没开始就被人叫停；紧跟着的 12:10 段路更远，但那时它还不是下一段。
+        rhythm = DailyRhythm(
+            character_id="mizuki",
+            segments=(
+                _segment("04:00", ActivityKind.RESTING, "mizuki_home_room"),
+                _segment("12:00", ActivityKind.STUDYING, "kamiyama_high"),
+                _segment("12:10", ActivityKind.IDLE, "clothing_store_floor"),
+            ),
+        )
+        state, runtime = _runtime(t(11, 30), rhythm)
+        runtime.advance(22)  # 11:52：在去学校的路上
+        world = state.world_state
+        self.assertIs(world.activity_of("mizuki").kind, ActivityKind.COMMUTING)
+        commit_session_event(state, self._idle(state, {}))
+        runtime.advance(7)  # 11:59：12:00 段闭嘴
+        self.assertIs(world.activity_of("mizuki").kind, ActivityKind.IDLE)
+        runtime.advance(60)
+        self.assertEqual(world.location_of("mizuki"), "clothing_store_floor")
 
     def test_a_restore_mid_trip_continues_from_where_she_is(self):
         state, runtime = _runtime(t(11, 30))
