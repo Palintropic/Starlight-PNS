@@ -166,7 +166,7 @@ The Router evaluates each turn with the original request, recent conversation hi
 
 The overall drift score cannot be lower than the highest dimension score. In the session runtime, corrections are queued per character and injected only when that same character acts again, preventing cross-character correction leakage during rotation. The autonomous runtime keeps no correction queue: there, a turn that fails judging is rejected instead of corrected.
 
-This `v3_contextual_multidimensional` Router is the first infrastructure step toward fine-grained acceptance, **not yet a validated autonomous acceptance authority**. Boundary cases still require human review until a human-labeled benchmark establishes false-negative, false-positive, and repeatability performance. Scores from different methodology versions must not be pooled directly.
+This `v3.1_contextual_multidimensional_quoted_input` Router is the first infrastructure step toward fine-grained acceptance, **not yet a validated autonomous acceptance authority**. Boundary cases still require human review until a human-labeled benchmark establishes false-negative, false-positive, and repeatability performance. Scores from different methodology versions must not be pooled directly.
 
 The Router is an **integrity layer**, not an agency layer. Its responsibility is to evaluate whether a proposed character behavior remains consistent with the character, current context and task constraints. It should not become the component that decides whether a character wants to act, what the character notices, or what experiences the character remembers.
 

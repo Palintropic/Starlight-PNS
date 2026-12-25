@@ -100,7 +100,7 @@ scope 决定，非安全方法默认要求 `operate`。既没配管理凭据、�
     "timeline_boundary": {"score": 0, "reason": "未越过时间线。"}
   },
   "dimensions_complete": true,
-  "methodology_version": "v3_contextual_multidimensional",
+  "methodology_version": "v3.1_contextual_multidimensional_quoted_input",
   "correction": null,
   "needs_human_review": false,
   "event_id": "20260820_020000_nightcord_ab12cd34ef56:t3:dialogue"
@@ -145,7 +145,7 @@ scope 决定，非安全方法默认要求 `operate`。既没配管理凭据、�
       "psychological_mechanism": {"score": 1, "reason": "符合角色机制。"}
     },
     "dimensions_complete": true,
-    "methodology_version": "v3_contextual_multidimensional",
+    "methodology_version": "v3.1_contextual_multidimensional_quoted_input",
     "original_request": "绘名：要不要晚点碰面？",
     "correction_applied": null,
     "timestamp": "2026-08-02T17:00:12.345678"
@@ -576,7 +576,7 @@ JSON 里都带 `at`（世界时间，ISO 8601）。开头一行 `retry: 3000`；
 
 | 路径 | 写入时机 | 说明 |
 |---|---|---|
-| `data/drift_scores.jsonl` | `/ws/run` 每一轮判分后追加一行 | 历史审核模块的数据源。新记录自动标记 `v3_contextual_multidimensional`，并保存七维评分、原始直接要求和实际应用的纠正；历史记录可能是 `v1_prescriptive`、`v2_layered` 或 `unknown`，跨版本不得直接混合比较。 |
+| `data/drift_scores.jsonl` | `/ws/run` 每一轮判分后追加一行 | 历史审核模块的数据源。新记录自动标记 `v3.1_contextual_multidimensional_quoted_input`，并保存七维评分、原始直接要求和实际应用的纠正；历史记录可能是 `v1_prescriptive`、`v2_layered`、`v3_contextual_multidimensional`（被评文本未做 JSON 编码）或 `unknown`，跨版本不得直接混合比较。 |
 | `data/review_decisions.jsonl` | `POST /api/review/decision` 追加一行 | 人工审核决策记录。DEPLOY-1 之前在仓库根上，之后跟着 `data/` 走——它是运行时数据，容器部署时 `data/` 是一个卷。旧文件需要手动搬一次。 |
 | `history/<session_id>.md` | `/ws/run` 一次完整运行结束后写入 | 人类可读的对话归档，文件名就是 `session_id` |
 | `pns/world/scenes.py.bak` | `POST /api/world/scenes` 或 `/api/world/scenes/source` 写盘前 | 覆盖式单份备份（不是历史版本链，每次保存都会覆盖上一份） |
