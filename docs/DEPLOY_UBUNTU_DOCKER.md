@@ -530,7 +530,8 @@ PNS_TRUSTED_ORIGINS=https://amia-nightcord-ubuntu.lan,https://192.168.3.115
 SSO 是可选的网页登录方式；本地密码、break-glass bearer、服务 token 都保留。
 生产启用前核验本地管理员的密码确实能登录。`.env.example` 的五项全部注释时关闭；
 issuer / client id / secret / redirect URI 必须配齐，会话分钟数可省略，默认 60，范围 1–720。
-只配置部分、空值、非 HTTPS URL、SSO 配齐而鉴权门关闭，都会拒绝启动。
+只配置部分、空值、非 HTTPS URL、SSO 配齐而鉴权门关闭、生产没设
+`PNS_SESSION_COOKIE_SECURE=true`，都会拒绝启动。
 issuer 按 discovery 原文填写（`https://account.palintropic.cn/`，末尾 `/` 不可省略）。
 
 固定回调：`https://amia-nightcord-ubuntu.lan/api/auth/sso/callback`；登出回同一 origin 的 `/`。

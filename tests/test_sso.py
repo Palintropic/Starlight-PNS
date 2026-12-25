@@ -417,6 +417,19 @@ class SsoApiTests(ApiTestCase):
         self.assertTrue(self.saved_session(sid)["authenticated"])
         self.assertEqual(len(self.accounts.list_humans()), 3)
 
+    def test_unauditable_failure_still_redirects_and_keeps_the_session(self):
+        sid = self.local_login()
+        locked = patch.object(
+            self.accounts, "record_event",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        )
+        _, q = self.start()
+        with locked, self.assertLogs(sso.logger, "ERROR") as logs:
+            denied = self.callback(q, error="access_denied")
+        self.assert_error(denied, "idp_denied")
+        self.assertNotIn("database is locked", "".join(logs.output))
+        self.assertTrue(self.saved_session(sid)["authenticated"])
+
     def test_login_audit_failure_rolls_back_new_account_and_preserves_local_session(self):
         sid = self.local_login()
         _, q = self.start()
@@ -1206,9 +1219,17 @@ class StartupCompatibilityTests(ApiTestCase):
                 registry_provider=lambda: self.registry,
             )
 
+    def test_production_sso_refuses_to_start_without_secure_cookies(self):
+        with self.assertRaisesRegex(DeploymentConfigError, "PNS_SESSION_COOKIE_SECURE=true"):
+            replace(self.settings, mode="production", sso=SSO, cookie_secure=False)
+        # The rule is about SSO in production only.
+        replace(self.settings, mode="production", sso=None, cookie_secure=False)
+        replace(self.settings, mode="development", sso=SSO, cookie_secure=False)
+        replace(self.settings, mode="production", sso=SSO, cookie_secure=True)
+
     def test_production_requires_local_password_admin_even_with_sso_admin(self):
         self.accounts.link_or_sync_sso(ISSUER, SUB, "admin", issued_at=100)
-        settings = replace(self.settings, mode="production", sso=SSO)
+        settings = replace(self.settings, mode="production", sso=SSO, cookie_secure=True)
         _verify_production_accounts(settings, self.accounts)
         # Rollback could disable it; the next new-image startup must fail.
         import sqlite3
