@@ -107,6 +107,21 @@ const editorOf = (card: ModelCard): Editor => ({
   account: card.account,
 });
 
+const originOf = (url: string): string | null => {
+  try {
+    return new URL(url.trim()).origin;
+  } catch {
+    return null;
+  }
+};
+
+/** 换了服务器就不能沿用已存的 token。任一边解析不出来时不猜，交给服务端判。 */
+const changesServer = (from: string, to: string): boolean => {
+  const before = originOf(from);
+  const after = originOf(to);
+  return before !== null && after !== null && before !== after;
+};
+
 const hostOf = (url: string | undefined): string => {
   if (!url) return '';
   try {
@@ -438,6 +453,7 @@ export default function ModelSettings() {
 
   const editingCard =
     editor?.mode === 'edit' ? settings?.cards.find((card) => card.id === editor.cardId) ?? null : null;
+  const needsNewToken = editor !== null && editingCard !== null && changesServer(editingCard.base_url, editor.base_url);
   const editorAccount = editor ? accounts[editor.account] : undefined;
   const allCards: AnyCard[] = settings
     ? [...settings.cards, settings.env_card, ...(settings.siwc_card ? [settings.siwc_card] : [])]
@@ -558,7 +574,9 @@ export default function ModelSettings() {
                     value={token}
                     onChange={(e) => setToken(e.target.value)}
                     placeholder={
-                      editingCard?.has_token
+                      needsNewToken
+                        ? '换了服务器，要重新填'
+                        : editingCard?.has_token
                         ? `留空沿用已存的${editingCard.token_hint ? `（末四位 ${editingCard.token_hint}）` : ''}`
                         : '必填'
                     }
@@ -652,7 +670,7 @@ export default function ModelSettings() {
                   type="submit"
                   disabled={
                     locked || !editor.name.trim() || !editor.base_url.trim() || !editor.model.trim() ||
-                    (editor.mode === 'new' && !token)
+                    ((editor.mode === 'new' || needsNewToken) && !token)
                   }
                 >
                   {busy ? '提交中…' : editor.mode === 'new' ? '添加' : '保存'}

@@ -217,6 +217,49 @@ class CardTests(ProviderApiTestBase):
         # 编辑生效中的卡片 = 一次切换。
         self.assertEqual(self.boundary.active().models.generator_model, "gen-b")
 
+    def test_a_stored_token_never_follows_the_card_to_another_server(self):
+        gen, _ = self.two_cards()
+        spare = self.add(_card(name="备用", token=SPARE_KEY))
+        before, snapshot = self.file.read_bytes(), self.boundary.active()
+        for name, url in (
+            ("换主机", "https://other.example/anthropic"),
+            ("子域名", "https://a.gen.example/anthropic"),
+            ("换端口", "https://gen.example:8443/anthropic"),
+            ("降成明文", "http://gen.example/anthropic"),
+        ):
+            for card in (gen, spare):
+                for token in ("", None):
+                    with self.subTest(name, card=card, token=token):
+                        response = self.client.put(
+                            f"{CARDS}/{card}", json=_card(url=url, token=token)
+                        )
+                        self.assertEqual(response.status_code, 400, response.text)
+                        self.assertIn("重新填写 token", response.text)
+                        self.assert_no_tokens(response)
+                        self.assert_unchanged(before, snapshot)
+
+    def test_the_same_server_or_a_new_token_is_accepted(self):
+        self.two_cards()
+        spare = self.add(_card(name="备用", token=SPARE_KEY))
+        for name, url in (
+            ("改路径", "https://gen.example/v2"),
+            ("写出默认端口", "https://gen.example:443/v2"),
+            ("大小写", "https://GEN.example/v2"),
+        ):
+            with self.subTest(name):
+                response = self.client.put(f"{CARDS}/{spare}", json=_card(url=url, token=""))
+                self.assertEqual(response.status_code, 200, response.text)
+                stored = self.stored()["cards"][spare]
+                self.assertEqual((stored["token"], stored["base_url"]), (SPARE_KEY, url))
+        fresh = "sk-fresh-canary-5544332211"
+        response = self.client.put(
+            f"{CARDS}/{spare}", json=_card(url="https://other.example/v1", token=fresh)
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn(fresh, response.text)
+        stored = self.stored()["cards"][spare]
+        self.assertEqual((stored["token"], stored["base_url"]), (fresh, "https://other.example/v1"))
+
     def test_invalid_requests_change_nothing(self):
         gen, judge = self.two_cards()
         before, snapshot = self.file.read_bytes(), self.boundary.active()
