@@ -231,6 +231,8 @@ class RhythmDirector:
             and event.type in _STATE_CHANGE_TYPES
             and _rhythm_key(event) != key
             for event in events.since(window)
+        ) or self._decided_on_the_road(
+            world, events, character_id, key, effective, effective_start
         )
         return _CharacterState(
             character_id=character_id,
@@ -255,6 +257,48 @@ class RhythmDirector:
             ):
                 earliest = event.occurred_at
         return earliest
+
+    def _decided_on_the_road(
+        self, world, events, character_id, key, segment, segment_start
+    ) -> bool:
+        """这一段在路上接管之后、自己还没留下任何事件之前，有没有别人替他做过决定。
+
+        人已经在通勤时接管，不会有本段的出门事件，窗口起点就停在还没到的段开始，
+        中间那几分钟别人的决定会漏掉。这里逐条看：那一刻他在路上，而且从那一刻
+        所在的地方算，本段已经该出门了，那就是对本段的决定。只认不是作息提交的
+        事件，上一段行程自己的那几跳不算。
+        """
+        if segment.location_id is None:
+            return False
+        history = [
+            event
+            for event in events.since(segment_start - timedelta(days=1))
+            if event.actor_id == character_id and event.type in _STATE_CHANGE_TYPES
+        ]
+        if any(_rhythm_key(event) == key for event in history):
+            return False
+        moves = [e for e in history if e.type is EventType.CHARACTER_LOCATION_CHANGED]
+        if moves:
+            place = moves[0].payload.get(MOVE_ORIGIN_KEY) or moves[0].location_id
+        else:
+            place = world.location_of(character_id)
+        commuting = False
+        for event in history:
+            if commuting and _rhythm_key(event) is None and event.occurred_at < segment_start:
+                if place == segment.location_id:
+                    minutes = 0
+                else:
+                    route = self._route(world, character_id, place, segment.location_id)
+                    minutes = None if route is None else route.total_minutes
+                if minutes is not None and (
+                    event.occurred_at >= segment_start - timedelta(minutes=minutes)
+                ):
+                    return True
+            if event.type is EventType.CHARACTER_ACTIVITY_CHANGED:
+                commuting = event.payload.get("activity") == ActivityKind.COMMUTING.value
+            elif event.type is EventType.CHARACTER_LOCATION_CHANGED:
+                place = event.location_id
+        return False
 
     @staticmethod
     def _route(world, character_id, here, there):

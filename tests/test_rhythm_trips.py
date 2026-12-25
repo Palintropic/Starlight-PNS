@@ -386,6 +386,70 @@ class TripRuntimeTests(unittest.TestCase):
             self.assertGreaterEqual(hop.occurred_at - since, timedelta(minutes=minutes))
             position, since = hop.location_id, hop.occurred_at
 
+    def test_a_decision_right_after_a_takeover_is_respected(self):
+        # 接管的那一段没有自己的出门事件；第一跳之前别人做的决定照样要算数。
+        rhythm = DailyRhythm(
+            character_id="mizuki",
+            segments=(
+                _segment("04:00", ActivityKind.RESTING, "mizuki_home_room"),
+                _segment("12:00", ActivityKind.STUDYING, "kamiyama_high"),
+                _segment("12:23", ActivityKind.IDLE, "clothing_store_floor"),
+                _segment("19:00", ActivityKind.RESTING, "mizuki_home_room"),
+            ),
+        )
+
+        def decide(kind, **extra):
+            return lambda clock: Event(
+                event_id="someone-else", type=kind, occurred_at=clock, actor_id="mizuki", **extra
+            )
+
+        cases = {
+            "活动": decide(
+                EventType.CHARACTER_ACTIVITY_CHANGED,
+                scope=EventScope.PRIVATE, payload={"activity": ActivityKind.IDLE.value},
+            ),
+            "地点": decide(
+                EventType.CHARACTER_LOCATION_CHANGED,
+                scope=EventScope.LOCATION, location_id="mizuki_home_room",
+            ),
+            "频道": decide(
+                EventType.PRESENCE_JOINED_CHANNEL,
+                scope=EventScope.CHANNEL, channel_id="nightcord",
+            ),
+        }
+        for name, event in cases.items():
+            with self.subTest(name):
+                state, runtime = _runtime(t(11, 58), rhythm, align=False)
+                world = state.world_state
+                runtime.advance(7)  # 12:05：在家门口，还没走到街上，下一段已经接管
+                self.assertIs(world.activity_of("mizuki").kind, ActivityKind.COMMUTING)
+                self.assertFalse(
+                    any(
+                        "12:23@" in (e.provenance or {}).get("segment_key", "")
+                        for e in state.events.events()
+                    ),
+                    "前提：接管的那一段还没留下任何事件",
+                )
+                commit_session_event(state, event(world.clock))
+                settled = (
+                    world.location_of("mizuki"),
+                    world.activity_of("mizuki").kind,
+                    world.is_in_channel("mizuki", "nightcord"),
+                )
+                for minutes in (1, 18, 60):  # 12:06、12:24（段已开始）、13:24
+                    runtime.advance(minutes)
+                    self.assertEqual(
+                        (
+                            world.location_of("mizuki"),
+                            world.activity_of("mizuki").kind,
+                            world.is_in_channel("mizuki", "nightcord"),
+                        ),
+                        settled,
+                    )
+                runtime.advance(6 * 60)  # 下一段照常接管
+                self.assertEqual(world.location_of("mizuki"), "mizuki_home_room")
+                self.assertIs(world.activity_of("mizuki").kind, ActivityKind.RESTING)
+
     def test_a_restore_mid_trip_continues_from_where_she_is(self):
         state, runtime = _runtime(t(11, 30))
         runtime.advance(20)  # 11:50 在 mizuki_home，路走了一跳
