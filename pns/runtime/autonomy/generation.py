@@ -52,6 +52,13 @@ MAX_LINE_CHARS = 2000
 # 决定它想说话。所以按不合法输出拒绝，结果跟不说话一样安静，但留有审计。
 ABSTAIN_TOKEN = "<ABSTAIN>"
 
+# FIX-62：模型可以在一句当面说话 / 频道消息的**末尾**标明"这一句是在道别"。
+# 令牌在交给判分、写进世界之前剥掉，只留下一个布尔标记；它只能出现一次、只能在
+# 句末、只能跟说话动作一起用。别的位置一律按不合法输出拒绝，理由跟混用
+# ABSTAIN 一样：令牌原样进世界历史就会被别人听见。
+FAREWELL_TOKEN = "<告别>"
+_FAREWELL_ACTIONS = frozenset({ActionId.SPEAK_HERE, ActionId.SEND_CHANNEL_MESSAGE})
+
 _LEADING_STAGE_DIRECTION = re.compile(r"^(?:（[^）]*）|\([^)]*\))")
 _JAPANESE_KANA = re.compile(r"[\u3040-\u30ff]")
 
@@ -84,6 +91,7 @@ class _FailureReason(Enum):
     OUTPUT_TYPE = "生成输出必须是字符串或 {'text': ...}"
     EMPTY = "生成输出是空的 —— 没说出口的话不是一句台词"
     MIXED_ABSTAIN = f"生成输出把台词和 {ABSTAIN_TOKEN} 混在一起，意图不明，不当台词处理"
+    MISPLACED_FAREWELL = f"{FAREWELL_TOKEN} 只能出现一次、在一句当面说话或频道消息的末尾"
     STAGE_DIRECTION = "生成输出不能以括号动作或舞台说明开头"
     KANA = "生成输出包含日文假名；自主中文对话只接受简体中文"
     OVERLONG = f"生成输出超过 {MAX_LINE_CHARS} 字，不接受截断：截断会把一句被砍掉一半的话当成角色说完了"
@@ -136,7 +144,19 @@ def _safe_retryable(e: GenerationError) -> bool:
 
 
 def parse_line(raw, context: GenerationContext) -> str:
-    """把生成器交回来的**原始形状**变成一句台词。
+    """把生成器交回来的**原始形状**变成一句台词（不认告别令牌）。
+
+    规则见 parse_utterance()；这里只是不接受 FAREWELL_TOKEN 的那一半，给不关心
+    告别的调用方用 —— 令牌不会被悄悄剥掉、标记也不会被悄悄丢掉。
+    """
+    text, farewell = parse_utterance(raw, context)
+    if farewell:
+        raise _LocalGenerationError(_FailureReason.MISPLACED_FAREWELL)
+    return text
+
+
+def parse_utterance(raw, context: GenerationContext) -> Tuple[str, bool]:
+    """把生成器交回来的**原始形状**变成 (一句台词, 是不是告别)。
 
     接受两种形状，别的一律拒绝：
 
@@ -161,7 +181,19 @@ def parse_line(raw, context: GenerationContext) -> str:
         raise _LocalGenerationError(_FailureReason.OUTPUT_TYPE)
     if not text:
         raise _LocalGenerationError(_FailureReason.EMPTY)
-    if ABSTAIN_TOKEN in text and text != ABSTAIN_TOKEN:
+    farewell = False
+    if FAREWELL_TOKEN in text:
+        body = text[: -len(FAREWELL_TOKEN)].rstrip() if text.endswith(FAREWELL_TOKEN) else None
+        if (
+            body is None
+            or FAREWELL_TOKEN in body
+            or getattr(context, "action_id", None) not in _FAREWELL_ACTIONS
+        ):
+            raise _LocalGenerationError(_FailureReason.MISPLACED_FAREWELL)
+        if not body:
+            raise _LocalGenerationError(_FailureReason.EMPTY)
+        text, farewell = body, True
+    if ABSTAIN_TOKEN in text and (farewell or text != ABSTAIN_TOKEN):
         raise _LocalGenerationError(_FailureReason.MIXED_ABSTAIN)
     if _LEADING_STAGE_DIRECTION.match(text):
         raise _LocalGenerationError(_FailureReason.STAGE_DIRECTION)
@@ -169,7 +201,7 @@ def parse_line(raw, context: GenerationContext) -> str:
         raise _LocalGenerationError(_FailureReason.KANA)
     if len(text) > MAX_LINE_CHARS:
         raise _LocalGenerationError(_FailureReason.OVERLONG)
-    return text
+    return text, farewell
 
 
 class LineGenerator:
@@ -333,7 +365,7 @@ class AuthoredLinePolicy(AgencyPolicy):
             ) from e
 
         try:
-            text = parse_line(raw, generation_context)
+            text, farewell = parse_utterance(raw, generation_context)
         except GenerationError as e:
             # 输出结构不对是**不可重试**的：同一个坏模板会一直吐同样的垃圾。
             raise self._generation_failure(
@@ -360,6 +392,7 @@ class AuthoredLinePolicy(AgencyPolicy):
             proposal_id,
             payload=payload,
             grounded_evidence=generation_context.grounded_evidence,
+            detail={"farewell": True} if farewell else None,
         )
 
     def _proposal(
@@ -370,6 +403,7 @@ class AuthoredLinePolicy(AgencyPolicy):
         *,
         payload,
         grounded_evidence=None,
+        detail=None,
     ) -> PolicyDecision:
         try:
             proposal = ActionProposal(
@@ -384,6 +418,7 @@ class AuthoredLinePolicy(AgencyPolicy):
         return PolicyDecision(
             proposals=(proposal,),
             rationale="authored line",
+            detail=dict(detail or {}),
             grounded_evidence=grounded_evidence,
         )
 
@@ -416,6 +451,7 @@ class AuthoredLinePolicy(AgencyPolicy):
 
 __all__ = [
     "ABSTAIN_TOKEN",
+    "FAREWELL_TOKEN",
     "MAX_LINE_CHARS",
     "AuthoredLinePolicy",
     "GenerationError",
@@ -423,4 +459,5 @@ __all__ = [
     "ScriptedLineGenerator",
     "first_authored_action",
     "parse_line",
+    "parse_utterance",
 ]

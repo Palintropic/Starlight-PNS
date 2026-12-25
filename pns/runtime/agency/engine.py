@@ -53,7 +53,11 @@ from pns.models.event import AUTHORITY_EVENT_TYPES, EventType
 from pns.models.frozen import thaw_json_value
 from pns.models.session import SessionState
 from pns.models.world_state import WorldState
-from pns.runtime.agency.context import AgencyContext, build_agency_context
+from pns.runtime.agency.context import (
+    AgencyContext,
+    build_agency_context,
+    upcoming_routine,
+)
 from pns.runtime.agency.effects import event_for_proposal
 from pns.runtime.agency.policy import (
     AgencyPolicy,
@@ -77,6 +81,40 @@ from pns.runtime.scheduler import REPLY_ACTIVATION_PREFIX
 # 在对话中途开口时会开一条新链，按链计数的上限因此永远到不了。固定节拍自己说的
 # 话不计入：否则人一多，节拍本身就能把名额占满，回话再也排不上。
 REPLY_BURST_WINDOW = timedelta(minutes=30)
+
+
+# FIX-62 告别：说话人自己标明"这一句是在道别"之后，到 ta 自己的下一次状态
+# 变更（换活动、移动、进出频道）为止都不再开口；最长这么久，防止一段很长的
+# 作息让人一直不说话。
+FAREWELL_HOLD_MAX = timedelta(hours=4)
+# 告别标记在 ACTED 记录 detail 里的键。放在 detail 而不是事件 payload：事件
+# payload 必须逐键等于提案声明的 payload，多一个键旧镜像就读不了存档。
+FAREWELL_DETAIL_KEY = "farewell"
+# 这些事件说明说话人自己的状态变了，告别到此为止。
+_FAREWELL_RESET_TYPES = frozenset(
+    {
+        EventType.CHARACTER_ACTIVITY_CHANGED,
+        EventType.CHARACTER_LOCATION_CHANGED,
+        EventType.PRESENCE_JOINED_CHANNEL,
+        EventType.PRESENCE_LEFT_CHANNEL,
+    }
+)
+_SPEECH_ACTIONS = frozenset({ActionId.SPEAK_HERE, ActionId.SEND_CHANNEL_MESSAGE})
+# 回话到期时说话人已经告别了。
+SIGNED_OFF = "signed_off"
+
+
+def is_farewell_record(record) -> bool:
+    """这条 Agency 记录是不是一句被说出来的告别（ACTED + 说话动作 + 标记）。"""
+    detail = getattr(record, "detail", None)
+    proposal = getattr(record, "proposal", None)
+    return (
+        record.outcome.acted
+        and proposal is not None
+        and proposal.action_id in _SPEECH_ACTIONS
+        and isinstance(detail, Mapping)
+        and detail.get(FAREWELL_DETAIL_KEY) is True
+    )
 
 
 # 角色已经不在世界里时的收尾理由。
@@ -249,8 +287,11 @@ class ProposalPlan:
 
         提案对象留着不动：commit() 只会给 acted 记录写提案，被拒记录的细节
         全在 detail 里（见 AgencyRecord 的字段一致性约束）。
+
+        告别标记不跟过来：这句话没说出口，也就没有谁道过别。
         """
         merged = dict(self.detail)
+        merged.pop(FAREWELL_DETAIL_KEY, None)
         merged.update(detail)
         return replace(self, verdict=AgencyOutcome(verdict), detail=merged)
 
@@ -336,12 +377,25 @@ class AgencyEngine:
         # 那次没提交成的认知本来也就没有记录可依）。
         self._asked: Set[str] = set()
         self._carried: Dict[str, Tuple] = {}
+        # 角色 ID → 内容作者写的作息表（或 None）。由协调器绑定；没绑就没有
+        # "接下来按习惯要做什么"这一行（FIX-62）。
+        self._rhythm_lookup = None
         # 绑定只允许一次。两个引擎会给同一条到期两个互相看不见的结论，
         # 而其中一个的审计记录会说"我处理过了"。
         try:
             state.attach_agency(self)
         except RuntimeError as e:
             raise AgencyEngineError(str(e)) from e
+
+    def bind_rhythm(self, lookup) -> None:
+        """绑定"这个角色的作息表"查询（角色 ID → DailyRhythm 或 None）。
+
+        作息归协调器管（入住会换一份），所以这里存的是查询而不是表本身。
+        重复绑定以最后一次为准：同一个会话的协调器重建时会重新绑。
+        """
+        if lookup is not None and not callable(lookup):
+            raise AgencyEngineError("作息查询必须是可调用对象")
+        self._rhythm_lookup = lookup
 
     # ── 读 ──────────────────────────────────────────────────────────────
     @property
@@ -401,7 +455,71 @@ class AgencyEngine:
         carried = self._state.arrangements.carried(
             character_id, self.clock, self._state.catch_up_target or self.clock
         )
-        return replace(context, arrangement_cues=self._state.arrangements.cues(carried))
+        rhythm = (
+            self._rhythm_lookup(character_id)
+            if self._rhythm_lookup is not None
+            else None
+        )
+        return replace(
+            context,
+            arrangement_cues=self._state.arrangements.cues(carried),
+            upcoming_routine=upcoming_routine(rhythm, self.clock),
+            farewell_event_ids=self._farewells_among(context.observations),
+        )
+
+    def _farewells_among(self, observations) -> frozenset:
+        """这些观察里，哪几条的来源是一句告别。只回答这几条，不多给。"""
+        wanted = {
+            observation.source_event_id
+            for observation in observations
+            if observation.source_event_id
+        }
+        if not wanted:
+            return frozenset()
+        oldest = min(observation.observed_at for observation in observations)
+        found = set()
+        for record in reversed(self._state.agency.records()):
+            if record.decided_at < oldest:
+                break
+            if record.event_id in wanted and is_farewell_record(record):
+                found.add(record.event_id)
+        return frozenset(found)
+
+    def signed_off(self, character_id: str) -> bool:
+        """这个角色此刻是不是在告别之后收声中（FIX-62）。纯读取，全部来自存档。
+
+        看 ta 最近一句说出口的话：是告别、在 FAREWELL_HOLD_MAX 之内、而且之后
+        世界历史里没有 ta 自己的状态变更（换活动、移动、进出频道），就是收声中。
+        告别之后又说了别的话（比如过期之后），以最近那句为准。
+        """
+        horizon = self.clock - FAREWELL_HOLD_MAX
+        farewell = None
+        for record in reversed(self._state.agency.for_character(character_id)):
+            if record.decided_at <= horizon:   # 满上限的那一刻就算到期
+                return False
+            proposal = record.proposal
+            if not record.outcome.acted or proposal is None:
+                continue
+            if proposal.action_id not in _SPEECH_ACTIONS:
+                continue
+            if not is_farewell_record(record):
+                return False
+            farewell = record
+            break
+        if farewell is None:
+            return False
+        after = False
+        for event in self._state.events.since(farewell.decided_at):
+            if event.event_id == farewell.event_id:
+                after = True
+                continue
+            if (
+                after
+                and event.actor_id == character_id
+                and event.type in _FAREWELL_RESET_TYPES
+            ):
+                return False
+        return after
 
     # ── 前置门 ──────────────────────────────────────────────────────────
     def _plan(self, due: ActivationDue, character_id: str, context: AgencyContext) -> PlanProposal:
@@ -445,6 +563,7 @@ class AgencyEngine:
             ),
             last_charged_at=last.decided_at if last is not None else None,
             picshare_browse_wake=picshare_browse_wake,
+            signed_off=self.signed_off(character_id),
         )
         minutes = self._budget.quiet_cooldown_minutes
         return plan_activation(
@@ -503,7 +622,7 @@ class AgencyEngine:
                 policy="",
                 proposed_at=proposed_at,
                 verdict=AgencyOutcome.QUIET,
-                detail={"reason": planning.reason.value},
+                detail={"reason": planning.reason.quiet_reason},
                 planning=planning,
             )
         if _reply_source(due) is not None:
@@ -695,9 +814,18 @@ class AgencyEngine:
                 detail=refusal,
                 rationale=decision.rationale,
             )
+        acted_detail = {}
+        if (
+            decision.detail.get(FAREWELL_DETAIL_KEY) is True
+            and proposal.action_id in _SPEECH_ACTIONS
+        ):
+            # 策略说这一句是告别（FIX-62）。只认这一个键、只认说话动作；策略
+            # detail 里的其它东西不进审计记录。
+            acted_detail[FAREWELL_DETAIL_KEY] = True
         return plan(
             AgencyOutcome.ACTED,
             proposal=proposal,
+            detail=acted_detail,
             rationale=decision.rationale,
             grounded_evidence=decision.grounded_evidence,
         )
@@ -883,6 +1011,9 @@ class AgencyEngine:
                 "why": "burst_full",
                 "medium": list(medium),
             }
+        if self.signed_off(character_id):
+            # 排上之后 ta 自己道了别（FIX-62）：不再替 ta 接话。
+            return None, {"reason": REPLY_LAPSED, "why": SIGNED_OFF}
         return medium, None
 
     def _reply_burst_full(self, medium: Tuple[str, str]) -> bool:
@@ -928,6 +1059,9 @@ class AgencyEngine:
             if member == event.actor_id:
                 continue
             if failed_preconditions(self.world, member, action_id, target_id):
+                continue
+            if self.signed_off(member):
+                # 已经道过别的人不再被问"要不要接这句"（FIX-62）。
                 continue
             if any(
                 pending.character_id == member and pending.due_at <= due_at

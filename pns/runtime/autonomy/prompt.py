@@ -309,6 +309,21 @@ def render_situation(
         "【你此刻正在做的事】"
         + _ACTIVITY_LABELS.get(context.activity, context.activity)
     )
+    upcoming = context.upcoming_routine
+    if upcoming is not None:
+        # FIX-62：深夜在房间里作词、身边就一个人，模型最自然的一句是"晚安"——
+        # 它不知道一会儿还要上线。只说下一段、只说是习惯；不让它在台词里预告。
+        if upcoming.channel_id:
+            where = f"在「{_display(channels, upcoming.channel_id)}」线上"
+        elif upcoming.location_id:
+            where = f"在{view.locations.get(upcoming.location_id).display}"
+        else:
+            where = ""
+        parts.append(
+            f"【按平时的习惯】{upcoming.at.strftime('%H:%M')} 起你一般会{where}"
+            f"（{_ACTIVITY_LABELS.get(upcoming.activity, upcoming.activity)}）。"
+            "这只是你知道的接下来的安排，不用特意在台词里提。"
+        )
 
     def visible_names(character_ids) -> str:
         return "、".join((names or {}).get(cid, cid) for cid in character_ids)
@@ -381,11 +396,17 @@ def render_situation(
         max_observed,
     )
     if observed:
+        farewells = {
+            id(context.observations[index]) for index in context.farewell_observations
+        }
+        lines = [
+            f"- {_observed_line(o, context, view, names, farewell=id(o) in farewells)}"
+            for o in observed
+        ]
         parts.append(
-            "【你最近看到/听到的】（标着「你」的是你自己说的）\n"
-            + "\n".join(
-                f"- {_observed_line(o, context, view, names)}" for o in observed
-            )
+            "【你最近看到/听到的】（标着「你」的是你自己说的；标着「道别」的，"
+            "是说话的人在跟大家告别、之后这段时间不再说话了）\n"
+            + "\n".join(lines)
         )
     elif context.observations:
         # 有观察、但一条都渲染不成对话行（比如只观察到别人上线/离线）。
@@ -447,6 +468,14 @@ def render_situation(
         "只输出 <ABSTAIN>。否则只输出你要说的那一句话本身：不要旁白、不要动作"
         "描写、不要加你自己的名字前缀，也不要解释你为什么这么说。"
     )
+    if context.action_id in (ActionId.SPEAK_HERE, ActionId.SEND_CHANNEL_MESSAGE):
+        # FIX-62：告别要成为一件事，而不只是一句话。说了晚安之后，世界不再
+        # 替这个人排下一句，直到 ta 的作息换到下一段。
+        parts.append(
+            "如果这一句是你在跟大家道别、说完之后这段时间不打算再说话了"
+            "（比如说晚安、说先下线了、说先走了），在这句话的最后加上 <告别>。"
+            "不是道别就不要加。"
+        )
     return "\n\n".join(parts)
 
 
@@ -460,7 +489,12 @@ def _ago(then: datetime, now: datetime) -> str:
 
 
 def _observed_line(
-    observation, context: GenerationContext, view: CharacterWorldView, names
+    observation,
+    context: GenerationContext,
+    view: CharacterWorldView,
+    names,
+    *,
+    farewell: bool = False,
 ) -> str:
     """一条观察渲染成"什么时候、在哪、谁说的"。
 
@@ -489,6 +523,8 @@ def _observed_line(
     if perceived.get("type") == DEPARTED_PERCEIVED_TYPE:
         # 离场不是一句话：只说谁离开了，锚点是出发地，没有去向。
         return f"{tag} {speaker or '有人'}离开了"
+    if farewell:
+        speaker = f"{speaker or '有人'}（道别）"
     return f"{tag} {speaker}：{perceived['text']}" if speaker else f"{tag} {perceived['text']}"
 
 

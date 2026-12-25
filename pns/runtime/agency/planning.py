@@ -27,7 +27,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import Dict, Optional, Sequence, Tuple
 
-from pns.models.cognition import QUIET_REASONS
+from pns.models.cognition import QUIET_COOLDOWN, QUIET_REASONS
 from pns.models.observation import Observation
 from pns.models.world_state import Availability
 from pns.runtime.agency.context import AgencyContext
@@ -49,10 +49,24 @@ class PlanningReason(str, Enum):
     FIRST_COGNITION = "first_cognition"
     COOLDOWN = "cooldown"
     COOLDOWN_ELAPSED = "cooldown_elapsed"
+    # FIX-62：说话人自己道过别、还没到 ta 的下一次状态变更。
+    SIGNED_OFF = "signed_off"
 
     @property
     def quiet(self) -> bool:
-        return self.value in QUIET_REASONS
+        return self.quiet_reason is not None
+
+    @property
+    def quiet_reason(self) -> Optional[str]:
+        """收尾记录 detail.reason 写什么（闭集 QUIET_REASONS 里的一个），不收尾为 None。
+
+        告别记成 cooldown 这一类：它是一段更长的、自己选的不开口。不另开新的
+        理由码，是因为 QUIET_REASONS 是存档校验的闭集，加一个码，旧镜像就读不了
+        带它的存档（回滚不安全）。具体是哪种冷却，看 detail.planning.reason。
+        """
+        if self is PlanningReason.SIGNED_OFF:
+            return QUIET_COOLDOWN
+        return self.value if self.value in QUIET_REASONS else None
 
 
 @dataclass(frozen=True)
@@ -73,6 +87,8 @@ class PlanningContext:
     last_charged_at: Optional[datetime]
     # 是否已通过单槽原子租约领取了一条未消费的非空 Picshare 浏览观察（WORLD-3 S2 §7.1）。
     picshare_browse_wake: bool = False
+    # FIX-62：这个角色道过别、还在收声中（由引擎从存档推导）。
+    signed_off: bool = False
 
     def to_dict(self) -> Dict:
         return {
@@ -90,6 +106,7 @@ class PlanningContext:
                 else None
             ),
             "picshare_browse_wake": self.picshare_browse_wake,
+            "signed_off": self.signed_off,
         }
 
 
@@ -101,6 +118,7 @@ def build_planning_context(
     observations_since_charged: Sequence[Observation],
     last_charged_at: Optional[datetime],
     picshare_browse_wake: bool = False,
+    signed_off: bool = False,
 ) -> PlanningContext:
     """把角色作用域的 AgencyContext 转写成规划上下文。
 
@@ -138,6 +156,7 @@ def build_planning_context(
         new_external_observations=new_external,
         last_charged_at=last_charged_at,
         picshare_browse_wake=bool(picshare_browse_wake),
+        signed_off=bool(signed_off),
     )
 
 
@@ -188,6 +207,8 @@ def plan_activation(
         return result(PlanningReason.NO_GATE)
     if context.availability == Availability.ASLEEP.value:
         return result(PlanningReason.ASLEEP)
+    if context.signed_off:
+        return result(PlanningReason.SIGNED_OFF)
     if context.company:
         return result(PlanningReason.COMPANY)
     if context.new_external_observations:
