@@ -477,7 +477,12 @@ def _failure(request, category, stage=None, cookie_name=None, *, matched=True):
     if stage is not None and not matched:
         _service(request).count_unmatched(stage)
     if stage is not None and matched and auth.accounts is not None:
-        _service(request).audit_failure(auth.accounts, stage, category)
+        try:
+            _service(request).audit_failure(auth.accounts, stage, category)
+        except sqlite3.Error:
+            # The login has already failed; a locked store must not turn the
+            # explained redirect into a 500.
+            logger.error("SSO %s failure could not be audited category=%s", stage, category)
     response = _private(RedirectResponse("/?sso_error=" + category, status_code=302))
     _clear_binding(response, auth, cookie_name)
     return response

@@ -285,6 +285,13 @@ class DeploymentSettings:
             )
         if self.sso is not None:
             self.sso.validate(development=not self.production)
+            if self.production and not self.cookie_secure:
+                # SSO 的地址都强制 HTTPS，会话 cookie 却默认不带 Secure：一次明文
+                # 请求就会把它带出去。漏配在启动时就要发现，不能靠文档提醒。
+                raise DeploymentConfigError(
+                    f"生产模式启用 SSO 时必须设置 {ENV_COOKIE_SECURE}=true；"
+                    f"否则会话 Cookie 会随明文 HTTP 请求发出去"
+                )
         token = self.admin_token
         if token is not None:
             if token != token.strip():
