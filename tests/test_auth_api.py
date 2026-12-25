@@ -371,6 +371,17 @@ class ScopeBoundaryTests(ApiTestCase):
         self.assertEqual(closed.exception.code, 1008)
         create.assert_not_called()
 
+    def test_a_websocket_session_is_counted_against_the_logged_in_account(self):
+        from pns.runtime.session_runtime import SessionSetupError
+
+        operator = self.as_operator()
+        with patch(
+            "pns.interfaces.simulate.SessionRuntime.create", side_effect=SessionSetupError("x")
+        ) as create, operator.websocket_connect("/ws/run") as ws:
+            ws.send_json({})
+            self.assertEqual(ws.receive_json()["type"], "error")
+        self.assertEqual(create.call_args.kwargs["owner"], self.operator.principal_id)
+
     def test_a_websocket_does_not_outlive_a_disabled_account(self):
         self._assert_handshake_identity_expires(enabled=False)
 

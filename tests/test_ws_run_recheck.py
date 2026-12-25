@@ -263,7 +263,7 @@ class HandlerTests(unittest.TestCase):
         ws, sent = _socket(_Auth(OPERATOR))
         holder = {}
 
-        def create(params, authorize=None):
+        def create(params, authorize=None, owner=None):
             holder["runtime"] = _FakeRuntime(authorize)
             return holder["runtime"]
 
@@ -278,7 +278,7 @@ class HandlerTests(unittest.TestCase):
         ws, sent = _socket(_Auth(OPERATOR), sends_before_gone=1)
         holder = {}
 
-        def create(params, authorize=None):
+        def create(params, authorize=None, owner=None):
             holder["runtime"] = _FakeRuntime(authorize)
             return holder["runtime"]
 
@@ -318,7 +318,7 @@ class HandlerTests(unittest.TestCase):
 
         seen = {}
 
-        def create(params, authorize=None):
+        def create(params, authorize=None, owner=None):
             seen["authorize"] = authorize
             return Healthy()
 

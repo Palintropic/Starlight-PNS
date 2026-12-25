@@ -29,14 +29,25 @@ scope 决定，非安全方法默认要求 `operate`。既没配管理凭据、�
 {
   "scene": "gate",
   "max_turns": 8,
-  "model": "gemini-3.1-flash-lite",
   "max_tokens": 1024,
   "temperature": 0.85,
   "api_delay": 1.0
 }
 ```
 
-所有字段可省略，缺省值：`scene` = 当前 `DEFAULT_SCENE`，`max_turns=8`，`model` = `GENERATOR_MODEL`（再回退到 `MODEL`），`max_tokens=1024`，`temperature=0.85`，`api_delay=1.0`。Router 评估模型独立读取 `EVALUATOR_MODEL`（再回退到 `MODEL`）。这些缺省值取自会话开始那一刻生效的配置快照，并在整个会话生命周期里保持不变——中途重载配置不会改变已经开跑的会话。
+所有字段可省略，缺省值：`scene` = 当前 `DEFAULT_SCENE`，`max_turns=8`，`max_tokens=1024`，`temperature=0.85`，`api_delay=1.0`。Router 评估模型独立读取 `EVALUATOR_MODEL`（再回退到 `MODEL`）。这些缺省值取自会话开始那一刻生效的配置快照，并在整个会话生命周期里保持不变——中途重载配置不会改变已经开跑的会话。
+
+**服务端上限。** 超出时返回一条 `{"type": "error"}` 然后关闭，不会悄悄截到上限：
+
+| 参数 | 范围 |
+|---|---|
+| `max_turns` | 1–50 |
+| `max_tokens` | 1–8192 |
+| `temperature` | 0–2 |
+| `api_delay` | 0–30 秒 |
+| `model` | 可省略；写了就必须等于当前生效的生成模型 |
+
+同一个主体最多同时开 3 个会话。不鉴权的本地开发模式里所有人是同一个主体，用管理凭据（`PNS_ADMIN_TOKEN`）的也是，各自合起来算 3 个。这些限制管的是单个会话和并发数，不是累计额度：一个账户仍然可以一个接一个地跑。
 
 > **`scene` 是兼容字段。** 请求里的 `scene` 只用来初始化世界状态：`pns/world/scene_compat.py`
 > 里的 `SCENE_WORLD_MAP` 把它显式映射成角色所在的 `location_id` 和线上频道；初始模拟时间与

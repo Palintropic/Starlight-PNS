@@ -10,6 +10,10 @@ from pathlib import Path
 from pns.world.context import render_clock, render_session_location
 import pns.logic.router as router_mod
 
+# 一次生成能配到的 token 上限（配置的上界，不是默认值；默认 1024），自主运行和
+# /ws/run 共用。撞到上限不会变成一句被砍掉一半的台词：下面会抛 GenerationTruncated。
+MAX_GENERATION_TOKENS = 8192
+
 
 class GenerationTruncated(ValueError):
     """模型在说完之前撞到了 max_tokens。

@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pns.logic.router as router_mod
 from pns.logic.simulation import (
+    MAX_GENERATION_TOKENS,
     GenerationTruncated,
     append_drift_record,
     call_character_async,
@@ -26,7 +27,12 @@ from pns.runtime.event_commit import (
     project_turn_message,
 )
 from pns.runtime.provider_settings import ProviderSettingsError
-from pns.runtime.reload import BOUNDARY, SessionAdmissionClosed, SessionSupervisor
+from pns.runtime.reload import (
+    BOUNDARY,
+    SessionAdmissionClosed,
+    SessionLimitReached,
+    SessionSupervisor,
+)
 from pns.runtime.scheduler import PersistentScheduler
 from pns.runtime.usage_ledger import (
     FAILURE_AUTH,
@@ -48,6 +54,14 @@ from pns.world.scene_compat import SceneMappingError
 _ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 _DEFAULT_HISTORY_DIR = _ROOT_DIR / "history"
 _DEFAULT_DRIFT_SCORES_FILE = _ROOT_DIR / "data" / "drift_scores.jsonl"
+
+# 会话参数来自客户端，每一项都会变成模型额度或占用时间，所以都有服务端上限。
+# api_delay 的上限还护着配置重载：重载要等会话退出，一个睡得太久的会话会让它超时。
+# 所以它要明显小于 reload.DEFAULT_STOP_TIMEOUT，改其中一个时两个一起看。
+MAX_SESSION_TURNS = 50
+MAX_API_DELAY_SECONDS = 30.0
+MAX_TEMPERATURE = 2.0
+MAX_SESSIONS_PER_OWNER = 3
 
 # 发起这次会话的身份不再成立时的停止原因。
 STOP_AUTHORIZATION_LOST = "authorization_lost"
@@ -204,6 +218,7 @@ class SessionRuntime:
         drift_scores_file: Path = _DEFAULT_DRIFT_SCORES_FILE,
         authorize: Optional[Callable[[], Awaitable[bool]]] = None,
         usage_ledger=None,
+        owner: Optional[str] = None,
     ) -> "SessionRuntime":
         if not isinstance(params, dict):
             raise SessionSetupError("会话参数必须是 JSON 对象")
@@ -220,13 +235,23 @@ class SessionRuntime:
             max_tokens = int(params.get("max_tokens", 1024))
             temperature = float(params.get("temperature", 0.85))
             api_delay = float(params.get("api_delay", 1.0))
-        except (TypeError, ValueError) as e:
+        except (TypeError, ValueError, OverflowError) as e:
             raise SessionSetupError("max_turns、max_tokens、temperature 和 api_delay 必须是数字") from e
 
-        if max_turns < 1 or max_tokens < 1 or api_delay < 0:
-            raise SessionSetupError("max_turns 和 max_tokens 必须大于 0，api_delay 不能小于 0")
+        # 都写成 not (下限 <= x <= 上限)：JSON 解析会放进 NaN，只有这种写法拒得掉它。
+        if not 1 <= max_turns <= MAX_SESSION_TURNS:
+            raise SessionSetupError(f"max_turns 必须在 1 到 {MAX_SESSION_TURNS} 之间")
+        if not 1 <= max_tokens <= MAX_GENERATION_TOKENS:
+            raise SessionSetupError(f"max_tokens 必须在 1 到 {MAX_GENERATION_TOKENS} 之间")
+        if not 0 <= temperature <= MAX_TEMPERATURE:
+            raise SessionSetupError(f"temperature 必须在 0 到 {MAX_TEMPERATURE:g} 之间")
+        if not 0 <= api_delay <= MAX_API_DELAY_SECONDS:
+            raise SessionSetupError(f"api_delay 必须在 0 到 {MAX_API_DELAY_SECONDS:g} 秒之间")
 
-        model = params.get("model") or registry.models.generator_model
+        # 模型由服务端的线路决定。客户端可以写出它，但不能换成更贵的另一个。
+        model = registry.models.generator_model
+        if params.get("model") not in (None, "", model):
+            raise SessionSetupError("model 只能是当前生效的生成模型；要换模型请到模型设置里换")
         generator_provider = registry.models.generation.provider
         character_ids = params.get("characters") or ["mizuki", "ena"]
 
@@ -354,9 +379,13 @@ class SessionRuntime:
         # 登记是准入的唯一权威判断点：闸门关着就在这里被拒，转成 SessionSetupError
         # 交给传输层（/ws/run 会把它变成一条 error 消息）。
         try:
-            supervisor.admit(runtime.session_id, runtime)
+            supervisor.admit(
+                runtime.session_id, runtime, owner=owner, owner_limit=MAX_SESSIONS_PER_OWNER
+            )
         except SessionAdmissionClosed as e:
             raise SessionRefusedError(str(e)) from e
+        except SessionLimitReached as e:
+            raise SessionSetupError(str(e)) from e
 
         # 竞态：如果这次 create 在"抓快照"和"登记"之间整段错过了一次重载
         # （闸门关→停止现有会话→切换→闸门开，全发生在这两步之间），那这个会话

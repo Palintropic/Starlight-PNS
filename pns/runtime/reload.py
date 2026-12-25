@@ -52,6 +52,10 @@ class SessionAdmissionClosed(Exception):
     """重载正在进行（或服务处于隔离状态），准入闸门关着，这次不接新 session。"""
 
 
+class SessionLimitReached(Exception):
+    """这个主体同时开着的 session 已经到上限，这次不接。"""
+
+
 class ReloadBusy(Exception):
     """已经有一次重载或设置保存在进行。什么都没做。"""
 
@@ -72,6 +76,8 @@ class SessionSupervisor:
         self._accepting = True
         self._closed_message = RELOADING_MESSAGE
         self._live: Dict[str, object] = {}
+        # session_id -> 发起它的主体。没有主体（脚本、测试）的 session 不在里面。
+        self._owners: Dict[str, str] = {}
         # 没有活 session 时置位。重载在这上面等，所以它必须严格跟 _live 同步维护。
         self._idle = threading.Event()
         self._idle.set()
@@ -85,8 +91,18 @@ class SessionSupervisor:
         with self._lock:
             return sorted(self._live)
 
-    def admit(self, session_id: str, session) -> None:
+    def admit(
+        self,
+        session_id: str,
+        session,
+        *,
+        owner: Optional[str] = None,
+        owner_limit: Optional[int] = None,
+    ) -> None:
         """登记一个新 session。闸门关着就抛 SessionAdmissionClosed。
+
+        给了 owner 和 owner_limit 就顺带数这个主体已经开着几个，满了抛
+        SessionLimitReached。数和登记在同一把锁里，并发的请求挤不过上限。
 
         这是准入的**唯一**权威判断点：调用方可以先看 accepting 做快速拒绝，
         但真正决定的是这里，所以「检查完到登记之间闸门关了」这个竞态不存在。
@@ -94,12 +110,20 @@ class SessionSupervisor:
         with self._lock:
             if not self._accepting:
                 raise SessionAdmissionClosed(self._closed_message)
+            if owner is not None:
+                held = sum(1 for held_by in self._owners.values() if held_by == owner)
+                if owner_limit is not None and held >= owner_limit:
+                    raise SessionLimitReached(
+                        f"同时进行的会话最多 {owner_limit} 个，请先结束一个再开始。"
+                    )
+                self._owners[session_id] = owner
             self._live[session_id] = session
             self._idle.clear()
 
     def release(self, session_id: str) -> None:
         with self._lock:
             self._live.pop(session_id, None)
+            self._owners.pop(session_id, None)
             if not self._live:
                 self._idle.set()
 
