@@ -46,6 +46,12 @@ jobs:
           npm run build
           test -f dist/index.html
 
+      # 每次分到的 CPU 不一样，比较耗时之前先看这里。
+      - name: Show the machine
+        run: |
+          lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core|L3|CPU max MHz|BogoMIPS)' || true
+          free -h | head -n 2
+
       - name: Run tests
         env:
           # 缺 Dashboard 构建产物时生产进程测试失败，而不是跳过。
