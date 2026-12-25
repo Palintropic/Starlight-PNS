@@ -317,7 +317,7 @@ class SessionRuntime:
         if usage_ledger is not None or any(line.api_format == "openai_siwc" for line in lines):
             from pns.interfaces.usage_meter import MeteredClient, UsageMeter
             from pns.runtime import content_registry as _cr
-            from pns.runtime.usage_ledger import UsageLedger
+            from pns.runtime.usage_ledger import SOURCE_SIMULATE, UsageLedger
 
             ledger = (
                 usage_ledger
@@ -339,6 +339,7 @@ class SessionRuntime:
                 host=lines[0].host,
                 multiplier=_multiplier_of(lines[0]),
                 card=lines[0].card,
+                source=SOURCE_SIMULATE,
             )
             judge_meter = UsageMeter(
                 ledger,
@@ -350,6 +351,7 @@ class SessionRuntime:
                 host=lines[1].host,
                 multiplier=_multiplier_of(lines[1]),
                 card=lines[1].card,
+                source=SOURCE_SIMULATE,
             )
             client = MeteredClient(client, generation_meter)
             judge_client = MeteredClient(judge_client, judge_meter)

@@ -101,6 +101,7 @@ class UsageMeter:
         host: Optional[str] = None,
         multiplier: Optional[str] = None,
         card: Optional[str] = None,
+        source: Optional[str] = None,
     ) -> None:
         self._ledger = ledger
         self._world_id = world_id
@@ -115,6 +116,7 @@ class UsageMeter:
         self._host = host or None
         self._multiplier = multiplier
         self._card = card or None
+        self._source = source or None
         # 只有挂了续命的世界才串行发送：续命请求与真实请求不交错。没有续命的
         # client（研究会话、bench）对并发保持完全透明，跟 COST-1 时一样。
         # 可重入：续命在持锁时再确认一次准入，然后经同一个 MeteredClient 发送。
@@ -209,6 +211,7 @@ class UsageMeter:
                     host=self._host,
                     multiplier=self._multiplier,
                     card=self._card,
+                    source=self._source,
                 )
             )
 

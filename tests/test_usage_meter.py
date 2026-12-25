@@ -368,6 +368,24 @@ class MeterWiringTest(unittest.TestCase):
         wrapped.messages.create(system="", messages=[])
         self.assertEqual(self.rows(), [])
 
+    def test_meter_tags_world_and_simulate_source(self):
+        from pns.interfaces.usage_meter import MeteredClient, UsageMeter
+
+        self.generate()
+        self.audit()
+        world_rows = self.rows()
+        self.assertEqual([r.source for r in world_rows], [ul.SOURCE_WORLD, ul.SOURCE_WORLD])
+
+        sim_meter = UsageMeter(
+            self.ledger, world_id="20261008_120000_nightcord_0123456789ab",
+            protocol="anthropic", prices={}, source=ul.SOURCE_SIMULATE,
+        )
+        sim_client = MeteredClient(self.client, sim_meter)
+        with sim_meter.operation("generation", "kanade", "m") as op:
+            sim_client.messages.create(system="", messages=[])
+            op.settle(True)
+        self.assertEqual(self.rows()[-1].source, ul.SOURCE_SIMULATE)
+
 
 if __name__ == "__main__":
     unittest.main()
