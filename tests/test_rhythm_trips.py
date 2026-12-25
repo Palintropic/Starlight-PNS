@@ -355,6 +355,37 @@ class TripRuntimeTests(unittest.TestCase):
         restored = SessionState.from_dict(state.to_dict())
         self.assertEqual(restored.rhythm_dispositions, state.rhythm_dispositions)
 
+    def test_a_segment_that_takes_over_mid_trip_still_gets_there(self):
+        # 上一段的行程没走完，下一段就接管了：人已经在路上，不会再有一条出门事件。
+        rhythm = DailyRhythm(
+            character_id="mizuki",
+            segments=(
+                _segment("04:00", ActivityKind.RESTING, "mizuki_home_room"),
+                _segment("12:00", ActivityKind.STUDYING, "kamiyama_high"),
+                _segment("12:20", ActivityKind.IDLE, "clothing_store_floor"),
+            ),
+        )
+        state, runtime = _runtime(t(11, 58), rhythm, align=False)
+        runtime.advance(90)  # → 13:28
+        world = state.world_state
+        self.assertEqual(world.location_of("mizuki"), "clothing_store_floor")
+        self.assertIs(world.activity_of("mizuki").kind, ActivityKind.IDLE)
+        commuting = [
+            e for e in _of(state, EventType.CHARACTER_ACTIVITY_CHANGED)
+            if e.payload["activity"] == "commuting"
+        ]
+        self.assertEqual(len(commuting), 1, "前提：换段时一直在路上")
+        hops = _of(state, EventType.CHARACTER_LOCATION_CHANGED)
+        self.assertNotEqual(
+            commuting[0].provenance["segment_key"], hops[-1].provenance["segment_key"],
+            "前提：换过段",
+        )
+        position, since = "mizuki_home_room", commuting[0].occurred_at
+        for hop in hops:
+            minutes = world.locations.travel_minutes(position, hop.location_id)
+            self.assertGreaterEqual(hop.occurred_at - since, timedelta(minutes=minutes))
+            position, since = hop.location_id, hop.occurred_at
+
     def test_a_restore_mid_trip_continues_from_where_she_is(self):
         state, runtime = _runtime(t(11, 30))
         runtime.advance(20)  # 11:50 在 mizuki_home，路走了一跳

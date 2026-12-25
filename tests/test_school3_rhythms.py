@@ -8,6 +8,7 @@
 import os
 import sys
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,15 +20,24 @@ for _path in (str(REPO_ROOT), str(REPO_ROOT / "scripts")):
 from pns.interfaces.composition import AutonomySettings, WorldControlPlane  # noqa: E402
 from pns.interfaces.content_maintenance import read_conflicts, run_content_decisions  # noqa: E402
 from pns.models.event import Event, EventScope, EventType  # noqa: E402
+from pns.models.session import SessionState  # noqa: E402
+from pns.models.world_state import ActivityKind, WorldState  # noqa: E402
+from pns.runtime.autonomy.audit import ScriptedAuditor  # noqa: E402
 from pns.runtime.autonomy.clock_worker import ClockConfig  # noqa: E402
+from pns.runtime.autonomy.coordinator import AutonomousRuntime  # noqa: E402
 from pns.runtime.exposure import evaluate_event_exposure  # noqa: E402
 from pns.runtime.formal_world import rhythm_fingerprint  # noqa: E402
 from pns.runtime.reload import BOUNDARY  # noqa: E402
+from pns.runtime.rhythm import RhythmDirector  # noqa: E402
+from pns.world.channels import build_default_channel_registry  # noqa: E402
+from pns.world.grants import install_grants  # noqa: E402
+from pns.world.locations import build_default_location_graph  # noqa: E402
 
 from tests.autonomy_support import clock_threads, wait_for  # noqa: E402
 from tests.school3_support import before_school3_rhythms  # noqa: E402
 from tests.test_mvp_generation import CANARY, FakeProvider  # noqa: E402
 from tests.test_world2_admission import CADENCE, MMJ, AdmissionTestCase, _adapters  # noqa: E402
+from tests.test_world2_content import LN_ROOMS  # noqa: E402
 
 SEVEN = ("mafuyu", "mizuki", "ena", *MMJ)
 # 改动之前 main（2f49f2b）上七张作息的指纹：历史基线，不跟着内容走。
@@ -82,8 +92,13 @@ class SchoolDayTests(_AdmittedWorld):
         } - {speaker}
 
     def test_lunch_in_the_courtyard_and_classes_apart(self):
-        self.advance_to(12, 45)
+        self.advance_to(11, 0)
         world = self.state.world_state
+        for cid in ("mafuyu", "minori", "haruka"):
+            self.assertEqual(world.location_of(cid), CLASSROOMS[cid], cid)
+        self.assertEqual(self.heard_by("minori"), {"haruka"})
+
+        self.advance_to(12, 45)
         for cid in MMJ:
             self.assertEqual(world.location_of(cid), "miyamasuzaka_courtyard", cid)
         self.assertEqual(self.heard_by("airi"), set(MMJ) - {"airi"})
@@ -98,8 +113,83 @@ class SchoolDayTests(_AdmittedWorld):
         self.assertEqual(world.location_of("ena"), "kamiyama_3d_evening")
 
 
+class SwitchMomentTests(unittest.TestCase):
+    """换上新作息的那一刻，人可能正在旧地点上课、吃饭或准备出门。"""
+
+    def switch_at(self, cid, hour, minute):
+        current = BOUNDARY.active()
+        world = WorldState(
+            clock=datetime(2026, 9, 28, 9, 0),  # 周一
+            locations=build_default_location_graph(),
+            channels=build_default_channel_registry(),
+        )
+        world.place_character(cid, "city_streets")
+        install_grants(world, current.grants(cid))
+        state = SessionState(session_id="s1", scene="gate", characters=[cid])
+        state.attach_world_state(world)
+        state.initialize_runtime("开场")
+        before = before_school3_rhythms(current).rhythm(cid)
+        self.runtime(state, before).advance(hour * 60 + minute - 9 * 60)
+        restored = SessionState.from_dict(state.to_dict())
+        return restored, self.runtime(restored, current.rhythm(cid))
+
+    @staticmethod
+    def runtime(state, rhythm):
+        runtime = AutonomousRuntime(
+            state,
+            auditor=ScriptedAuditor(),
+            rhythm=RhythmDirector({rhythm.character_id: rhythm}),
+        )
+        runtime.start()
+        return runtime
+
+    def test_nobody_is_left_on_the_road(self):
+        for cid, hour, minute, arrives in (
+            ("minori", 13, 12, (13, 15)),
+            ("haruka", 13, 12, (13, 15)),
+            ("minori", 14, 35, None),
+            ("haruka", 14, 35, None),
+            ("airi", 15, 38, None),
+            ("shizuku", 15, 38, None),
+        ):
+            with self.subTest(character_id=cid, switched_at=f"{hour}:{minute}"):
+                state, runtime = self.switch_at(cid, hour, minute)
+                world = state.world_state
+                if arrives is not None:
+                    clock = world.clock
+                    due = clock.replace(hour=arrives[0], minute=arrives[1])
+                    runtime.advance(int((due - clock).total_seconds() // 60))
+                    self.assertEqual(world.location_of(cid), CLASSROOMS[cid])
+                runtime.advance(
+                    int((datetime(2026, 9, 29, 14, 0) - world.clock).total_seconds() // 60)
+                )
+                self.assertEqual(world.location_of(cid), CLASSROOMS[cid])
+                self.assertIs(world.activity_of(cid).kind, ActivityKind.STUDYING)
+
+    def test_someone_already_at_school_walks_to_the_classroom(self):
+        # 这一段早先已经走过一趟到校的路；换了目的地要重新出门，不能直接出现在教室里。
+        for cid in ("mafuyu", "minori", "haruka"):
+            with self.subTest(character_id=cid):
+                state, runtime = self.switch_at(cid, 10, 30)
+                seen = len(state.events.events())
+                runtime.advance(5)
+                moved = [
+                    (e.type, e.payload.get("activity") or e.location_id, e.occurred_at.minute)
+                    for e in state.events.events()[seen:]
+                    if e.actor_id == cid
+                ]
+                self.assertEqual(
+                    moved,
+                    [
+                        (EventType.CHARACTER_ACTIVITY_CHANGED, "commuting", 31),
+                        (EventType.CHARACTER_LOCATION_CHANGED, CLASSROOMS[cid], 32),
+                        (EventType.CHARACTER_ACTIVITY_CHANGED, "studying", 32),
+                    ],
+                )
+
+
 class TransitionTests(AdmissionTestCase):
-    """阶段 A 之后的旧作息世界，换上现行内容恢复。"""
+    """阶段 A 之后的旧作息世界（十二位住民都在），换上现行内容恢复。"""
 
     def make_registry(self):
         return before_school3_rhythms(BOUNDARY.active())
@@ -109,6 +199,8 @@ class TransitionTests(AdmissionTestCase):
         self.extend()
         for cid in MMJ:
             self.admit(cid)
+        for ordinal, cid in enumerate(LN_ROOMS):
+            self.admit(cid, ordinal=ordinal, roommates=[])
         self.world.close("before phase B")
 
     def test_the_helper_reproduces_the_old_rhythms(self):

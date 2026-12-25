@@ -284,17 +284,45 @@ class RhythmDirector:
             return last_hop, hops
         return departed_at, 0
 
+    def _trip_since(self, world, events, state, route) -> Tuple[Optional[datetime], int]:
+        """下一跳从什么时刻算起，以及本段已经走了几跳。此刻不在路上时时刻是 None。
+
+        不在路上就得先出门，哪怕这一段早先走过一趟：换上新作息之后，同一段的
+        目的地可能变了，上一趟的到达时刻不能当成这一趟的出发时刻。
+
+        换段的那一刻人可能已经在路上（上一段的行程没走完，下一段就接管了）。这时
+        不会再有一条"在路上"的活动事件 —— 活动没有变，提交边界也不收 —— 所以出发
+        时刻要从耐久状态推出来：本段该出门的时刻、上一次开始通勤、上一次落脚，取
+        最晚的那个。拿此刻的时钟当出发时刻会让下一跳永远差那几分钟。
+        """
+        since, hops = self._trip_progress(events, state)
+        activity = world.activity_of(state.character_id)
+        if activity.kind is not ActivityKind.COMMUTING:
+            return None, hops
+        if since is not None:
+            return max(since, activity.since), hops
+        moments = [
+            state.segment_start - timedelta(minutes=route.total_minutes), activity.since,
+        ]
+        moments.extend(
+            event.occurred_at
+            for event in events.since(state.segment_start - timedelta(days=1))
+            if event.actor_id == state.character_id
+            and event.type is EventType.CHARACTER_LOCATION_CHANGED
+        )
+        return max(moments), 0
+
     def _next_hop_due(self, world, events, state) -> Optional[datetime]:
         target = state.segment.location_id
         here = world.location_of(state.character_id)
         if target is None or here is None or here == target:
             return None
-        since, _hops = self._trip_progress(events, state)
-        if since is None:
-            return None  # 还没出发；出发时刻由 departure 候选给出
         route = self._route(world, state.character_id, here, target)
         if route is None or not route.legs:
             return None
+        since, _hops = self._trip_since(world, events, state, route)
+        if since is None:
+            return None  # 还没出发；出发时刻由 departure 候选给出
         return since + timedelta(minutes=route.legs[0].minutes)
 
     def _plan_character(self, world, events, state, correlation_id):
@@ -317,16 +345,15 @@ class RhythmDirector:
             route = self._route(world, character_id, location, target)
             if route is None:
                 return [], True
-            since, hops = self._trip_progress(events, state)
+            since, hops = self._trip_since(world, events, state, route)
             if since is None:
-                if activity is not ActivityKind.COMMUTING:
-                    planned.append(
-                        self._activity_event(
-                            character_id, ActivityKind.COMMUTING, clock, stamp,
-                            provenance(), correlation_id,
-                        )
+                planned.append(
+                    self._activity_event(
+                        character_id, ActivityKind.COMMUTING, clock, stamp,
+                        provenance(), correlation_id,
                     )
-                    activity = ActivityKind.COMMUTING
+                )
+                activity = ActivityKind.COMMUTING
                 since = clock
             for index, leg in enumerate(route.legs):
                 due = since + timedelta(minutes=leg.minutes)
