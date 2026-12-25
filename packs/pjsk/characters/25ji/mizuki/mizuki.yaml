@@ -38,7 +38,7 @@ daily_rhythm:
       source: inferred
     - at: "12:00"        # 神山高校 2-B；官方描写为经常缺课、通常中午才到校
       activity: studying
-      location_id: kamiyama_high
+      location_id: kamiyama_2b
       source: inferred
     - at: "15:00"        # 服装店打工；官方确认打工，但班次不固定
       activity: working_part_time

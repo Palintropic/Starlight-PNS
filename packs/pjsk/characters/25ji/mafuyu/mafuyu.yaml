@@ -34,9 +34,9 @@ daily_rhythm:
       activity: eating
       location_id: kanade_home
       source: inferred
-    - at: "08:10"        # 宫益坂女子学园 3-B 到校；课、社团、委员会、辅导班粗粒度合成一段
+    - at: "08:10"        # 宫益坂女子学园 3-B 到校；课、社团、委员会、辅导班粗粒度合成一段，地点统一记教室
       activity: studying
-      location_id: miyamasuzaka_girls
+      location_id: miyamasuzaka_3b
       source: inferred
     - at: "19:00"        # 放学后回宵崎家，和奏一起吃晚饭（出发时刻按路程倒推）
       activity: eating

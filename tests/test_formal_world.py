@@ -154,7 +154,7 @@ class InitialStateTests(unittest.TestCase):
         monday = datetime(2026, 9, 28, 10, 0, tzinfo=timezone.utc)
         world = _state(BOUNDARY.active(), wall=monday).world_state
         self.assertEqual(world.clock, datetime(2026, 9, 28, 19, 0))
-        self.assertEqual(world.location_of("ena"), "kamiyama_high")
+        self.assertEqual(world.location_of("ena"), "kamiyama_3d_evening")
         self.assertEqual(world.location_of("mafuyu"), "kanade_home")
 
     def test_a_launch_inside_a_channel_segment_starts_in_the_channel(self):

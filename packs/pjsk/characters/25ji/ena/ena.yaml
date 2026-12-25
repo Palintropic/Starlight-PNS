@@ -43,7 +43,7 @@ daily_rhythm:
       source: inferred
     - at: "17:30"        # 神山高校夜间定时制 3-D；官方为傍晚到校，未给时刻
       activity: studying
-      location_id: kamiyama_high
+      location_id: kamiyama_3d_evening
       source: inferred
     - at: "21:30"        # 25 時之前已到家；母亲会给她留饭（见 family），到家先吃，时刻为推断
       activity: eating
