@@ -58,7 +58,7 @@ import json
 import threading
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Callable, Dict, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from pns.models.clock_anchor import ClockAnchor, utc_now
 from pns.models.cognition import RENEWAL_POLICIES
@@ -440,6 +440,14 @@ class PersistentWorld:
         # 等一次事务让路的上限。None 用 SessionState 那边的默认值。
         self._snapshot_timeout = snapshot_timeout
         self._lock = threading.RLock()
+        # 账目锁：只护"磁盘上是哪一版、关没关"这几个字段成组地改和成组地读，
+        # 里面不许做 I/O、不许再拿别的锁（顺序：世界锁 → 账目锁）。状态查询只拿
+        # 这一把，所以一次写几十秒的 checkpoint 挡不住它。
+        self._book = threading.Lock()
+        # checkpoint 写盘期间，磁盘上会有它自己的临时文件和还没进清单的分卷。那些
+        # 不是残留：期间状态报的是开写之前那一份。None = 没有在写。
+        self._residue_before_save: Optional[Tuple[str, ...]] = None
+        self._saves_begun = 0
         self._closed = False
         self._clean = False
         self._last_error: Optional[str] = None
@@ -588,6 +596,39 @@ class PersistentWorld:
             return self._checkpoint_locked(reason)
 
     def _checkpoint_locked(self, reason: str) -> Dict:
+        self._begin_save()
+        try:
+            self._write_checkpoint(reason)
+        finally:
+            with self._book:
+                self._residue_before_save = None
+        return self.status()
+
+    def _begin_save(self) -> None:
+        """记下开写之前的残留。调用方持着世界锁。"""
+        try:
+            before = tuple(self._store.residue(self._world_id, self._segments))
+        except (OSError, StorageError):
+            # 诊断信息读不出来不该让存档失败；写完之后的那次状态会照实报错。
+            before = ()
+        with self._book:
+            self._residue_before_save = before
+            self._saves_begun += 1
+
+    def _residue(self) -> List[str]:
+        """崩溃或清理失败留下的文件，不含本句柄正在写的那些。"""
+        while True:
+            with self._book:
+                if self._residue_before_save is not None:
+                    return list(self._residue_before_save)
+                begun, segments = self._saves_begun, self._segments
+            found = list(self._store.residue(self._world_id, segments))
+            with self._book:
+                # 读目录的当口开始过一次保存，读到的就可能是它的文件，重来。
+                if self._saves_begun == begun:
+                    return found
+
+    def _write_checkpoint(self, reason: str) -> None:
         revision = self._revision + 1
         # 写之前先确认所有权仍然成立。锁挂在 inode 上，有人把锁文件删掉之后
         # 下一个进程照样能拿到这个世界 —— 那一刻两个进程都以为自己是拥有者。
@@ -668,7 +709,6 @@ class PersistentWorld:
             prefix_digest=prefix_digest,
             history_synced=archive.history_synced,
         )
-        return self._status_locked()
 
     def _disk_holds(self, archive: WorldArchive) -> bool:
         """磁盘上此刻是不是正好这一版（修订号与保存时刻都对得上）。"""
@@ -725,38 +765,39 @@ class PersistentWorld:
         history_synced: Optional[bool] = None,
     ) -> None:
         """把"磁盘上现在是哪一版"记下来。调用方持着世界锁。"""
-        self._revision = archive.revision
-        self._saved_at = archive.saved_at
-        self._fingerprint = fingerprint
-        self._boundaries = 0
-        self._last_checkpoint_at = datetime.now()
-        self._last_error = None
-        self._last_reason = reason
-        self._durable = durable
-        self._directory_synced = synced
-        self._segments = archive.segments
-        hist_ok = archive.history_synced if history_synced is None else history_synced
-        self._history_synced = bool(hist_ok) if self._segments else True
-        if (
-            durable is True
-            and synced is True
-            and hist_ok is True
-            and event_count is not None
-            and prefix_digest
-        ):
-            self._durable_handle = DurableSnapshotHandle(
-                world_id=self._world_id,
-                session_id=self._state.session_id,
-                revision=archive.revision,
-                event_count=event_count,
-                prefix_digest=prefix_digest,
-                saved_at=archive.saved_at,
-                durable=True,
-                directory_synced=True,
-                history_synced=True,
-            )
-        else:
-            self._durable_handle = None
+        with self._book:
+            self._revision = archive.revision
+            self._saved_at = archive.saved_at
+            self._fingerprint = fingerprint
+            self._boundaries = 0
+            self._last_checkpoint_at = datetime.now()
+            self._last_error = None
+            self._last_reason = reason
+            self._durable = durable
+            self._directory_synced = synced
+            self._segments = archive.segments
+            hist_ok = archive.history_synced if history_synced is None else history_synced
+            self._history_synced = bool(hist_ok) if self._segments else True
+            if (
+                durable is True
+                and synced is True
+                and hist_ok is True
+                and event_count is not None
+                and prefix_digest
+            ):
+                self._durable_handle = DurableSnapshotHandle(
+                    world_id=self._world_id,
+                    session_id=self._state.session_id,
+                    revision=archive.revision,
+                    event_count=event_count,
+                    prefix_digest=prefix_digest,
+                    saved_at=archive.saved_at,
+                    durable=True,
+                    directory_synced=True,
+                    history_synced=True,
+                )
+            else:
+                self._durable_handle = None
 
     # ── 关闭 ────────────────────────────────────────────────────────────
     def close(self, reason: str = "closed", *, force: bool = False) -> Dict:
@@ -781,7 +822,7 @@ class PersistentWorld:
                 )
         with self._lock:
             if self._closed:
-                return self._status_locked()
+                return self.status()
 
             # 1. 停准入，并且等在跑的那次提交整个结束。
             stop_status = self._runtime.stop(reason)
@@ -813,13 +854,14 @@ class PersistentWorld:
             # 之前：此后任何还握着旧引用的线程（醒得太晚的 worker）走受支持的
             # 写方法都会失败，不会跟接手这个世界的下一个进程并行写。
             self._state.fence(f"closed: {reason}")
-            self._closed = True
-            self._durable_handle = None
-            self._clean = clean
+            with self._book:
+                self._closed = True
+                self._durable_handle = None
+                self._clean = clean
             self._ownership.release()
             if self._service is not None:
                 self._service._forget(self._world_id)
-            return self._status_locked()
+            return self.status()
 
     def release(self, reason: str = "released") -> Dict:
         """**不存**，直接归还所有权。进程收尾用。
@@ -837,70 +879,85 @@ class PersistentWorld:
             worker.stop(timeout=0)
         with self._lock:
             if self._closed:
-                return self._status_locked()
+                return self.status()
             self._runtime.stop(reason)
             self._state.fence(f"released: {reason}")
-            self._closed = True
-            self._durable_handle = None
-            self._clean = False
-            self._last_reason = reason
+            with self._book:
+                self._closed = True
+                self._durable_handle = None
+                self._clean = False
+                self._last_reason = reason
             self._ownership.release()
             if self._service is not None:
                 self._service._forget(self._world_id)
-            return self._status_locked()
+            return self.status()
 
     # ── 状态 ────────────────────────────────────────────────────────────
     def status(self) -> Dict:
         """这个世界此刻的样子。每次返回全新的结构。
+
+        不等世界锁：checkpoint 从取快照到写完一直攥着它，存档大的时候是几十秒。
+        写盘期间这里报的是上一版（修订号、dirty 都照它算），也就是此刻保证恢复
+        得到的那一版；新的一版要等它确实写完才出现在这里。
 
         `dirty` 是**指示器**：它说"自上一次成功 checkpoint 以来，权威状态变过
         没有"。它刻意不拿 P11 的闸门 —— 拿了的话，一次进行中的提交会把状态
         查询也堵住。所以并发提交期间它可能读到一个正在变的瞬间；要一致快照，
         用 checkpoint 之后的返回值。
         """
-        with self._lock:
-            return self._status_locked()
-
-    def _status_locked(self) -> Dict:
+        residue = self._residue()
+        with self._book:
+            revision = self._revision
+            saved_at = self._saved_at
+            saved_fingerprint = self._fingerprint
+            segments = self._segments
+            closed = self._closed
+            clean = self._clean
+            last_reason = self._last_reason
+            last_error = self._last_error
+            durable = self._durable
+            directory_synced = self._directory_synced
+            boundaries = self._boundaries
+        owned = self._ownership.held
         recovered = self._ownership.recovered_from
         return {
             "world_id": self._world_id,
             "session_id": self._state.session_id,
-            "revision": self._revision,
+            "revision": revision,
             # 能恢复到的那一版。正常情况下跟 revision 一样；放弃一个存不下去的
             # 世界之后，它就是那句实话。
-            "durable_revision": self._revision,
+            "durable_revision": revision,
             # 读不出一致指纹时按脏算（_fingerprint 返回 None）。
-            "dirty": _fingerprint(self._state) != self._fingerprint,
-            "closed": self._closed,
-            "clean": self._clean,
-            "owned": self._ownership.held,
-            "owner": self._ownership.owner.to_dict() if self._ownership.held else None,
+            "dirty": _fingerprint(self._state) != saved_fingerprint,
+            "closed": closed,
+            "clean": clean,
+            "owned": owned,
+            "owner": self._ownership.owner.to_dict() if owned else None,
             "recovered_from": recovered.to_dict() if recovered is not None else None,
-            "last_saved_at": self._saved_at,
-            "last_checkpoint_reason": self._last_reason,
+            "last_saved_at": saved_at,
+            "last_checkpoint_reason": last_reason,
             # 磁盘上那一版的耐久性。False 的意思很具体：它在那儿、读得回来，
             # 但掉电之后可能回到上一版；None 表示这份句柄由存档恢复而来，存档
             # 本身没有携带可验证的目录同步证据。
-            "durable": self._durable,
+            "durable": durable,
             # 目录项到底同步过没有。None 同样表示恢复路径无法证明。
-            "directory_synced": self._directory_synced,
-            "last_error": self._last_error,
+            "directory_synced": directory_synced,
+            "last_error": last_error,
             "error": None,
-            "residue": list(self._store.residue(self._world_id, self._segments)),
+            "residue": residue,
             "running": self._runtime.running,
             "stop_reason": self._runtime.stop_reason,
             "held": _held_report(self._held),
             "clock": self._state.world_state.clock.isoformat(),
             "archive_path": str(self._store.archive_path(self._world_id)),
-            "boundaries_since_checkpoint": self._boundaries,
+            "boundaries_since_checkpoint": boundaries,
             "policy": self._policy.to_dict(),
             "quiet_time_events": quiet_time_report(self._state.time_events),
             "archive": _footprint(
                 self._store.archive_bytes(self._world_id),
-                self._segments,
+                segments,
                 active=len(self._state.events)
-                - (self._segments[-1].last_sequence + 1 if self._segments else 0),
+                - (segments[-1].last_sequence + 1 if segments else 0),
             ),
         }
 

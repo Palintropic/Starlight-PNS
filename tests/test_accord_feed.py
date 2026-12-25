@@ -857,6 +857,39 @@ class SessionTests(FeedTestCase):
                 Cursor.parse(bad)
 
 
+# ── 存档写到一半 ────────────────────────────────────────────────────────
+class SlowSaveTests(FeedTestCase):
+    def test_the_world_list_does_not_wait_for_a_running_save(self):
+        world = self.open_world()
+        reached, go = threading.Event(), threading.Event()
+        save = self.plane.store.save
+
+        def slow(archive):
+            reached.set()
+            go.wait(10)
+            return save(archive)
+
+        answer = {}
+
+        def ask():
+            for path in ("/api/accord/worlds", "/api/persistent-worlds"):
+                answer[path] = self.client.get(path).status_code
+
+        with patch.object(self.plane.store, "save", slow):
+            writer = threading.Thread(target=world.checkpoint, daemon=True)
+            writer.start()
+            try:
+                self.assertTrue(reached.wait(10))
+                asker = threading.Thread(target=ask, daemon=True)
+                asker.start()
+                asker.join(5)
+                self.assertEqual(set(answer.values()), {200})
+                self.assertEqual(len(answer), 2)
+            finally:
+                go.set()
+                writer.join(10)
+
+
 # ── 2. 权限：只用 read ───────────────────────────────────────────────────
 class AccessTests(FeedTestCase):
     def build_app(self):

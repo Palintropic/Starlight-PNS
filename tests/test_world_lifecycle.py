@@ -202,6 +202,122 @@ class WorldTestCase(unittest.TestCase):
         ]
 
 
+# ── 写盘期间的状态查询 ──────────────────────────────────────────────────
+class StatusDuringCheckpointTests(WorldTestCase):
+    """存档大的时候写一次要几十秒。那段时间里状态查询不许跟着等。"""
+
+    @contextmanager
+    def saving(self, world, *, fail=False):
+        """让一次 checkpoint 停在"临时文件写好了、还没换名"那一刻。"""
+        reached, go = threading.Event(), threading.Event()
+        real = os.replace
+        outcome = {}
+
+        def replace(src, dst):
+            if Path(dst).name == FileWorldStore.ARCHIVE_NAME:
+                reached.set()
+                go.wait(10)
+                if fail:
+                    raise OSError(errno.EIO, "boom")
+            return real(src, dst)
+
+        def run():
+            try:
+                outcome["status"] = world.checkpoint("slow")
+            except Exception as e:  # noqa: BLE001 - 交给用例判断
+                outcome["error"] = e
+
+        writer = threading.Thread(target=run, daemon=True)
+        with patch.object(store_mod.os, "replace", replace):
+            writer.start()
+            try:
+                self.assertTrue(reached.wait(10))
+                yield outcome
+            finally:
+                go.set()
+                writer.join(10)
+        self.assertFalse(writer.is_alive())
+
+    def ask(self, call):
+        """在另一个线程里问；等不到就是失败，而不是把整套测试挂住。"""
+        answer = {}
+        asker = threading.Thread(target=lambda: answer.update(value=call()), daemon=True)
+        asker.start()
+        asker.join(3)
+        self.assertIn("value", answer, "状态查询被写盘挡住了")
+        return answer["value"]
+
+    def test_status_answers_with_the_previous_version_while_a_save_is_running(self):
+        world = self.created()
+        _due(world.runtime.scheduler)
+        with self.saving(world) as outcome:
+            status = self.ask(lambda: self.service.status("nightcord"))
+            self.assertEqual(status["revision"], 1)
+            self.assertEqual(status["durable_revision"], 1)
+            self.assertTrue(status["dirty"])
+            self.assertFalse(status["closed"])
+            self.assertEqual(self.ask(self.service.list_worlds)[0]["revision"], 1)
+        self.assertEqual(outcome["status"]["revision"], 2)
+        self.assertFalse(self.service.status("nightcord")["dirty"])
+
+    def test_the_file_being_written_is_not_residue_but_older_leftovers_are(self):
+        world = self.created()
+        old = self.root / "nightcord" / ("world.json.old" + FileWorldStore.TMP_SUFFIX)
+        old.write_text("{ truncated", encoding="utf-8")
+        with self.saving(world):
+            self.assertEqual(len(self.store.residue("nightcord")), 2)
+            status = self.ask(world.status)
+            self.assertEqual([Path(p).name for p in status["residue"]], [old.name])
+        old.unlink()
+        self.assertEqual(world.status()["residue"], [])
+
+    def test_a_save_that_starts_while_the_directory_is_being_read_is_not_residue(self):
+        world = self.created()
+        real, calls, savings = self.store.residue, [], []
+
+        def residue(world_id, segments=None):
+            calls.append(world_id)
+            if len(calls) == 1:
+                saving = self.saving(world)
+                saving.__enter__()
+                savings.append(saving)
+            return real(world_id, segments)
+
+        with patch.object(self.store, "residue", residue):
+            try:
+                status = self.ask(world.status)
+            finally:
+                for saving in savings:
+                    saving.__exit__(None, None, None)
+        self.assertEqual(status["residue"], [])
+
+    def test_a_failed_save_reports_its_error_and_real_residue_again(self):
+        world = self.created()
+        with self.saving(world, fail=True) as outcome:
+            self.assertIsNone(self.ask(world.status)["last_error"])
+        self.assertIsInstance(outcome["error"], CheckpointError)
+        left = self.root / "nightcord" / ("world.json.left" + FileWorldStore.TMP_SUFFIX)
+        left.write_text("{", encoding="utf-8")
+        status = world.status()
+        self.assertEqual(status["revision"], 1)
+        self.assertIn("boom", status["last_error"])
+        self.assertEqual([Path(p).name for p in status["residue"]], [left.name])
+
+    def test_close_still_waits_for_a_running_save(self):
+        world = self.created()
+        closed = threading.Event()
+        with self.saving(world):
+            closer = threading.Thread(
+                target=lambda: (world.close(), closed.set()), daemon=True
+            )
+            closer.start()
+            self.assertFalse(closed.wait(0.2))
+            self.assertFalse(self.ask(world.status)["closed"])
+        self.assertTrue(closed.wait(10))
+        self.assertTrue(world.status()["closed"])
+        self.assertEqual(world.revision, 3)
+
+
 # ── AC1 存档信封 ────────────────────────────────────────────────────────
 class ArchiveEnvelopeTests(WorldTestCase):
     """信封必须带着身份、版本、修订号和那一刻的世界时钟，而且能原样回来。"""
