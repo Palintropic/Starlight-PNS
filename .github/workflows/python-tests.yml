@@ -50,7 +50,41 @@ jobs:
         env:
           # 缺 Dashboard 构建产物时生产进程测试失败，而不是跳过。
           PNS_REQUIRE_DIST: "1"
-        run: python -m unittest discover -s tests
+          # 单独跑一个文件时，有些测试要靠它找到 scripts/ 下的模块。
+          PYTHONPATH: scripts
+        shell: bash
+        # 每个测试文件一个进程，几个文件同时跑，大文件先跑。最后核对总条数：
+        # 漏跑了哪怕一条也要红，不能悄悄变绿。
+        run: |
+          export LOGS="$RUNNER_TEMP/test-logs"
+          mkdir -p "$LOGS"
+          run_file() {
+            local name started=$SECONDS status=0
+            name="$(basename "$1")"
+            python -m unittest discover -s tests -p "$name" >"$LOGS/$name.log" 2>&1 || status=$?
+            echo "$((SECONDS - started)) $name $status" >>"$LOGS/summary"
+            return "$status"
+          }
+          export -f run_file
+          failed=0
+          ls -S tests/test_*.py | xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'run_file "$1"' _ {} || failed=1
+
+          echo "Slowest files (seconds):"
+          sort -rn "$LOGS/summary" | awk 'NR <= 10 { print $1, $2 }'
+          awk '$3 != 0 { print $2 }' "$LOGS/summary" | while read -r name; do
+            echo "::group::FAILED $name"
+            cat "$LOGS/$name.log"
+            echo "::endgroup::"
+          done
+
+          expected="$(python -c 'import unittest; print(unittest.defaultTestLoader.discover("tests").countTestCases())' | tail -n 1)"
+          ran="$(cat "$LOGS"/*.log | awk '/^Ran [0-9]+ tests? in / { n += $2 } END { print n + 0 }')"
+          echo "Ran $ran of $expected tests"
+          if [[ "$ran" != "$expected" ]]; then
+            echo "::error::Ran $ran tests, but discovery finds $expected"
+            failed=1
+          fi
+          exit "$failed"
 
       # bench/ 是独立的测评框架，测试不在 tests/ 下，上面那条不会发现它们。
       - name: Run bench tests
