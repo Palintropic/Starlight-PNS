@@ -133,6 +133,13 @@ class EventStore:
             cut -= 1
         return tuple(self._events[cut:])
 
+    def newest_first(self) -> Iterator[Event]:
+        """从最近一条往回逐条给，不复制历史。用来找"上一次……是什么时候"。
+
+        成本只跟找到为止走过的条数有关。迭代期间不许追加。
+        """
+        return reversed(self._events)
+
     def by_type(self, event_type) -> Tuple[Event, ...]:
         return tuple(event for event in self._events if event.type == event_type)
 

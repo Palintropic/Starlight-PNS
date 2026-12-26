@@ -158,7 +158,9 @@ class SwitchMomentTests(unittest.TestCase):
                 if arrives is not None:
                     clock = world.clock
                     due = clock.replace(hour=arrives[0], minute=arrives[1])
-                    runtime.advance(int((due - clock).total_seconds() // 60))
+                    runtime.advance(int((due - clock).total_seconds() // 60) - 1)
+                    self.assertNotEqual(world.location_of(cid), CLASSROOMS[cid], "提前到了")
+                    runtime.advance(1)
                     self.assertEqual(world.location_of(cid), CLASSROOMS[cid])
                 runtime.advance(
                     int((datetime(2026, 9, 29, 14, 0) - world.clock).total_seconds() // 60)

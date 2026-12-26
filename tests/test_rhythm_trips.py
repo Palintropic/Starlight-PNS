@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 
 from grants_support import grant_everything
 from pns.models.event import Event, EventScope, EventType
+from pns.models.location import Connection, Location, LocationGraph
 from pns.models.session import SessionState
 from pns.models.world_state import ActivityKind, WorldState
 from pns.runtime.autonomy.audit import ScriptedAuditor
@@ -175,10 +176,11 @@ SCHOOL_DAY = DailyRhythm(
 )
 
 
-def _runtime(clock, rhythm=SCHOOL_DAY, *, home_only=False, place="mizuki_home_room", align=True):
+def _runtime(clock, rhythm=SCHOOL_DAY, *, home_only=False, place="mizuki_home_room", align=True,
+             graph=None):
     world = WorldState(
         clock=clock,
-        locations=build_default_location_graph(),
+        locations=graph if graph is not None else build_default_location_graph(),
         channels=build_default_channel_registry(),
     )
     if home_only:
@@ -198,6 +200,32 @@ def _runtime(clock, rhythm=SCHOOL_DAY, *, home_only=False, place="mizuki_home_ro
         # 跟正式世界的 bootstrap 一样：开局就按作息对齐（见 test_daily_rhythm._rig）。
         runtime.apply_rhythm()
     return state, runtime
+
+
+def _reopened(state, rhythm):
+    """存档恢复：从耐久状态重新打开。"""
+    restored = SessionState.from_dict(state.to_dict())
+    runtime = AutonomousRuntime(
+        restored, auditor=ScriptedAuditor(), rhythm=RhythmDirector({"mizuki": rhythm})
+    )
+    runtime.start()
+    return restored, runtime
+
+
+def _fork():
+    """a—b 十二分钟，a—c 六分钟，b→c 一分钟（单向，不然去 b 会绕 c 走）。"""
+    roads = {"a": (("b", 12), ("c", 6)), "b": (("a", 12), ("c", 1)), "c": (("a", 6),)}
+    return LocationGraph(
+        [
+            Location(
+                location_id=name,
+                name=name,
+                connections=tuple(Connection(to, travel_minutes=m) for to, m in links),
+                access={"public": True},
+            )
+            for name, links in roads.items()
+        ]
+    )
 
 
 def _of(state, kind):
@@ -453,13 +481,13 @@ class TripRuntimeTests(unittest.TestCase):
                 self.assertFalse(world.is_in_channel("mizuki", "nightcord"))
 
     def test_a_decision_about_one_segment_does_not_cancel_the_next(self):
-        # 12:00 段还没开始就被人叫停；紧跟着的 12:10 段路更远，但那时它还不是下一段。
+        # 12:00 段还没开始就被人叫停；紧跟着的 12:12 段路更远，但那时它还不是下一段。
         rhythm = DailyRhythm(
             character_id="mizuki",
             segments=(
                 _segment("04:00", ActivityKind.RESTING, "mizuki_home_room"),
                 _segment("12:00", ActivityKind.STUDYING, "kamiyama_high"),
-                _segment("12:10", ActivityKind.IDLE, "clothing_store_floor"),
+                _segment("12:12", ActivityKind.IDLE, "clothing_store_floor"),
             ),
         )
         state, runtime = _runtime(t(11, 30), rhythm)
@@ -471,6 +499,196 @@ class TripRuntimeTests(unittest.TestCase):
         self.assertIs(world.activity_of("mizuki").kind, ActivityKind.IDLE)
         runtime.advance(60)
         self.assertEqual(world.location_of("mizuki"), "clothing_store_floor")
+
+    def _abandoned_trip(self):
+        """11:44 出门上学，11:52 停在 mizuki_home：上学那趟按规则作废，人还算在路上。"""
+        rhythm = DailyRhythm(
+            character_id="mizuki",
+            segments=(
+                _segment("04:00", ActivityKind.RESTING, "mizuki_home_room"),
+                _segment("12:00", ActivityKind.STUDYING, "kamiyama_high"),
+                _segment("12:12", ActivityKind.IDLE, "clothing_store_floor"),
+            ),
+        )
+        state, runtime = _runtime(t(11, 30), rhythm)
+        runtime.advance(22)
+        self.assertEqual(state.world_state.location_of("mizuki"), "mizuki_home")
+        commit_session_event(
+            state,
+            Event(
+                event_id="agency-join",
+                type=EventType.PRESENCE_JOINED_CHANNEL,
+                occurred_at=state.world_state.clock,
+                scope=EventScope.CHANNEL,
+                actor_id="mizuki",
+                channel_id="nightcord",
+            ),
+        )
+        return state, runtime
+
+    def test_a_trip_does_not_borrow_time_from_before_its_takeover(self):
+        # 12:12 段到 12:00 才轮到它管；从 mizuki_home 走 21 分钟，最早 12:21 到。
+        state, runtime = self._abandoned_trip()
+        runtime.advance(60)
+        hops = [
+            (e.location_id, e.occurred_at)
+            for e in _of(state, EventType.CHARACTER_LOCATION_CHANGED)
+            if e.occurred_at >= t(12)
+        ]
+        self.assertEqual(
+            hops,
+            [
+                ("city_streets", t(12, 12)),
+                ("clothing_store", t(12, 20)),
+                ("clothing_store_floor", t(12, 21)),
+            ],
+        )
+
+    def test_a_new_direction_starts_where_the_old_trip_stopped(self):
+        # a→b 走到一半换成去 c：到 b 的那几分钟不能算成去 c 的路程。跨午夜也一样。
+        for name, first, second, start in (
+            ("白天", "12:00", "12:01", t(11, 50)),
+            ("跨午夜", "23:59", "00:00", t(23, 49)),
+        ):
+            with self.subTest(name):
+                segments = [
+                    _segment("04:00", ActivityKind.RESTING, "a"),
+                    _segment(first, ActivityKind.STUDYING, "b"),
+                    _segment(second, ActivityKind.IDLE, "c"),
+                ]
+                segments.sort(key=lambda segment: segment.at)
+                rhythm = DailyRhythm(character_id="mizuki", segments=tuple(segments))
+                state, runtime = _runtime(start, rhythm, place="a", graph=_fork())
+                runtime.advance(30)
+                takeover = start + timedelta(minutes=10)
+                self.assertEqual(
+                    [
+                        (e.location_id, e.occurred_at)
+                        for e in _of(state, EventType.CHARACTER_LOCATION_CHANGED)
+                    ],
+                    [("c", takeover + timedelta(minutes=6))],
+                )
+
+    def test_a_takeover_by_departure_time_does_not_arrive_early(self):
+        # 停在路上的人等到本段该出门的时刻才接管：从那一刻走满全程，刚好准点。
+        rhythm = DailyRhythm(
+            character_id="mizuki",
+            segments=(
+                _segment("04:00", ActivityKind.RESTING, "a"),
+                _segment("12:00", ActivityKind.STUDYING, "b"),
+                _segment("13:00", ActivityKind.IDLE, "c"),
+            ),
+        )
+        state, runtime = _runtime(t(11, 40), rhythm, place="a", graph=_fork())
+        runtime.advance(10)  # 11:50：在去 b 的路上
+        self.assertIs(state.world_state.activity_of("mizuki").kind, ActivityKind.COMMUTING)
+        commit_session_event(
+            state,
+            Event(
+                event_id="agency-join",
+                type=EventType.PRESENCE_JOINED_CHANNEL,
+                occurred_at=state.world_state.clock,
+                scope=EventScope.CHANNEL,
+                actor_id="mizuki",
+                channel_id="nightcord",
+            ),
+        )
+        runtime.advance(100)
+        self.assertEqual(
+            [
+                (e.location_id, e.occurred_at)
+                for e in _of(state, EventType.CHARACTER_LOCATION_CHANGED)
+            ],
+            [("c", t(13))],
+        )
+
+    def test_a_new_rhythm_mid_trip_does_not_count_time_before_setting_out(self):
+        # 路上换了作息：新的一段 12:16 就该出门，但人 12:18 才真的动身，得走满六分钟。
+        def day(at, place):
+            return DailyRhythm(
+                character_id="mizuki",
+                segments=(
+                    _segment("04:00", ActivityKind.RESTING, "a"),
+                    _segment(at, ActivityKind.STUDYING, place),
+                ),
+            )
+
+        state, runtime = _runtime(t(12, 10), day("12:30", "b"), place="a", graph=_fork())
+        runtime.advance(10)  # 12:20
+        self.assertEqual(state.world_state.activity_of("mizuki").since, t(12, 18))
+        state, runtime = _reopened(state, day("12:22", "c"))
+        runtime.advance(10)
+        self.assertEqual(
+            [
+                (e.location_id, e.occurred_at)
+                for e in _of(state, EventType.CHARACTER_LOCATION_CHANGED)
+            ],
+            [("c", t(12, 24))],
+        )
+
+    def test_a_first_move_without_an_origin_is_still_a_decision(self):
+        # 旧历史里的移动可以不带出发地；没有更早的移动可查时，不能拿目的地当出发地。
+        for payload in ({"from_location_id": "mizuki_home"}, {}):
+            with self.subTest(payload=payload):
+                rhythm = DailyRhythm(
+                    character_id="mizuki",
+                    segments=(
+                        _segment("04:00", ActivityKind.RESTING, "mizuki_home"),
+                        _segment("12:00", ActivityKind.STUDYING, "kamiyama_high"),
+                        _segment("12:12", ActivityKind.IDLE, "clothing_store_floor"),
+                    ),
+                )
+                state, runtime = _runtime(t(11, 58), rhythm, place="mizuki_home", align=False)
+                runtime.advance(3)  # 12:01：12:12 段已接管，还没走第一跳
+                world = state.world_state
+                self.assertIs(world.activity_of("mizuki").kind, ActivityKind.COMMUTING)
+                self.assertEqual(_of(state, EventType.CHARACTER_LOCATION_CHANGED), [])
+                commit_session_event(
+                    state,
+                    Event(
+                        event_id="someone-else",
+                        type=EventType.CHARACTER_LOCATION_CHANGED,
+                        occurred_at=world.clock,
+                        scope=EventScope.LOCATION,
+                        actor_id="mizuki",
+                        location_id="city_streets",
+                        payload=payload,
+                    ),
+                )
+                state, runtime = _reopened(state, rhythm)
+                runtime.advance(45)
+                self.assertEqual(state.world_state.location_of("mizuki"), "city_streets")
+
+    def test_a_trip_that_began_over_a_day_ago_still_respects_a_decision(self):
+        # 前一天就停在路上的人：第二天接管之后，别人把活动改掉，照样算数。
+        rhythm = DailyRhythm(
+            character_id="mizuki",
+            segments=(_segment("12:00", ActivityKind.STUDYING, "kamiyama_high"),),
+        )
+        # 11:43 开局：再早就会先去补昨天那一趟。
+        state, runtime = _runtime(t(11, 43), rhythm, align=False)
+        runtime.advance(6)  # 11:49
+        world = state.world_state
+        self.assertIs(world.activity_of("mizuki").kind, ActivityKind.COMMUTING)
+        commit_session_event(
+            state,
+            Event(
+                event_id="agency-join",
+                type=EventType.PRESENCE_JOINED_CHANNEL,
+                occurred_at=world.clock,
+                scope=EventScope.CHANNEL,
+                actor_id="mizuki",
+                channel_id="nightcord",
+            ),
+        )
+        runtime.advance(24 * 60 + 1)  # 第二天 11:50：新一趟已接管，还没走第一跳
+        self.assertIs(world.activity_of("mizuki").kind, ActivityKind.COMMUTING)
+        runtime.commit_external_event(self._idle(state, {}))
+        state, runtime = _reopened(state, rhythm)
+        runtime.advance(60)
+        world = state.world_state
+        self.assertIs(world.activity_of("mizuki").kind, ActivityKind.IDLE)
+        self.assertEqual(world.location_of("mizuki"), "mizuki_home")
 
     def test_a_restore_mid_trip_continues_from_where_she_is(self):
         state, runtime = _runtime(t(11, 30))
