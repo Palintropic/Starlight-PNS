@@ -61,7 +61,7 @@ class DescribeTodayTests(unittest.TestCase):
 
 class BirthdayTableTests(unittest.TestCase):
     def test_it_agrees_with_the_cards(self):
-        for unit in ("25ji", "mmj", "vbs"):
+        for unit in ("25ji", "mmj", "vbs", "wxs"):
             for who, (month, day) in BIRTHDAYS[unit].items():
                 card = (PACK / unit / who / f"{who}_prompt.md").read_text(encoding="utf-8")
                 found = re.search(r"(\d+)月(\d+)日", card)
