@@ -1,0 +1,27 @@
+{
+  // CI 日志里的机器介绍。配色：两个数字对应 logo.txt 里的 $1、$2。
+  "logo": {
+    "type": "file",
+    "source": ".github/nightcord/logo.txt",
+    "color": { "1": "38;2;122;104;150", "2": "38;2;154;139;176" },
+    "padding": { "right": 4 }
+  },
+  "display": {
+    "pipe": false,
+    "color": { "keys": "38;2;141;124;168" }
+  },
+  "modules": [
+    { "type": "custom", "format": "\u001b[38;2;181;154;169mamia\u001b[0m@nightcord-ci" },
+    { "type": "custom", "format": "-----------------" },
+    "os",
+    // Azure 报 Microsoft Corporation，AWS 报 Amazon EC2。
+    { "type": "command", "key": "Cloud", "text": "cat /sys/class/dmi/id/sys_vendor" },
+    "host",
+    "kernel",
+    "cpu",
+    "memory",
+    "uptime",
+    "break",
+    { "type": "custom", "format": "\u001b[38;2;125;85;102m███\u001b[38;2;102;106;143m███\u001b[38;2;133;117;96m███\u001b[38;2;146;117;138m███\u001b[0m" }
+  ]
+}
