@@ -59,24 +59,30 @@ jobs:
           # 单独跑一个文件时，有些测试要靠它找到 scripts/ 下的模块。
           PYTHONPATH: scripts
         shell: bash
-        # 每个测试文件一个进程，几个文件同时跑，大文件先跑。最后核对总条数：
+        # 每个测试文件一个进程，几个文件同时跑，大文件先跑；最慢的那个文件再按
+        # 测试类拆开。最后核对总条数：
         # 漏跑了哪怕一条也要红，不能悄悄变绿。
         run: |
           export LOGS="$RUNNER_TEMP/test-logs"
           mkdir -p "$LOGS"
+          # 参数：文件名，或者 文件名:测试类名。
           run_file() {
-            local name started=$SECONDS status=0
-            name="$(basename "$1")"
-            python -m unittest discover -s tests -p "$name" >"$LOGS/$name.log" 2>&1 || status=$?
+            local name="$1" started=$SECONDS status=0
+            local file="${name%%:*}" only=()
+            if [[ "$name" == *:* ]]; then only=(-k "${name#*:}."); fi
+            python -m unittest discover -s tests -p "$file" "${only[@]}" >"$LOGS/$name.log" 2>&1 || status=$?
             echo "$((SECONDS - started)) $name $status" >>"$LOGS/summary"
             return "$status"
           }
           export -f run_file
           failed=0
-          # 生产进程测试有两分多钟在等真实时钟，几乎不占 CPU：最先开跑，多给一个位子。
-          waits=tests/test_deployment_process.py
-          { ls "$waits"; ls -S tests/test_*.py | grep -vxF "$waits"; } |
-            xargs -P "$(($(getconf _NPROCESSORS_ONLN) + 1))" -I{} bash -c 'run_file "$1"' _ {} || failed=1
+          # 生产进程测试大半时间在等真实时钟，几乎不占 CPU：按测试类拆开、最先开跑，
+          # 多给两个位子。这里只认名字以 Tests 结尾的类；漏了哪一类，下面的总数会对不上。
+          waits=test_deployment_process.py
+          {
+            sed -nE "s/^class ([A-Za-z0-9_]+Tests)\\(.*/$waits:\\1/p" "tests/$waits"
+            ls -S tests/test_*.py | xargs -n1 basename | grep -vxF "$waits"
+          } | xargs -P "$(($(getconf _NPROCESSORS_ONLN) + 2))" -I{} bash -c 'run_file "$1"' _ {} || failed=1
 
           echo "Slowest files (seconds):"
           sort -rn "$LOGS/summary" | awk 'NR <= 10 { print $1, $2 }'
