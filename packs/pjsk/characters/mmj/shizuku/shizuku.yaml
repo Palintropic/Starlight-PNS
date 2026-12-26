@@ -63,14 +63,15 @@ daily_rhythm:
       location_id: mmj_shizuku_worksite
       source: inferred
     # INFERRED 平日在校午饭；S #31 E209-5 出现过学校午饭（一次企划，非每日）；钟点/频率推断
+    # 地点取中庭：原作有中庭午饭的场景（遥偶尔和实乃理在那里吃）；每天固定在此是推断
     - at: "12:30"
       activity: eating
-      location_id: miyamasuzaka_girls
+      location_id: miyamasuzaka_courtyard
       source: inferred
     # INFERRED 单位制到校窗口/每平日频率；S #7，各人仍有学业；本次到校只实乃理/遥部分确认
     - at: "13:15"
       activity: studying
-      location_id: miyamasuzaka_girls
+      location_id: miyamasuzaka_3e
       source: inferred
     # INFERRED 重看舞台录像窗口/频率；D C1442后篇 L72–118雫、C1440后篇 L90–124遥
     - at: "16:00"

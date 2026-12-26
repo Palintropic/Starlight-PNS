@@ -271,7 +271,8 @@ class RealContentWeekendTests(unittest.TestCase):
                     (segment.location_id, segment.activity),
                     f"{ws.clock:%a %H:%M} {character_id}",
                 )
-                if ws.location_of(character_id) in ("miyamasuzaka_girls", "kamiyama_high"):
+                here = ws.location_of(character_id)
+                if {here, ws.locations.get(here).parent_id} & {"miyamasuzaka_girls", "kamiyama_high"}:
                     at_school.setdefault(character_id, set()).add(ws.clock.date())
             # ena 审查 CONTENT-2 §3 疑点 3，两个方向都要成立，平日与休息日都要成立。
             for sleeper, other in (("mafuyu", "kanade"), ("kanade", "mafuyu")):

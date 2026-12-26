@@ -35,6 +35,7 @@ from pns.runtime.world2_replay import WorldReplayError, verify_world2_history  #
 from pns.world.grants import CharacterGrants, grants_in_world  # noqa: E402
 from pns.world.locations import DEFAULT_LOCATIONS  # noqa: E402
 
+from tests.school3_support import before_school3_rhythms  # noqa: E402
 from tests.test_world2_admission import CADENCE, MMJ, _adapters  # noqa: E402
 from tests.test_world2_content import LN_NODES, _pre_leoneed_graph  # noqa: E402
 from tests.test_world2_content import NEW as MMJ_NODES  # noqa: E402
@@ -106,7 +107,8 @@ class School3TestCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.registry = BOUNDARY.active()
+        # 阶段 A 的内容：现行授予，作息还指着学校公共节点。
+        self.registry = before_school3_rhythms(BOUNDARY.active())
         self.old_content = _content_before_school3(self.registry)
         self.service = WorldLifecycleService(FileWorldStore(Path(tmp.name)))
         self.addCleanup(self.service.release_all)
