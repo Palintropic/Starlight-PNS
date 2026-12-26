@@ -309,7 +309,11 @@ class ClockWorker:
         except BaseException as e:  # noqa: BLE001 - 记下来，绝不让 worker 静默死掉
             return self._record_failure(e)
         checkpointed = None
-        if report["minutes"] > 0 or report["results"]:
+        stopping = self._stop_event.is_set()
+        if not stopping and (report["minutes"] > 0 or report["results"]):
+            # 已经被请求停下就不存这一版：关闭马上要写最后一版，存档大的时候
+            # 多写一次就是几十秒的停机时间。
+            #
             # 只有真的过了一个权威边界才问：没东西变的一轮不算边界，否则一个
             # 静止的世界也会每分钟多写一版存档。
             try:

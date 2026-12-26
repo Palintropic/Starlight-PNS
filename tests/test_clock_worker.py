@@ -21,6 +21,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -309,6 +310,21 @@ class StuckModelCallTests(WorkerTestCase):
         self.assertIsNone(self.record(world, "wake"), "终局停机之后不许落地")
         restored = self.restore()
         self.assertEqual(restored.revision, revision)
+
+
+class StoppingTests(unittest.TestCase):
+    def test_a_worker_asked_to_stop_leaves_the_save_to_close(self):
+        saves = []
+        world = SimpleNamespace(
+            world_id="w", runtime=None, checkpoint_if_due=lambda reason: saves.append(reason)
+        )
+        worker = ClockWorker(world, FAST)
+        with patch.object(worker, "_step", return_value=({"minutes": 1, "results": []}, 0)):
+            worker._iterate()
+            self.assertEqual(len(saves), 1, "前提：平时每过一个边界都会问")
+            worker._stop_event.set()
+            worker._iterate()
+        self.assertEqual(len(saves), 1)
 
 
 class FaultTests(WorkerTestCase):

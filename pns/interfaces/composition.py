@@ -1159,12 +1159,11 @@ class WorldControlPlane:
         上限管，会等它写完（见 PersistentWorld.stop_clock）。
         """
         with self._shutdown_lock:
+            # 先关门再点名：点完名之后不会再冒出一个没人管的世界。
+            self._service.seal()
             worlds = [
                 world
-                for world in (
-                    self._service.opened(summary["world_id"])
-                    for summary in self._service.list_worlds()
-                )
+                for world in map(self._service.opened, self._service.open_world_ids())
                 if world is not None
             ]
             # 先全部发出停止请求，再逐个等：等前一个写盘时，后面的不再开新的一轮。

@@ -1270,10 +1270,17 @@ class ShutdownTests(WorldApiTestCase):
         self.assertIn("磁盘满了", reports["stuck-world"]["error"])
 
     def test_shutdown_is_idempotent_and_survives_an_empty_process(self):
-        self.assertEqual(self.plane.shutdown(), [])
         self.open_world()
         self.assertEqual(len(self.plane.shutdown()), 1)
         self.assertEqual(self.plane.shutdown(), [])
+        self.assertEqual(WorldControlPlane(root=self.root / "empty").shutdown(), [])
+
+    def test_no_world_opens_once_shutdown_has_begun(self):
+        self.open_world()
+        self.plane.shutdown()
+        response = self.client.post("/api/persistent-worlds/nightcord/restore")
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(self.plane.service.open_world_ids(), ())
 
 
 def _only_fails_for(world_id):

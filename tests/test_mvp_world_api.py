@@ -529,13 +529,14 @@ class ShutdownDuringSaveTests(WorldApiTestCase):
     HOLD_SECONDS = 1.0
     go = None
 
-    def hold_worker_save(self, *, fail_later_saves=False):
+    def hold_worker_save(self, *, world_id="nightcord", fail_later_saves=False):
         """让时钟线程的下一次存档停在换名之前，直到 `go`。返回 (到了, 放行)。"""
         reached, go = threading.Event(), threading.Event()
         real = store_mod.os.replace
 
         def replace(src, dst):
-            if Path(dst).name == FileWorldStore.ARCHIVE_NAME:
+            target = Path(dst)
+            if target.name == FileWorldStore.ARCHIVE_NAME and target.parent.name == world_id:
                 if not reached.is_set() and threading.current_thread() in clock_threads():
                     reached.set()
                     go.wait(10)
@@ -610,6 +611,25 @@ class ShutdownDuringSaveTests(WorldApiTestCase):
         self.assertIn("CheckpointError", reports[0]["error"])
         self.assertEqual(reports[0]["revision"], before + 1)
 
+    def test_every_worker_is_asked_to_stop_before_the_first_wait(self):
+        self.create("first")
+        self.create("second")
+        second = self.world("second")
+        reached, go = self.hold_worker_save(world_id="first")
+        self.assertTrue(reached.wait(5), "时钟线程没有开始存档")
+        reports = []
+        stopper = threading.Thread(
+            target=lambda: reports.extend(self.plane.shutdown()), daemon=True
+        )
+        stopper.start()
+        try:
+            wait_for(lambda: not second.clock_worker.alive, what="第二个世界先停下")
+            self.assertEqual(reports, [])
+        finally:
+            go.set()
+            stopper.join(10)
+        self.assertEqual([r["clean"] for r in reports], [True, True])
+
     def test_a_slow_model_call_is_still_cut_off_by_the_timeout(self):
         self.provider.blocking = True
         self.create()
@@ -617,7 +637,8 @@ class ShutdownDuringSaveTests(WorldApiTestCase):
         self.assertTrue(self.provider.entered.wait(5), "没能卡在一次模型调用上")
         started = time.monotonic()
         reports = self.plane.shutdown()
-        self.assertLess(time.monotonic() - started, 5.0)
+        # 两个上限加起来 0.3 秒。
+        self.assertLess(time.monotonic() - started, 1.5)
         self.assertFalse(reports[0]["closed"])
         self.assertIn("时钟 worker 还没停下", reports[0]["error"])
 

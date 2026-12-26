@@ -452,6 +452,9 @@ class PersistentWorld:
         # 没有保存在进行时是 set。停时钟线程的人靠它等写盘结束（见 stop_clock）。
         self._save_idle = threading.Event()
         self._save_idle.set()
+        # 写盘一共用了多少秒，以及正在写的这一次从什么时候开始。账目锁护着。
+        self._save_seconds = 0.0
+        self._save_started: Optional[float] = None
         self._closed = False
         self._clean = False
         self._last_error: Optional[str] = None
@@ -600,6 +603,8 @@ class PersistentWorld:
             return self._checkpoint_locked(reason)
 
     def _checkpoint_locked(self, reason: str) -> Dict:
+        with self._book:
+            self._save_started = time.monotonic()
         self._save_idle.clear()
         try:
             self._begin_save()
@@ -607,6 +612,8 @@ class PersistentWorld:
         finally:
             with self._book:
                 self._residue_before_save = None
+                self._save_seconds += time.monotonic() - self._save_started
+                self._save_started = None
             self._save_idle.set()
         return self.status()
 
@@ -819,18 +826,24 @@ class PersistentWorld:
         worker = self._clock_worker
         if worker is None:
             return True
-        left = worker.config.stop_timeout_seconds if timeout is None else float(timeout)
+        limit = worker.config.stop_timeout_seconds if timeout is None else float(timeout)
+        start = self._time_outside_saves()
         while not worker.stop(0):
             if not self._save_idle.is_set():
                 self._save_idle.wait()
                 continue
+            left = limit - (self._time_outside_saves() - start)
             if left <= 0:
                 return False
             # 分小段等，才能及时发现 worker 从模型调用走进了写盘。
-            started = time.monotonic()
             worker.stop(min(left, 0.05))
-            left -= time.monotonic() - started
         return True
+
+    def _time_outside_saves(self) -> float:
+        """一只写盘时停走的表。只有差值有意义。"""
+        with self._book:
+            now = time.monotonic() if self._save_started is None else self._save_started
+            return now - self._save_seconds
 
     def close(self, reason: str = "closed", *, force: bool = False) -> Dict:
         """按固定顺序收尾：停准入 → 等事务落定 → 存 → 标记关闭 → 还所有权。
@@ -1054,6 +1067,7 @@ class WorldLifecycleService:
         self._store = store
         self._lock = threading.RLock()
         self._open: Dict[str, PersistentWorld] = {}
+        self._sealed = False
 
     @property
     def store(self) -> WorldStore:
@@ -1430,8 +1444,22 @@ class WorldLifecycleService:
             raise LifecycleError("checkpoint_policy 必须是 CheckpointPolicy")
         return policy
 
+    def seal(self) -> None:
+        """进程要收尾了：从此刻起不再登记任何世界。不可撤销。
+
+        已经开到一半的创建 / 恢复会在登记那一步被拒绝并归还所有权。它们还没
+        跑起来过，磁盘上那一版就是全部，没有工作会丢。
+        """
+        with self._lock:
+            self._sealed = True
+
+    def _refuse_if_sealed(self, name: str) -> None:
+        if self._sealed:
+            raise LifecycleError(f"进程正在收尾，不再打开世界 '{name}'")
+
     def _refuse_if_open(self, name: str) -> None:
         with self._lock:
+            self._refuse_if_sealed(name)
             if name in self._open:
                 raise WorldAlreadyOwned(
                     f"世界 '{name}' 已经在本进程里开着了 —— 同一个世界不能开两次"
@@ -1452,8 +1480,12 @@ class WorldLifecycleService:
             if name in self._open:  # pragma: no cover - 所有权闸已经挡住了
                 handle.release()
                 raise WorldAlreadyOwned(f"世界 '{name}' 已经在本进程里开着了")
-            self._open[name] = world
-        return world
+            if not self._sealed:
+                self._open[name] = world
+                return world
+        # 服务锁之外再放手：release 要拿世界锁，顺序是先世界锁、后服务锁。
+        world.release("process is shutting down")
+        self._refuse_if_sealed(name)
 
     def _forget(self, name: str) -> None:
         with self._lock:

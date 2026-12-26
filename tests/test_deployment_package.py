@@ -36,6 +36,7 @@ import yaml  # noqa: E402
 
 import healthcheck  # noqa: E402
 from pns.interfaces.composition import AutonomySettings  # noqa: E402
+from pns.models.session import DEFAULT_SNAPSHOT_TIMEOUT  # noqa: E402
 from pns.interfaces.security import (  # noqa: E402
     MIN_ADMIN_TOKEN_CHARS,
     PLACEHOLDER_TOKENS,
@@ -332,8 +333,8 @@ class ComposeTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             settings = AutonomySettings.from_env(production=True)
         waiting = settings.shutdown_timeout_seconds + settings.clock.stop_timeout_seconds
-        # 最坏情形：停机时正好刚开始写一版，写完还要再写最后一版。
-        saves = 2 * PRODUCTION_SAVE_SECONDS
+        # 最坏情形：停机时正好刚开始写一版，写完还要等事务让路，再写最后一版。
+        saves = 2 * PRODUCTION_SAVE_SECONDS + DEFAULT_SNAPSHOT_TIMEOUT
         self.assertGreater(
             grace, (graceful + waiting + saves) * 1.25, "停机宽限没有给收尾留出余量"
         )
