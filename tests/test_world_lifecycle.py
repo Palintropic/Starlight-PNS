@@ -35,6 +35,7 @@ import weakref
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from grants_support import grant_everything
@@ -302,6 +303,83 @@ class StatusDuringCheckpointTests(WorldTestCase):
         self.assertEqual(status["revision"], 1)
         self.assertIn("boom", status["last_error"])
         self.assertEqual([Path(p).name for p in status["residue"]], [left.name])
+
+    def test_a_world_half_opened_when_the_service_seals_is_let_go(self):
+        # 停机点完名之后才走到登记那一步的创建：不登记、归还所有权，开局存档还在。
+        reached, go = threading.Event(), threading.Event()
+        real, outcome = os.replace, {}
+
+        def replace(src, dst):
+            if Path(dst).name == FileWorldStore.ARCHIVE_NAME:
+                reached.set()
+                go.wait(10)
+            return real(src, dst)
+
+        def run():
+            try:
+                self.created()
+            except LifecycleError as e:
+                outcome["error"] = e
+
+        opener = threading.Thread(target=run, daemon=True)
+        with patch.object(store_mod.os, "replace", replace):
+            opener.start()
+            self.assertTrue(reached.wait(10))
+            self.service.seal()
+            go.set()
+            opener.join(10)
+        self.assertIn("正在收尾", str(outcome.get("error")))
+        self.assertEqual(self.service.open_world_ids(), ())
+        again = WorldLifecycleService(FileWorldStore(self.root)).restore(
+            "nightcord", adapters=_adapters()
+        )
+        self.addCleanup(again.release)
+        self.assertEqual(again.status()["revision"], 1)
+
+    def test_a_save_that_blows_up_does_not_look_unfinished(self):
+        world = self.created()
+        for where in ("_begin_save", "_write_checkpoint"):
+            with self.subTest(where), patch.object(
+                world, where, side_effect=RuntimeError("boom")
+            ):
+                with self.assertRaises(RuntimeError):
+                    world.checkpoint("broken")
+                self.assertTrue(world._save_idle.is_set())
+                self.assertIsNone(world._save_started)
+
+    def test_only_time_outside_saves_counts_against_the_clock_worker(self):
+        # 写盘整个发生在一次短等待里：那 0.3 秒一点都不能算到 worker 头上。
+        world = self.created()
+        real = os.replace
+
+        def slow(src, dst):
+            if Path(dst).name == FileWorldStore.ARCHIVE_NAME:
+                time.sleep(0.3)
+            return real(src, dst)
+
+        class Worker:
+            waits = 0
+            config = SimpleNamespace(stop_timeout_seconds=0.2)
+
+            def stop(self, timeout=None):
+                if timeout:
+                    self.waits += 1
+                    if self.waits == 1:
+                        with patch.object(store_mod.os, "replace", slow):
+                            world.checkpoint("inside one wait")
+                    else:
+                        time.sleep(timeout)
+                return self.waits >= 3
+
+        world._clock_worker = Worker()
+        try:
+            self.assertTrue(world.stop_clock())
+            world._clock_worker.waits = -1000
+            started = time.monotonic()
+            self.assertFalse(world.stop_clock(0.1), "一直不停的照样要放弃")
+            self.assertLess(time.monotonic() - started, 0.5)
+        finally:
+            world._clock_worker = None
 
     def test_close_still_waits_for_a_running_save(self):
         world = self.created()

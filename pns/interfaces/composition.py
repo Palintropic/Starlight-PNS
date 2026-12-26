@@ -1155,16 +1155,26 @@ class WorldControlPlane:
 
         顺序是刻意的：**先请所有时钟 worker 停下**，再逐个关世界。等待是有界的
         （`shutdown_timeout_seconds`），因为一次慢模型调用不该把整个停机拖住；
-        停不下来的那个世界关闭会失败，如实报告，不 release。
+        停不下来的那个世界关闭会失败，如实报告，不 release。正在写的存档不受这个
+        上限管，会等它写完（见 PersistentWorld.stop_clock）。
         """
         with self._shutdown_lock:
-            for summary in self._service.list_worlds():
-                world = self._service.opened(summary["world_id"])
-                if world is not None and world.clock_worker is not None:
-                    world.clock_worker.stop(self._autonomy.shutdown_timeout_seconds)
+            # 先关门再点名：点完名之后不会再冒出一个没人管的世界。
+            self._service.seal()
+            worlds = [
+                world
+                for world in map(self._service.opened, self._service.open_world_ids())
+                if world is not None
+            ]
+            # 先全部发出停止请求，再逐个等：等前一个写盘时，后面的不再开新的一轮。
+            for world in worlds:
+                if world.clock_worker is not None:
+                    world.clock_worker.stop(0)
+            for world in worlds:
+                world.stop_clock(self._autonomy.shutdown_timeout_seconds)
             reports: List[Dict] = []
-            for summary in self._service.list_worlds():
-                name = summary["world_id"]
+            for world in worlds:
+                name = world.world_id
                 if self._service.opened(name) is None:
                     continue
                 try:
@@ -1175,7 +1185,8 @@ class WorldControlPlane:
                             "world_id": name,
                             "closed": False,
                             "clean": False,
-                            "revision": summary.get("revision"),
+                            # 现读：等 worker 期间它可能又写完了一版。
+                            "revision": world.revision,
                             "error": f"{type(e).__name__}: {e}",
                         }
                     )

@@ -310,6 +310,9 @@ class ClockWorker:
             return self._record_failure(e)
         checkpointed = None
         if report["minutes"] > 0 or report["results"]:
+            # 被请求停下之后也照样问：关闭可能已经等不及、被拒绝了，那时没有别人
+            # 会来存这一轮。
+            #
             # 只有真的过了一个权威边界才问：没东西变的一轮不算边界，否则一个
             # 静止的世界也会每分钟多写一版存档。
             try:

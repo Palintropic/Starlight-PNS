@@ -56,6 +56,7 @@
 import hashlib
 import json
 import threading
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -448,6 +449,12 @@ class PersistentWorld:
         # 不是残留：期间状态报的是开写之前那一份。None = 没有在写。
         self._residue_before_save: Optional[Tuple[str, ...]] = None
         self._saves_begun = 0
+        # 没有保存在进行时是 set。停时钟线程的人靠它等写盘结束（见 stop_clock）。
+        self._save_idle = threading.Event()
+        self._save_idle.set()
+        # 写盘一共用了多少秒，以及正在写的这一次从什么时候开始。账目锁护着。
+        self._save_seconds = 0.0
+        self._save_started: Optional[float] = None
         self._closed = False
         self._clean = False
         self._last_error: Optional[str] = None
@@ -596,12 +603,18 @@ class PersistentWorld:
             return self._checkpoint_locked(reason)
 
     def _checkpoint_locked(self, reason: str) -> Dict:
-        self._begin_save()
+        with self._book:
+            self._save_started = time.monotonic()
+        self._save_idle.clear()
         try:
+            self._begin_save()
             self._write_checkpoint(reason)
         finally:
             with self._book:
                 self._residue_before_save = None
+                self._save_seconds += time.monotonic() - self._save_started
+                self._save_started = None
+            self._save_idle.set()
         return self.status()
 
     def _begin_save(self) -> None:
@@ -800,6 +813,38 @@ class PersistentWorld:
                 self._durable_handle = None
 
     # ── 关闭 ────────────────────────────────────────────────────────────
+    def stop_clock(self, timeout: Optional[float] = None) -> bool:
+        """请时钟 worker 停下并等它退出。返回它是否真的退出了。
+
+        `timeout`（默认取时钟配置）是给慢模型调用的上限，**写盘的时间不算在内**：
+        存档大的时候写一版要几十秒，正好撞上时应该等它写完，而不是放弃，
+        否则一次本可以干净的关闭会变成崩溃恢复。写盘本身在这里不设上限：close
+        接下来要拿的世界锁，本来也得等这次写盘结束。
+
+        调用方不许持着世界锁：worker 自己的 checkpoint 要拿它。
+        """
+        worker = self._clock_worker
+        if worker is None:
+            return True
+        limit = worker.config.stop_timeout_seconds if timeout is None else float(timeout)
+        start = self._time_outside_saves()
+        while not worker.stop(0):
+            if not self._save_idle.is_set():
+                self._save_idle.wait()
+                continue
+            left = limit - (self._time_outside_saves() - start)
+            if left <= 0:
+                return False
+            # 分小段等，才能及时发现 worker 从模型调用走进了写盘。
+            worker.stop(min(left, 0.05))
+        return True
+
+    def _time_outside_saves(self) -> float:
+        """一只写盘时停走的表。只有差值有意义。"""
+        with self._book:
+            now = time.monotonic() if self._save_started is None else self._save_started
+            return now - self._save_seconds
+
     def close(self, reason: str = "closed", *, force: bool = False) -> Dict:
         """按固定顺序收尾：停准入 → 等事务落定 → 存 → 标记关闭 → 还所有权。
 
@@ -815,7 +860,7 @@ class PersistentWorld:
         #    force 则往下走：终局停机之后它晚到的提交会被运行时拒绝。
         worker = self._clock_worker
         if worker is not None and not self._closed:
-            if not worker.stop() and not force:
+            if not self.stop_clock() and not force:
                 raise LifecycleError(
                     f"世界 '{self._world_id}' 的时钟 worker 还没停下（多半在等一次"
                     "模型调用），暂不能关闭；稍后重试"
@@ -1022,6 +1067,7 @@ class WorldLifecycleService:
         self._store = store
         self._lock = threading.RLock()
         self._open: Dict[str, PersistentWorld] = {}
+        self._sealed = False
 
     @property
     def store(self) -> WorldStore:
@@ -1398,8 +1444,22 @@ class WorldLifecycleService:
             raise LifecycleError("checkpoint_policy 必须是 CheckpointPolicy")
         return policy
 
+    def seal(self) -> None:
+        """进程要收尾了：从此刻起不再登记任何世界。不可撤销。
+
+        已经开到一半的创建 / 恢复会在登记那一步被拒绝并归还所有权。它们还没
+        跑起来过，磁盘上那一版就是全部，没有工作会丢。
+        """
+        with self._lock:
+            self._sealed = True
+
+    def _refuse_if_sealed(self, name: str) -> None:
+        if self._sealed:
+            raise LifecycleError(f"进程正在收尾，不再打开世界 '{name}'")
+
     def _refuse_if_open(self, name: str) -> None:
         with self._lock:
+            self._refuse_if_sealed(name)
             if name in self._open:
                 raise WorldAlreadyOwned(
                     f"世界 '{name}' 已经在本进程里开着了 —— 同一个世界不能开两次"
@@ -1420,8 +1480,12 @@ class WorldLifecycleService:
             if name in self._open:  # pragma: no cover - 所有权闸已经挡住了
                 handle.release()
                 raise WorldAlreadyOwned(f"世界 '{name}' 已经在本进程里开着了")
-            self._open[name] = world
-        return world
+            if not self._sealed:
+                self._open[name] = world
+                return world
+        # 服务锁之外再放手：release 要拿世界锁，顺序是先世界锁、后服务锁。
+        world.release("process is shutting down")
+        self._refuse_if_sealed(name)
 
     def _forget(self, name: str) -> None:
         with self._lock:

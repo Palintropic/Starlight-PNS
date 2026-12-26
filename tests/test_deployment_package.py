@@ -18,12 +18,14 @@
 # 运行: python -m unittest tests.test_deployment_package -v
 import fnmatch
 import http.server
+import os
 import re
 import subprocess
 import sys
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 for _path in (str(REPO_ROOT), str(REPO_ROOT / "scripts")):
@@ -33,6 +35,8 @@ for _path in (str(REPO_ROOT), str(REPO_ROOT / "scripts")):
 import yaml  # noqa: E402
 
 import healthcheck  # noqa: E402
+from pns.interfaces.composition import AutonomySettings  # noqa: E402
+from pns.models.session import DEFAULT_SNAPSHOT_TIMEOUT  # noqa: E402
 from pns.interfaces.security import (  # noqa: E402
     MIN_ADMIN_TOKEN_CHARS,
     PLACEHOLDER_TOKENS,
@@ -40,6 +44,8 @@ from pns.interfaces.security import (  # noqa: E402
 
 DOCKERFILE = REPO_ROOT / "Dockerfile"
 COMPOSE = REPO_ROOT / "compose.yaml"
+# 生产世界（约 500 MB）写一版存档的实测秒数（2026-12-25）。
+PRODUCTION_SAVE_SECONDS = 36.0
 DOCKERIGNORE = REPO_ROOT / ".dockerignore"
 ENV_EXAMPLE = REPO_ROOT / ".env.example"
 REQUIREMENTS = REPO_ROOT / "requirements.txt"
@@ -324,7 +330,14 @@ class ComposeTests(unittest.TestCase):
         """放不下的后果很具体：容器在最后一次 checkpoint 完成之前被 SIGKILL。"""
         grace = self.seconds(self.app["stop_grace_period"])
         graceful = float(self.app["environment"]["PNS_GRACEFUL_TIMEOUT"])
-        self.assertGreater(grace, graceful * 2, "停机宽限没有给收尾留出余量")
+        with patch.dict(os.environ, {}, clear=True):
+            settings = AutonomySettings.from_env(production=True)
+        waiting = settings.shutdown_timeout_seconds + settings.clock.stop_timeout_seconds
+        # 最坏情形：时钟线程手上还有两版（补跑目标、定时存档），再等事务让路、写最后一版。
+        saves = 3 * PRODUCTION_SAVE_SECONDS + DEFAULT_SNAPSHOT_TIMEOUT
+        self.assertGreater(
+            grace, (graceful + waiting + saves) * 1.25, "停机宽限没有给收尾留出余量"
+        )
 
     def test_runtime_configuration_is_injected_not_baked(self):
         self.assertIn(".env", self.app["env_file"])

@@ -16,6 +16,7 @@
 #   7. 既有的 WEB-1 控制面与 /ws/run 一点没变。
 #
 # 运行: python -m unittest tests.test_mvp_world_api -v
+import errno
 import json
 import os
 import sys
@@ -41,6 +42,8 @@ from pns.interfaces.composition import (  # noqa: E402
 from pns.models.event import EventType  # noqa: E402
 from pns.runtime.autonomy.clock_worker import ClockConfig  # noqa: E402
 from pns.runtime.persistence import CheckpointPolicy  # noqa: E402
+from pns.runtime.persistence import store as store_mod  # noqa: E402
+from pns.runtime.persistence.store import FileWorldStore  # noqa: E402
 from pns.runtime.autonomy.seeding import (  # noqa: E402
     ActivationCadence,
     seed_activation_id,
@@ -63,6 +66,8 @@ class WorldApiTestCase(unittest.TestCase):
     # checkpoint 本身的用例把最短间隔调掉 —— 不然它得等一分钟。
     checkpoint_policy = None
     world_action_cap = 100_000
+    clock_config = TEST_CLOCK
+    shutdown_timeout_seconds = 1.0
 
     def setUp(self):
         self.registry = BOUNDARY.active()
@@ -76,9 +81,9 @@ class WorldApiTestCase(unittest.TestCase):
             client_factory=lambda *a, **k: self.provider,
             checkpoint_policy=self.checkpoint_policy,
             autonomy=AutonomySettings(
-                clock=TEST_CLOCK,
+                clock=self.clock_config,
                 cadence=ActivationCadence(),
-                shutdown_timeout_seconds=1.0,
+                shutdown_timeout_seconds=self.shutdown_timeout_seconds,
                 world_action_cap=self.world_action_cap,
                 # 这组用例钉的是固定节拍与播种；回话机会另有用例。
                 reply_delay_minutes=None,
@@ -506,6 +511,150 @@ class RestoreTests(WorldApiTestCase):
             self.assertEqual(len(self.provider.generations), calls, "没人按 Start，不许调模型")
         finally:
             second.service.release_all()
+
+
+# ── 停机撞上正在写的存档 ────────────────────────────────────────────────
+class ShutdownDuringSaveTests(WorldApiTestCase):
+    """等线程的上限是给慢模型调用的。正在写盘时要等它写完，不受那个上限管。
+
+    生产上写一版要几十秒、上限加起来十几秒，这里按比例缩小：写盘停住的时间
+    比两个上限加起来还长。
+    """
+
+    checkpoint_policy = CheckpointPolicy(every_boundaries=1, min_interval_seconds=0.0)
+    clock_config = ClockConfig(
+        rate=3000.0, interval_seconds=0.01, stop_timeout_seconds=0.2
+    )
+    shutdown_timeout_seconds = 0.1
+    HOLD_SECONDS = 1.0
+    go = None
+
+    def hold_worker_save(self, *, world_id="nightcord", fail_later_saves=False):
+        """让时钟线程的下一次存档停在换名之前，直到 `go`。返回 (到了, 放行)。"""
+        reached, go = threading.Event(), threading.Event()
+        real = store_mod.os.replace
+
+        def replace(src, dst):
+            target = Path(dst)
+            if target.name == FileWorldStore.ARCHIVE_NAME and target.parent.name == world_id:
+                if not reached.is_set() and threading.current_thread() in clock_threads():
+                    reached.set()
+                    go.wait(10)
+                elif reached.is_set() and fail_later_saves:
+                    raise OSError(errno.EIO, "boom")
+            return real(src, dst)
+
+        patcher = patch.object(store_mod.os, "replace", replace)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.go = go
+        return reached, go
+
+    def tearDown(self):
+        # 用例半路失败时也要先放行写盘，不然基类要干等线程退出。
+        if self.go is not None:
+            self.go.set()
+        super().tearDown()
+
+    def finish_save_during(self, go, call):
+        """`call` 开始之后过一阵才放行写盘；返回它的结果和它等了多久。"""
+        timer = threading.Timer(self.HOLD_SECONDS, go.set)
+        started = time.monotonic()
+        timer.start()
+        try:
+            return call(), time.monotonic() - started
+        finally:
+            timer.cancel()
+
+    def test_shutdown_waits_for_the_running_save_and_closes_cleanly(self):
+        self.create()
+        world = self.world()
+        reached, go = self.hold_worker_save()
+        self.assertTrue(reached.wait(5), "时钟线程没有开始存档")
+        before = world.revision
+
+        reports, waited = self.finish_save_during(go, self.plane.shutdown)
+
+        self.assertGreaterEqual(waited, self.HOLD_SECONDS * 0.9)
+        self.assertEqual(len(reports), 1)
+        self.assertIsNone(reports[0]["error"])
+        self.assertTrue(reports[0]["closed"])
+        self.assertTrue(reports[0]["clean"])
+        # 手上那一版写完，再加最后一版。
+        self.assertEqual(reports[0]["revision"], before + 2)
+        archive = json.loads(
+            (self.root / "nightcord" / "world.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(archive["revision"], before + 2)
+        self.assertEqual(list((self.root / "nightcord").glob("*.tmp")), [])
+
+    def test_closing_from_the_dashboard_waits_for_the_running_save_too(self):
+        self.create()
+        reached, go = self.hold_worker_save()
+        self.assertTrue(reached.wait(5), "时钟线程没有开始存档")
+        response, _ = self.finish_save_during(
+            go, lambda: self.client.post("/api/persistent-worlds/nightcord/close")
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_a_line_that_lands_after_a_refused_close_is_still_saved(self):
+        # 关闭等不及一次慢调用、被拒绝了；那句话随后照常提交，也得照常落盘。
+        self.provider.blocking = True
+        self.create()
+        self.start()
+        self.assertTrue(self.provider.entered.wait(5), "没能卡在一次模型调用上")
+        response = self.client.post("/api/persistent-worlds/nightcord/close")
+        self.assertEqual(response.status_code, 409, response.text)
+        self.provider.release.set()
+        world = self.world()
+        wait_for(lambda: not world.clock_worker.alive, what="时钟线程退出")
+        self.assertGreaterEqual(self.spoken(), 1)
+        self.assertFalse(world.status()["dirty"])
+
+    def test_a_failed_last_save_reports_the_version_that_is_really_on_disk(self):
+        self.create()
+        world = self.world()
+        reached, go = self.hold_worker_save(fail_later_saves=True)
+        self.assertTrue(reached.wait(5), "时钟线程没有开始存档")
+        before = world.revision
+
+        reports, _ = self.finish_save_during(go, self.plane.shutdown)
+
+        self.assertFalse(reports[0]["closed"])
+        self.assertFalse(reports[0]["clean"])
+        self.assertIn("CheckpointError", reports[0]["error"])
+        self.assertEqual(reports[0]["revision"], before + 1)
+
+    def test_every_worker_is_asked_to_stop_before_the_first_wait(self):
+        self.create("first")
+        self.create("second")
+        second = self.world("second")
+        reached, go = self.hold_worker_save(world_id="first")
+        self.assertTrue(reached.wait(5), "时钟线程没有开始存档")
+        reports = []
+        stopper = threading.Thread(
+            target=lambda: reports.extend(self.plane.shutdown()), daemon=True
+        )
+        stopper.start()
+        try:
+            wait_for(lambda: not second.clock_worker.alive, what="第二个世界先停下")
+            self.assertEqual(reports, [])
+        finally:
+            go.set()
+            stopper.join(10)
+        self.assertEqual([r["clean"] for r in reports], [True, True])
+
+    def test_a_slow_model_call_is_still_cut_off_by_the_timeout(self):
+        self.provider.blocking = True
+        self.create()
+        self.start()
+        self.assertTrue(self.provider.entered.wait(5), "没能卡在一次模型调用上")
+        started = time.monotonic()
+        reports = self.plane.shutdown()
+        # 两个上限加起来 0.3 秒。
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertFalse(reports[0]["closed"])
+        self.assertIn("时钟 worker 还没停下", reports[0]["error"])
 
 
 # ── AC8 一条响应、一份状态、一份存档里都不许有那把 key ──────────────────
