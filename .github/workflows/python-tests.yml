@@ -11,9 +11,15 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  # 两台机器各跑一半：测试吃满了一台的 4 个线程，再怎么排都快不了。
+  shard:
+    name: tests ${{ matrix.shard }} of 2
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
 
     steps:
       - name: Checkout repository
@@ -37,14 +43,19 @@ jobs:
           cache: npm
           cache-dependency-path: dashboard/package-lock.json
 
-      - name: Build and test the dashboard
+      - name: Build the dashboard
         working-directory: dashboard
         run: |
           npm ci
-          npm test
-          npm run lint
           npm run build
           test -f dist/index.html
+
+      - name: Test the dashboard
+        if: matrix.shard == 1
+        working-directory: dashboard
+        run: |
+          npm test
+          npm run lint
 
       # 每次分到的 CPU 不一样，比较耗时之前先看这里。
       - name: Show the machine
@@ -58,10 +69,10 @@ jobs:
           PNS_REQUIRE_DIST: "1"
           # 单独跑一个文件时，有些测试要靠它找到 scripts/ 下的模块。
           PYTHONPATH: scripts
+          SHARD: ${{ matrix.shard }}
         shell: bash
-        # 每个测试文件一个进程，几个文件同时跑，大文件先跑；最慢的那个文件再按
-        # 测试类拆开。最后核对总条数：
-        # 漏跑了哪怕一条也要红，不能悄悄变绿。
+        # 每个测试文件一个进程，几个文件同时跑，慢的先跑；最慢的那个文件再按测试类
+        # 拆开。跑了几条、一共该有几条记下来，两台加起来对不对由 test 任务核对。
         run: |
           export LOGS="$RUNNER_TEMP/test-logs"
           mkdir -p "$LOGS"
@@ -76,13 +87,19 @@ jobs:
           }
           export -f run_file
           failed=0
-          # 生产进程测试大半时间在等真实时钟，几乎不占 CPU：按测试类拆开、最先开跑，
-          # 多给两个位子。这里只认名字以 Tests 结尾的类；漏了哪一类，下面的总数会对不上。
+          # 两台用同一张单子轮流领：最慢的排在前面，两边才差不多重。生产进程测试大半
+          # 时间在等真实时钟，按测试类拆开；这里只认名字以 Tests 结尾的类。
           waits=test_deployment_process.py
+          slow="test_provider_txn.py test_provider_api.py test_world2_admission.py test_rest_days.py
+            test_world2_runtime.py test_provider_settings.py test_world2_ledger.py test_content_transition.py"
           {
-            sed -nE "s/^class ([A-Za-z0-9_]+Tests)\\(.*/$waits:\\1/p" "tests/$waits"
-            ls -S tests/test_*.py | xargs -n1 basename | grep -vxF "$waits"
-          } | xargs -P "$(($(getconf _NPROCESSORS_ONLN) + 2))" -I{} bash -c 'run_file "$1"' _ {} || failed=1
+            sed -nE "s/^class ([A-Za-z0-9_]+Tests)\\(.*/$waits:\\1/p" "tests/$waits" | sort -r
+            for name in $slow; do if [[ -f "tests/$name" ]]; then echo "$name"; fi; done
+            ls -S tests/test_*.py | xargs -n1 basename | grep -vxF "$waits" |
+              grep -vxFf <(printf '%s\n' $slow)
+          } | awk -v shard="$SHARD" 'NR % 2 == shard % 2' >"$RUNNER_TEMP/units"
+          xargs -P "$(($(getconf _NPROCESSORS_ONLN) + 1))" -I{} bash -c 'run_file "$1"' _ {} \
+            <"$RUNNER_TEMP/units" || failed=1
 
           echo "Slowest files (seconds):"
           sort -rn "$LOGS/summary" | awk 'NR <= 10 { print $1, $2 }'
@@ -94,19 +111,56 @@ jobs:
 
           expected="$(python -c 'import unittest; print(unittest.defaultTestLoader.discover("tests").countTestCases())' | tail -n 1)"
           ran="$(cat "$LOGS"/*.log | awk '/^Ran [0-9]+ tests? in / { n += $2 } END { print n + 0 }')"
-          echo "Ran $ran of $expected tests"
-          if [[ "$ran" != "$expected" ]]; then
-            echo "::error::Ran $ran tests, but discovery finds $expected"
-            failed=1
-          fi
+          echo "Ran $ran tests here; $expected in total"
+          mkdir -p "$RUNNER_TEMP/count"
+          echo "$ran $expected" >"$RUNNER_TEMP/count/$SHARD"
           exit "$failed"
+
+      - name: Hand over the count
+        uses: actions/upload-artifact@v4
+        with:
+          name: count-${{ matrix.shard }}
+          path: ${{ runner.temp }}/count
+          retention-days: 1
 
       # bench/ 是独立的测评框架，测试不在 tests/ 下，上面那条不会发现它们。
       - name: Run bench tests
+        if: matrix.shard == 1
         run: python -m unittest discover -s bench/tests -t .
 
       - name: Compile Python sources
+        if: matrix.shard == 1
         run: python -m compileall -q pns tests bench
+
+  # 分支保护认的是这个名字。两台都过、加起来一条没漏才绿。
+  test:
+    needs: shard
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Both halves passed
+        run: test "${{ needs.shard.result }}" = success
+
+      - name: Collect the counts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: count-*
+          merge-multiple: true
+          path: counts
+
+      # 漏跑了哪怕一条也要红，不能悄悄变绿。
+      - name: Every test ran
+        run: |
+          cat counts/1 counts/2 | awk '
+            { ran += $1; if (NR > 1 && $2 != expected) differ = 1; expected = $2 }
+            END {
+              print "Ran " ran " of " expected " tests"
+              if (NR != 2 || differ || ran != expected || ran == 0) {
+                print "::error::the two halves do not add up to every test"
+                exit 1
+              }
+            }'
 
   amd64-image:
     name: Build and verify amd64 image
