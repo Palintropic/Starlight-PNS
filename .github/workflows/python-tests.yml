@@ -67,10 +67,11 @@ jobs:
       - name: Log in to Nightcord
         continue-on-error: true
         timeout-minutes: 1
+        shell: bash
         run: |
           sudo apt-get install -y -qq fastfetch >/dev/null 2>&1 \
             || { sudo apt-get update -qq && sudo apt-get install -y -qq fastfetch >/dev/null; }
-          fastfetch -c .github/nightcord/fastfetch.jsonc
+          paste -d '' .github/nightcord/logo.ansi <(fastfetch -c .github/nightcord/fastfetch.jsonc)
 
       - name: Run tests
         env:
