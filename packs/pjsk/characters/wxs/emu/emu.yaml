@@ -1,15 +1,18 @@
 # packs/pjsk/characters/wxs/emu/emu.yaml
 character_id: emu
 name: 凤笑梦
-name_jp: 鳳笑梦
+name_jp: 鳳えむ
 unit: wxs
 role: 成员
 school: 宮益坂女子学院
 grade: 2
 class: "2-B"
-status: not_ready
-sample_coverage: 0.0
+status: ready
+sample_coverage: 1.0  # 三件套齐全时的占位值
 prompt_file: emu_prompt.md
+prompt_file_compat: emu_prompt_compat.md
+constitution_file: emu_constitution.md
+router_reference_file: emu_router_reference.md
 
 family:
   - relation: 高祖父

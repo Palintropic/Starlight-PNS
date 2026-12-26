@@ -46,6 +46,7 @@ from pns.models.world_state import Availability  # noqa: E402
 from pns.models.event import Event, EventScope, EventType  # noqa: E402
 from pns.models.exposure import ExposureReason  # noqa: E402
 from pns.runtime.agency.engine import reply_activation_id  # noqa: E402
+from pns.runtime.content_registry import ContentRegistry  # noqa: E402
 from pns.runtime.event_commit import commit_session_event  # noqa: E402
 from pns.runtime.scheduler import SchedulerError  # noqa: E402
 from pns.models.memory import MemoryClass, MemoryRecord  # noqa: E402
@@ -916,12 +917,22 @@ class ProviderLeakTests(MvpTestCase):
         self.assertIsNone(self.plane.service.opened("nokey"))
 
     def test_a_character_without_a_prompt_cannot_enter_a_speaking_world(self):
-        with self.assertRaises(ContentUnavailable):
-            self.plane.create(
-                world_id="notready",
-                scene_id=SCENE,
-                character_ids=["mizuki", "tsukasa"],
-            )
+        # 包里的人都有卡了，所以这里临时拿掉一张。
+        real = ContentRegistry.character
+
+        def without_a_prompt(registry, character_id):
+            content = real(registry, character_id)
+            if character_id == "tsukasa":
+                content = replace(content, system_prompt=None)
+            return content
+
+        with patch.object(ContentRegistry, "character", without_a_prompt):
+            with self.assertRaisesRegex(ContentUnavailable, "提示词"):
+                self.plane.create(
+                    world_id="notready",
+                    scene_id=SCENE,
+                    character_ids=["mizuki", "tsukasa"],
+                )
         self.assertFalse((self.root / "notready").exists())
 
 
