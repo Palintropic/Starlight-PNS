@@ -597,6 +597,20 @@ class ShutdownDuringSaveTests(WorldApiTestCase):
         )
         self.assertEqual(response.status_code, 200, response.text)
 
+    def test_a_line_that_lands_after_a_refused_close_is_still_saved(self):
+        # 关闭等不及一次慢调用、被拒绝了；那句话随后照常提交，也得照常落盘。
+        self.provider.blocking = True
+        self.create()
+        self.start()
+        self.assertTrue(self.provider.entered.wait(5), "没能卡在一次模型调用上")
+        response = self.client.post("/api/persistent-worlds/nightcord/close")
+        self.assertEqual(response.status_code, 409, response.text)
+        self.provider.release.set()
+        world = self.world()
+        wait_for(lambda: not world.clock_worker.alive, what="时钟线程退出")
+        self.assertGreaterEqual(self.spoken(), 1)
+        self.assertFalse(world.status()["dirty"])
+
     def test_a_failed_last_save_reports_the_version_that_is_really_on_disk(self):
         self.create()
         world = self.world()

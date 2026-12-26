@@ -333,8 +333,8 @@ class ComposeTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             settings = AutonomySettings.from_env(production=True)
         waiting = settings.shutdown_timeout_seconds + settings.clock.stop_timeout_seconds
-        # 最坏情形：停机时正好刚开始写一版，写完还要等事务让路，再写最后一版。
-        saves = 2 * PRODUCTION_SAVE_SECONDS + DEFAULT_SNAPSHOT_TIMEOUT
+        # 最坏情形：时钟线程手上还有两版（补跑目标、定时存档），再等事务让路、写最后一版。
+        saves = 3 * PRODUCTION_SAVE_SECONDS + DEFAULT_SNAPSHOT_TIMEOUT
         self.assertGreater(
             grace, (graceful + waiting + saves) * 1.25, "停机宽限没有给收尾留出余量"
         )
