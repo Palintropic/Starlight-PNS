@@ -301,9 +301,9 @@ class RhythmDirector:
                 and event.occurred_at < segment_start
             ):
                 if place is None:
-                    # 查不出他那时在哪儿，就不能断定"还没到该出门的时候"：听别人的。
-                    return True
-                if place == segment.location_id:
+                    # 查不出他那时在哪儿：只要从某个地方算已经该出门了，就听别人的。
+                    minutes = self._longest_way(world, character_id, segment.location_id)
+                elif place == segment.location_id:
                     minutes = 0
                 else:
                     route = self._route(world, character_id, place, segment.location_id)
@@ -317,6 +317,16 @@ class RhythmDirector:
             elif event.type is EventType.CHARACTER_LOCATION_CHANGED:
                 place = event.location_id
         return False
+
+    def _longest_way(self, world, character_id, there) -> Optional[int]:
+        """从他进得去的任何地方到 `there`，最远要走多少分钟。哪儿都到不了时是 None。"""
+        routes = (
+            self._route(world, character_id, place.location_id, there)
+            for place in world.locations
+            if place.location_id != there
+            and world.may_enter(character_id, place.location_id)
+        )
+        return max((route.total_minutes for route in routes if route is not None), default=None)
 
     @staticmethod
     def _situation_before(world, events, character_id, moment):
@@ -360,24 +370,15 @@ class RhythmDirector:
             there,
         )
 
-    def _trip_progress(self, events, state) -> Tuple[Optional[datetime], int]:
-        """本段行程：出发时刻（在路上那条活动事件），以及已经走了几跳。"""
-        departed_at = None
-        hops = 0
-        for event in events.since(state.segment_start - timedelta(days=1)):
-            if event.actor_id != state.character_id or _rhythm_key(event) != state.key:
-                continue
-            if (
-                event.type is EventType.CHARACTER_ACTIVITY_CHANGED
-                and event.payload.get("activity") == ActivityKind.COMMUTING.value
-            ):
-                departed_at = event.occurred_at
-            elif event.type is EventType.CHARACTER_LOCATION_CHANGED:
-                hops += 1
-                last_hop = event.occurred_at
-        if hops:
-            return last_hop, hops
-        return departed_at, 0
+    @staticmethod
+    def _hops_taken(events, state) -> int:
+        """本段行程已经走了几跳。"""
+        return sum(
+            event.actor_id == state.character_id
+            and event.type is EventType.CHARACTER_LOCATION_CHANGED
+            and _rhythm_key(event) == state.key
+            for event in events.since(state.segment_start - timedelta(days=1))
+        )
 
     def _trip_since(self, world, events, state, route) -> Tuple[Optional[datetime], int]:
         """下一跳从什么时刻算起，以及本段已经走了几跳。此刻不在路上时时刻是 None。
@@ -391,13 +392,14 @@ class RhythmDirector:
         通勤、上一次落脚，取最晚的那个。少了第一个，上一段路上（往别处走、或者
         停在那儿）的时间会算成本段的路程，人就提前到了。拿此刻的时钟当出发时刻
         会让下一跳永远差那几分钟。
+
+        本段有自己的出门事件时也一样守这几条：换作息可以只换目的地、不换时刻，
+        那条出门事件就是上一条路线的，新路线该出门的时刻照样得等到。
         """
-        since, hops = self._trip_progress(events, state)
+        hops = self._hops_taken(events, state)
         activity = world.activity_of(state.character_id)
         if activity.kind is not ActivityKind.COMMUTING:
             return None, hops
-        if since is not None:
-            return max(since, activity.since), hops
         moments = [
             self._earliest_takeover(self._rhythms[state.character_id], state.segment_start),
             state.segment_start - timedelta(minutes=route.total_minutes),
@@ -409,7 +411,7 @@ class RhythmDirector:
             if event.actor_id == state.character_id
             and event.type is EventType.CHARACTER_LOCATION_CHANGED
         )
-        return max(moments), 0
+        return max(moments), hops
 
     def _next_hop_due(self, world, events, state) -> Optional[datetime]:
         target = state.segment.location_id

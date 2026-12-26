@@ -626,6 +626,62 @@ class TripRuntimeTests(unittest.TestCase):
             [("c", t(12, 24))],
         )
 
+    def test_a_nearer_target_at_the_same_time_does_not_arrive_early(self):
+        # 同一个到达时刻、换成更近的地方：两趟是同一个 segment_key，旧的出门事件
+        # 不能让人绕过新路线该出门的时刻（12:24）。
+        def day(place):
+            return DailyRhythm(
+                character_id="mizuki",
+                segments=(
+                    _segment("04:00", ActivityKind.RESTING, "a"),
+                    _segment("12:30", ActivityKind.STUDYING, place),
+                ),
+            )
+
+        for switched_at in (18, 20, 25):
+            with self.subTest(switched_at=switched_at):
+                state, runtime = _runtime(t(12, 10), day("b"), place="a", graph=_fork())
+                runtime.advance(switched_at - 10)
+                state, runtime = _reopened(state, day("c"))
+                boundaries = []
+                while state.world_state.location_of("mizuki") != "c":
+                    due = runtime.rhythm.next_boundary_after(state.world_state, state.events)
+                    boundaries.append(due)
+                    runtime.advance(int((due - state.world_state.clock).total_seconds() // 60))
+                self.assertEqual(boundaries[-1], t(12, 30))
+                self.assertEqual(
+                    [e.occurred_at for e in _of(state, EventType.CHARACTER_LOCATION_CHANGED)],
+                    [t(12, 30)],
+                )
+
+    def test_an_unknown_origin_does_not_cancel_a_trip_hours_away(self):
+        # 查不出那时在哪儿，但不管在哪儿都还没到该去打工的时候：下午照常去。
+        rhythm = DailyRhythm(character_id="mizuki", segments=SCHOOL_DAY.segments[1:])
+        for payload in ({"from_location_id": "mizuki_home"}, {}):
+            with self.subTest(payload=payload):
+                state, runtime = _runtime(t(11, 58), rhythm, place="mizuki_home", align=False)
+                runtime.advance(3)  # 12:01：在上学路上，还没走第一跳
+                self.assertEqual(_of(state, EventType.CHARACTER_LOCATION_CHANGED), [])
+                commit_session_event(
+                    state,
+                    Event(
+                        event_id="someone-else",
+                        type=EventType.CHARACTER_LOCATION_CHANGED,
+                        occurred_at=state.world_state.clock,
+                        scope=EventScope.LOCATION,
+                        actor_id="mizuki",
+                        location_id="city_streets",
+                        payload=payload,
+                    ),
+                )
+                state, runtime = _reopened(state, rhythm)
+                runtime.advance(3 * 60)  # 15:01
+                world = state.world_state
+                self.assertEqual(world.location_of("mizuki"), "clothing_store_floor")
+                self.assertIs(
+                    world.activity_of("mizuki").kind, ActivityKind.WORKING_PART_TIME
+                )
+
     def test_a_first_move_without_an_origin_is_still_a_decision(self):
         # 旧历史里的移动可以不带出发地；没有更早的移动可查时，不能拿目的地当出发地。
         for payload in ({"from_location_id": "mizuki_home"}, {}):
