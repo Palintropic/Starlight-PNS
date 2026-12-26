@@ -1,0 +1,25 @@
+{
+  // CI 日志里的机器介绍。日志不认移动光标，所以这里不画 logo，由工作流把 logo.ansi 拼在左边。
+  "logo": { "type": "none" },
+  "display": {
+    "pipe": false,
+    "color": { "keys": "38;2;141;124;168" }
+  },
+  "modules": [
+    "break",
+    "break",
+    "break",
+    { "type": "custom", "format": "\u001b[38;2;181;154;169mamia\u001b[0m@nightcord-ci" },
+    { "type": "custom", "format": "-----------------" },
+    "os",
+    // Azure 报 Microsoft Corporation，AWS 报 Amazon EC2。
+    { "type": "command", "key": "Cloud", "text": "cat /sys/class/dmi/id/sys_vendor" },
+    "host",
+    "kernel",
+    "cpu",
+    "memory",
+    "uptime",
+    "break",
+    { "type": "custom", "format": "\u001b[38;2;125;85;102m███\u001b[38;2;102;106;143m███\u001b[38;2;133;117;96m███\u001b[38;2;146;117;138m███\u001b[0m" }
+  ]
+}
