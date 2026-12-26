@@ -56,6 +56,7 @@
 import hashlib
 import json
 import threading
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -448,6 +449,9 @@ class PersistentWorld:
         # 不是残留：期间状态报的是开写之前那一份。None = 没有在写。
         self._residue_before_save: Optional[Tuple[str, ...]] = None
         self._saves_begun = 0
+        # 没有保存在进行时是 set。停时钟线程的人靠它等写盘结束（见 stop_clock）。
+        self._save_idle = threading.Event()
+        self._save_idle.set()
         self._closed = False
         self._clean = False
         self._last_error: Optional[str] = None
@@ -596,12 +600,14 @@ class PersistentWorld:
             return self._checkpoint_locked(reason)
 
     def _checkpoint_locked(self, reason: str) -> Dict:
-        self._begin_save()
+        self._save_idle.clear()
         try:
+            self._begin_save()
             self._write_checkpoint(reason)
         finally:
             with self._book:
                 self._residue_before_save = None
+            self._save_idle.set()
         return self.status()
 
     def _begin_save(self) -> None:
@@ -800,6 +806,32 @@ class PersistentWorld:
                 self._durable_handle = None
 
     # ── 关闭 ────────────────────────────────────────────────────────────
+    def stop_clock(self, timeout: Optional[float] = None) -> bool:
+        """请时钟 worker 停下并等它退出。返回它是否真的退出了。
+
+        `timeout`（默认取时钟配置）是给慢模型调用的上限，**写盘的时间不算在内**：
+        存档大的时候写一版要几十秒，正好撞上时应该等它写完，而不是放弃，
+        否则一次本可以干净的关闭会变成崩溃恢复。写盘本身在这里不设上限：close
+        接下来要拿的世界锁，本来也得等这次写盘结束。
+
+        调用方不许持着世界锁：worker 自己的 checkpoint 要拿它。
+        """
+        worker = self._clock_worker
+        if worker is None:
+            return True
+        left = worker.config.stop_timeout_seconds if timeout is None else float(timeout)
+        while not worker.stop(0):
+            if not self._save_idle.is_set():
+                self._save_idle.wait()
+                continue
+            if left <= 0:
+                return False
+            # 分小段等，才能及时发现 worker 从模型调用走进了写盘。
+            started = time.monotonic()
+            worker.stop(min(left, 0.05))
+            left -= time.monotonic() - started
+        return True
+
     def close(self, reason: str = "closed", *, force: bool = False) -> Dict:
         """按固定顺序收尾：停准入 → 等事务落定 → 存 → 标记关闭 → 还所有权。
 
@@ -815,7 +847,7 @@ class PersistentWorld:
         #    force 则往下走：终局停机之后它晚到的提交会被运行时拒绝。
         worker = self._clock_worker
         if worker is not None and not self._closed:
-            if not worker.stop() and not force:
+            if not self.stop_clock() and not force:
                 raise LifecycleError(
                     f"世界 '{self._world_id}' 的时钟 worker 还没停下（多半在等一次"
                     "模型调用），暂不能关闭；稍后重试"

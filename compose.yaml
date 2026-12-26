@@ -54,10 +54,11 @@ services:
     tmpfs:
       - /tmp:size=64m,mode=1777
 
-    # 应用停机预算（uvicorn 30s + 驱动有界停止 + 每个世界最后一次 checkpoint）
-    # 必须放得下。放不下的后果很具体：容器在最后一次 checkpoint 完成之前被
+    # 应用停机预算（uvicorn 30s + 驱动有界停止 13s + 写完手上那一版 + 每个世界
+    # 最后一次 checkpoint）必须放得下。500 MB 的存档写一版约 36 秒，合计约 115 秒。
+    # 放不下的后果很具体：容器在最后一次 checkpoint 完成之前被
     # SIGKILL，一次本可以干净的关闭变成一次崩溃恢复。
-    stop_grace_period: 90s
+    stop_grace_period: 180s
 
     healthcheck:
       test: ["CMD", "python", "scripts/healthcheck.py"]

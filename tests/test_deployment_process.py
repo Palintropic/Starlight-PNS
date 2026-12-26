@@ -479,7 +479,7 @@ class ShutdownAndRecoveryTests(ProcessTestCase):
         started = time.monotonic()
         self.assert_stopped_cleanly(server)
         elapsed = time.monotonic() - started
-        # Compose 给的 stop_grace_period 是 90s。停机预算必须明显小于它，
+        # Compose 给的 stop_grace_period 是 180s。停机预算必须明显小于它，
         # 否则容器会在最后一次 checkpoint 完成之前被 SIGKILL。
         self.assertLess(elapsed, 60.0, f"停机花了 {elapsed:.1f}s，超出预算")
 
