@@ -50,12 +50,13 @@ HOLIDAY_ZH: Dict[str, str] = {
 }
 
 # 生日，按组合分开：一个人知道自己的，也知道同组的人的；别的组不默认知道。
-# 25 時、MMJ、VBS 与各自角色卡里写的一致（有测试对照）；Leo/need 的卡里还没写。
+# 25 時、MMJ、VBS、WxS 与各自角色卡里写的一致（有测试对照）；Leo/need 的卡里还没写。
 BIRTHDAYS: Dict[str, Dict[str, Tuple[int, int]]] = {
     "25ji": {"kanade": (2, 10), "mafuyu": (1, 27), "ena": (4, 30), "mizuki": (8, 27)},
     "mmj": {"minori": (4, 14), "haruka": (10, 5), "airi": (3, 19), "shizuku": (12, 6)},
     "vbs": {"kohane": (3, 2), "an": (7, 26), "akito": (11, 12), "toya": (5, 25)},
     "leoneed": {"ichika": (8, 11), "saki": (5, 9), "honami": (10, 27), "shiho": (1, 8)},
+    "wxs": {"tsukasa": (5, 17), "emu": (9, 9), "nene": (7, 20), "rui": (6, 24)},
 }
 
 WEEKDAY_ZH = "一二三四五六日"
