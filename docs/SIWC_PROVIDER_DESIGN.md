@@ -36,9 +36,9 @@ PNS 今天的两条线路（生成、判分）各自是 `{ 账户, 协议, Base 
 做：
 
 1. `scripts/siwc_connect.py`：本机 loopback OAuth，按开源 SIWC 文档注册 / 换 token，写入 `data/settings/siwc_profiles.json`。
-2. CFG-1 内建卡片 `siwc` + 内建账户 `siwc`；`active.generation`（及跟随时的判分）可指向它。
+2. CFG-1 内建卡片 `siwc` + 内建账户 `siwc`；`active.generation`和判分可一起指向它。
 3. 新调用路径：`POST https://api.openai.com/v1/responses`，`store: false`、`stream: true`。
-4. **生成和判分都走 SIWC**（判分跟随生成）。研究会话 `/ws/run` 完整能跑。
+4. **生成和判分都走 SIWC**（判分默认跟随生成，可另选模型，见 §4.3）。研究会话 `/ws/run` 完整能跑。
 5. 持久世界：允许创建 / 恢复，但 **CacheWarmer 关闭**；token 过期响亮失败，不回退 API Key。
 6. 面板：GET 能看见只读槽位（已连接 / 过期 / 邮箱掩码）；PUT `active` 能切到 `siwc`。连接动作本身在脚本里，不在 Dashboard 里走完整 OAuth。
 

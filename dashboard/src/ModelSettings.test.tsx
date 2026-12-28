@@ -14,7 +14,7 @@
 //   7. 余额按账户币种和估算状态显示；隔离时卡片点不动；.env 不完整常驻提示；
 //      删掉全部卡片要先确认。
 //   8. **ChatGPT 套餐（siwc）卡片只读**：没连上点了不发请求、只说怎么连；切过去时
-//      判分强制跟随；在套餐线路上不能改成独立判分，判分下拉里也没有它。
+//      判分先跟随，之后可以另选模型；别的线路上判分下拉里没有它。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import ModelSettings from './ModelSettings';
@@ -429,11 +429,14 @@ describe('ChatGPT 套餐卡片', () => {
     );
     render(<ModelSettings />);
     await flush();
-    fireEvent.click(screen.getByRole('radio', { name: '用指定的卡片' }));
-    const onSiwc = Array.from((screen.getByLabelText('判分卡片') as HTMLSelectElement).options).map((o) => o.value);
-    expect(onSiwc).toEqual(['siwc']);
-    fireEvent.click(screen.getByRole('button', { name: /换个模型名/ }));
-    fireEvent.change(screen.getByLabelText('判分模型（留空用卡片自己的）'), { target: { value: 'model-J' } });
+    fireEvent.click(screen.getByRole('radio', { name: '另选模型' }));
+    expect(screen.queryByLabelText('判分卡片')).toBeNull();
+    // 没填、或只有空格，都等于跟着生成：没有可应用的改动。
+    const input = screen.getByLabelText('判分模型（留空就是跟着生成）');
+    expect(screen.queryByRole('button', { name: '应用判分设置' })).toBeNull();
+    fireEvent.change(input, { target: { value: '   ' } });
+    expect(screen.queryByRole('button', { name: '应用判分设置' })).toBeNull();
+    fireEvent.change(input, { target: { value: ' model-J ' } });
     fireEvent.click(screen.getByRole('button', { name: '应用判分设置' }));
     expect(sw).toHaveBeenCalledWith({ generation: 'siwc', judge: { card: 'siwc', model: 'model-J' } });
     await flush();
@@ -446,6 +449,33 @@ describe('ChatGPT 套餐卡片', () => {
     const options = Array.from((screen.getByLabelText('判分卡片') as HTMLSelectElement).options).map((o) => o.value);
     expect(options).not.toContain('siwc');
     expect(options).toContain('env');
+  });
+
+  it('打开面板就看得到另选的判分模型；改回跟随时预览应用后的模型，也能还原', async () => {
+    const siwcLine = line({ card: 'siwc', account: 'siwc', api_format: 'openai_siwc', model: 'model-A' });
+    const judge = { card: 'siwc', model: 'model-J' };
+    stub(view({
+      siwc_card: siwcCard({ model: 'model-A' }), generation: siwcLine, judge: { ...siwcLine, model: 'model-J' },
+      evaluator_model: 'model-J', active: { generation: 'siwc', judge },
+    }));
+    const sw = vi.spyOn(api, 'switchActiveCards').mockRejectedValue(new Error('没写成'));
+    render(<ModelSettings />);
+    await flush();
+    const modelInput = () => screen.getByLabelText('判分模型（留空就是跟着生成）') as HTMLInputElement;
+    expect(modelInput().value).toBe('model-J');
+    expect(screen.getByText(/现在是「ChatGPT 套餐（Sign in）」· model-J$/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('radio', { name: '跟着生成' }));
+    expect(screen.getByText(/应用后是「ChatGPT 套餐（Sign in）」· model-A$/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '还原' }));
+    expect(modelInput().value).toBe('model-J');
+
+    fireEvent.click(screen.getByRole('radio', { name: '跟着生成' }));
+    fireEvent.click(screen.getByRole('button', { name: '应用判分设置' }));
+    expect(sw).toHaveBeenCalledWith({ generation: 'siwc', judge: { follow: 'generation' } });
+    await flush();
+    // 失败后回到服务端的权威状态。
+    expect(modelInput().value).toBe('model-J');
   });
 
   it('重新应用套餐时带上判分另选的模型；离开套餐时判分改回跟随', async () => {

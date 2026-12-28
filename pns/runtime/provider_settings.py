@@ -727,6 +727,8 @@ def _parse_active(raw: Any, cards: Mapping[str, Card]) -> Active:
     model = judge.get("model")
     if model is not None and (not isinstance(model, str) or not model.strip()):
         raise ProviderSettingsError("判分的覆盖模型名不能为空")
+    if model is not None:
+        model = model.strip()
     return Active(generation=generation, judge=JudgeChoice(follow=False, card=card, model=model))
 
 

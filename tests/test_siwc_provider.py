@@ -278,6 +278,8 @@ class SiwcProviderSettingsAndMeterTests(unittest.TestCase):
         self.assertEqual((generation.model, judge.model), ("gpt-6.3-astra", "gpt-5.6-luna"))
         self.assertEqual((judge.card, judge.api_format), (SIWC_CARD, API_FORMAT_SIWC))
         self.assertIs(judge.token, generation.token)
+        # Pasted whitespace never reaches the provider as part of the model name.
+        self.assertEqual(lines({"card": SIWC_CARD, "model": " gpt-5.6-luna "})[1].model, "gpt-5.6-luna")
         # Without an override the judge uses the login's model, as when it follows.
         self.assertEqual(lines({"card": SIWC_CARD})[1].model, "gpt-6.3-astra")
 
