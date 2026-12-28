@@ -271,14 +271,15 @@ export default function ModelSettings() {
         return;
       }
       if (settings.active.generation === 'siwc') {
-        // 重新应用：重载一次让线路读到登录里的新模型。后端对 PUT /active 一律做发布校验。
+        // 重新应用：重载一次让线路读到登录里的新模型，判分另选的模型原样带上。
+        // 后端对 PUT /active 一律做发布校验。
         void run(
-          () => switchActiveCards({ generation: 'siwc', judge: { follow: 'generation' } }),
+          () => switchActiveCards({ generation: 'siwc', judge: settings.active.judge }),
           (next) => `已重新应用「ChatGPT 套餐」，现在用 ${next.settings.generation.model}`,
         );
         return;
       }
-      // 套餐线路在 v1 只允许判分跟随生成。原来设了独立判分的，先说清楚它不会保留。
+      // 套餐线路的判分不能用别的卡片。原来设了独立判分的，先说清楚它不会保留。
       const previous = settings.active.judge;
       if (!('follow' in previous)) {
         const what = `「${nameOf(previous.card)}」${previous.model ? `（模型 ${previous.model}）` : ''}`;
@@ -296,10 +297,13 @@ export default function ModelSettings() {
       );
       return;
     }
-    // 只换生成卡片；独立判分的设置原样带上（审查 F10）。
+    // 只换生成卡片；独立判分的设置原样带上（审查 F10）。套餐不能单独拿来判分，
+    // 离开套餐时它的判分设置带不走，改回跟着生成。
+    const judge = settings.active.judge;
+    const leavesSiwcJudge = 'card' in judge && judge.card === 'siwc';
     void run(
-      () => switchActiveCards({ generation: id, judge: settings.active.judge }),
-      `已切换到「${nameOf(id)}」`,
+      () => switchActiveCards({ generation: id, judge: leavesSiwcJudge ? { follow: 'generation' } : judge }),
+      `已切换到「${nameOf(id)}」${leavesSiwcJudge ? '，判分改成跟着生成' : ''}`,
     );
   };
 
@@ -458,9 +462,9 @@ export default function ModelSettings() {
   const allCards: AnyCard[] = settings
     ? [...settings.cards, settings.env_card, ...(settings.siwc_card ? [settings.siwc_card] : [])]
     : [];
-  // 判分能指定的卡片：套餐线路在 v1 不能单独拿来判分。
-  const judgeCards = allCards.filter((card) => card.id !== 'siwc');
+  // 判分能指定的卡片：套餐和别的卡片不混用，生成用套餐时判分只能是套餐（可另选模型）。
   const generationIsSiwc = settings?.active.generation === 'siwc';
+  const judgeCards = allCards.filter((card) => (card.id === 'siwc') === generationIsSiwc);
   const judgeChanged = settings !== null && judgeDraft !== null && !sameJudge(judgeDraft, settings.active.judge);
 
   return (
@@ -704,7 +708,6 @@ export default function ModelSettings() {
                     role="radio"
                     aria-checked={'card' in judgeDraft}
                     className={`toggle${'card' in judgeDraft ? ' on' : ''}`}
-                    disabled={generationIsSiwc}
                     onClick={() => setJudgeDraft('card' in judgeDraft ? judgeDraft : { card: settings.active.generation })}
                   >
                     用指定的卡片
@@ -722,7 +725,6 @@ export default function ModelSettings() {
                   ) : (
                     <span className="mcards-meta">
                       现在是「{nameOf(settings.active.generation)}」· {settings.evaluator_model}
-                      {generationIsSiwc ? '（ChatGPT 套餐线路下判分只能跟着生成）' : ''}
                     </span>
                   )}
                 </div>

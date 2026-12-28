@@ -422,12 +422,21 @@ describe('ChatGPT 套餐卡片', () => {
     expect(sw).toHaveBeenCalledWith({ generation: 'siwc', judge: { follow: 'generation' } });
   });
 
-  it('在套餐线路上不能改成独立判分；别的线路上判分下拉里也没有套餐', async () => {
+  it('套餐线路上判分只能选套餐、可以另选模型；别的线路上判分下拉里没有套餐', async () => {
     stub(view({ siwc_card: siwcCard(), active: { generation: 'siwc', judge: { follow: 'generation' } } }));
+    const sw = vi.spyOn(api, 'switchActiveCards').mockResolvedValue(
+      view({ siwc_card: siwcCard(), active: { generation: 'siwc', judge: { card: 'siwc', model: 'model-J' } } }),
+    );
     render(<ModelSettings />);
     await flush();
-    expect((screen.getByRole('radio', { name: '用指定的卡片' }) as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByText(/判分只能跟着生成/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('radio', { name: '用指定的卡片' }));
+    const onSiwc = Array.from((screen.getByLabelText('判分卡片') as HTMLSelectElement).options).map((o) => o.value);
+    expect(onSiwc).toEqual(['siwc']);
+    fireEvent.click(screen.getByRole('button', { name: /换个模型名/ }));
+    fireEvent.change(screen.getByLabelText('判分模型（留空用卡片自己的）'), { target: { value: 'model-J' } });
+    fireEvent.click(screen.getByRole('button', { name: '应用判分设置' }));
+    expect(sw).toHaveBeenCalledWith({ generation: 'siwc', judge: { card: 'siwc', model: 'model-J' } });
+    await flush();
     cleanup();
 
     stub(view({ siwc_card: siwcCard() }));
@@ -437,6 +446,25 @@ describe('ChatGPT 套餐卡片', () => {
     const options = Array.from((screen.getByLabelText('判分卡片') as HTMLSelectElement).options).map((o) => o.value);
     expect(options).not.toContain('siwc');
     expect(options).toContain('env');
+  });
+
+  it('重新应用套餐时带上判分另选的模型；离开套餐时判分改回跟随', async () => {
+    const siwcLine = line({ card: 'siwc', account: 'siwc', api_format: 'openai_siwc', model: 'model-A' });
+    const judge = { card: 'siwc', model: 'model-J' };
+    const current = view({
+      siwc_card: siwcCard({ model: 'model-B' }), generation: siwcLine, judge: { ...siwcLine, model: 'model-J' },
+      active: { generation: 'siwc', judge },
+    });
+    stub(current);
+    const sw = vi.spyOn(api, 'switchActiveCards').mockResolvedValue(current);
+    render(<ModelSettings />);
+    await flush();
+    fireEvent.click(cardEl('ChatGPT 套餐'));
+    expect(sw).toHaveBeenLastCalledWith({ generation: 'siwc', judge });
+    await flush();
+    fireEvent.click(cardEl('.env'));
+    expect(sw).toHaveBeenLastCalledWith({ generation: 'env', judge: { follow: 'generation' } });
+    await flush();
   });
 
   it('套餐生效时卡片显示生效的模型；登录里换了模型就提示待重新应用（审查 F5）', async () => {

@@ -1266,6 +1266,27 @@ class SiwcCardStatusTest(ProviderApiTestBase):
         self.activate(SIWC_CARD)
         self.assertEqual(self.client.get(URL).json()["settings"]["generation"]["model"], "model-B")
 
+    def test_siwc_judge_model_is_applied_and_survives_spare_card_saves(self):
+        from pns.runtime.provider_settings import SIWC_CARD
+
+        self._connect_siwc()
+        self._rewrite_profile(model="model-A")
+        self.activate(SIWC_CARD)
+        judge = {"card": SIWC_CARD, "model": "model-J"}
+        self.activate(SIWC_CARD, judge)
+        settings = self.client.get(URL).json()["settings"]
+        self.assertEqual(settings["generation"]["model"], "model-A")
+        self.assertEqual(settings["judge"]["model"], "model-J")
+        self.assertEqual(settings["active"]["judge"], judge)
+
+        self.assertEqual(self.client.post("/api/persistent-worlds", json=LEGACY).status_code, 201)
+        live = self.boundary.active().models
+        self.add(_card(name="备用"))
+        # A broken login expands to the default model; that alone is not a judge switch.
+        (self.dir / "siwc_profiles.json").write_text("{not json", encoding="utf-8")
+        self.add(_card(name="救援"))
+        self.assertIs(self.boundary.active().models.judge, live.judge)
+
     def test_broken_profile_file_does_not_break_the_view(self):
         (self.dir / "siwc_profiles.json").write_text("{not json", encoding="utf-8")
         _, card = self._siwc_card()

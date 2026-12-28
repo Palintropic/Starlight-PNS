@@ -174,7 +174,9 @@ Line.token        仍是 Secret。SIWC 用 SiwcSecret：
 
 展开（`expand()`）在 `card_id == SIWC_CARD` 时走 `_siwc_line()`，**不读 `.env` 的 API Key**。没选 `siwc` 时，缺 profile 不否决合法的 API Key 卡片（与「没选 env 时坏掉的 env 不否决合法卡片」同一条）。
 
-判分模型：v1 强制跟随 —— `active.judge` 必须是 `{ "follow": "generation" }`，不允许「生成 siwc、判分指定另一张卡片」。保存时若 generation 是 `siwc` 且 judge 不跟随，拒绝，固定文案：「ChatGPT 套餐线路在 v1 必须让判分跟随生成」。以后要双轨再放开。
+判分模型：默认跟随。generation 是 `siwc` 时，`active.judge` 可以是 `{ "follow": "generation" }`，或 `{ "card": "siwc", "model": "<模型名>" }`（同一个登录、同一条通道，只换模型；省略 `model` 等于用登录里的模型）。不允许「生成 siwc、判分用另一张卡片」，也不允许「判分 siwc、生成用别的卡片」，两种都在保存时拒绝。
+
+回滚注意：旧版本不认 `{ "card": "siwc" }` 的判分，会把整份设置当成损坏。换回旧镜像之前，先把判分改回跟随生成。
 
 `parse_active`：`generation` / `judge.card` 除 `env` 和 `cards` 里的 id 外，允许 `siwc`。
 

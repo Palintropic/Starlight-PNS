@@ -262,6 +262,25 @@ class SiwcProviderSettingsAndMeterTests(unittest.TestCase):
                 create=True,
             )
 
+    def test_siwc_judge_may_name_its_own_model_on_the_same_login(self) -> None:
+        catalog = builtin_catalog()
+        _save_connected_profile(self.settings_dir, model="gpt-6.3-astra")
+
+        def lines(judge):
+            doc = set_active(EMPTY_DOCUMENT, {"generation": SIWC_CARD, "judge": judge})
+            settings = settings_from_document(
+                doc, catalog, {}, ooc_threshold=5.0, settings_dir=self.settings_dir
+            )
+            validate_settings(settings, catalog)
+            return settings.generation, settings.judge
+
+        generation, judge = lines({"card": SIWC_CARD, "model": "gpt-5.6-luna"})
+        self.assertEqual((generation.model, judge.model), ("gpt-6.3-astra", "gpt-5.6-luna"))
+        self.assertEqual((judge.card, judge.api_format), (SIWC_CARD, API_FORMAT_SIWC))
+        self.assertIs(judge.token, generation.token)
+        # Without an override the judge uses the login's model, as when it follows.
+        self.assertEqual(lines({"card": SIWC_CARD})[1].model, "gpt-6.3-astra")
+
     def test_active_siwc_requires_following_judge_and_connected_profile_to_publish(self) -> None:
         catalog = builtin_catalog()
         # Non-following judge with generation=siwc must be rejected.
@@ -270,6 +289,10 @@ class SiwcProviderSettingsAndMeterTests(unittest.TestCase):
         # Judge-only siwc must be rejected.
         with self.assertRaises(ProviderSettingsError):
             set_active(EMPTY_DOCUMENT, {"generation": "env", "judge": {"card": SIWC_CARD}})
+
+        # An empty override is malformed, not "use the default".
+        with self.assertRaises(ProviderSettingsError):
+            set_active(EMPTY_DOCUMENT, {"generation": SIWC_CARD, "judge": {"card": SIWC_CARD, "model": " "}})
 
         doc = set_active(EMPTY_DOCUMENT, {"generation": SIWC_CARD, "judge": {"follow": "generation"}})
         # Disconnected: normal load succeeds (so server can start), publish fails!

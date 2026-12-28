@@ -204,6 +204,9 @@ def _lines_differ_from_live(new_models: ModelSettings, live_models: ModelSetting
         if (
             new_models.generation.card != live_models.generation.card
             or new_models.judge.card != live_models.judge.card
+            # Compare the stored choice, not the expanded model: a broken login expands
+            # to the default model, which must not look like a switch (see _siwc_drifted).
+            or new_models.active.judge != live_models.active.judge
         ):
             return True
         return _siwc_drifted(live_models, new_models)
