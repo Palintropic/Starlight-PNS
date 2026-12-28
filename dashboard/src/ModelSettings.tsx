@@ -19,7 +19,8 @@
 //   * **.env 凭据不完整时常驻提示不能直接回滚**（§9）：旧镜像只认 .env。
 //   * **ChatGPT 套餐（siwc）是内建只读卡片。** 连接在服务器上用 scripts/siwc_connect.py
 //     完成（OAuth 回调只认 127.0.0.1，浏览器里点不出来）；面板只显示状态、负责切换。
-//     切到它时判分强制跟随生成（v1 后端规则），没连上时不发请求、直接说怎么连。
+//     切到它时判分先跟着生成，之后可以在同一个登录上另选判分模型，但不能用别的卡片
+//     判分（后端规则）；没连上时不发请求、直接说怎么连。
 //     原来设了独立判分时，切入前先确认：独立判分不保留，切回后要重新设（浏览器
 //     暂存证明不了"这就是切入前的判分"，多标签页、API 切换、账户退役都会让它说错）。
 //     套餐生效时卡片上显示的是生效线路的模型；登录里的模型被 siwc_connect.py 改过、
@@ -136,8 +137,16 @@ const SIWC_CONNECT_HINT =
 
 type AnyCard = ModelCard | EnvCard | SiwcCard;
 
+/** 发出去之前的样子：模型名去掉首尾空格，空的省略；套餐没另选模型就等于跟着生成。 */
+const cleanJudge = (judge: ActiveCards['judge']): ActiveCards['judge'] => {
+  if ('follow' in judge) return judge;
+  const model = judge.model?.trim();
+  if (model) return { card: judge.card, model };
+  return judge.card === 'siwc' ? { follow: 'generation' } : { card: judge.card };
+};
+
 const sameJudge = (a: ActiveCards['judge'], b: ActiveCards['judge']) =>
-  JSON.stringify(a) === JSON.stringify(b);
+  JSON.stringify(cleanJudge(a)) === JSON.stringify(cleanJudge(b));
 
 /** 卡片上的余额：按账户币种和估算状态说，不拼字符串猜。 */
 function balanceText(balance: AccountBalance | undefined): { text: string; low: boolean } | null {
@@ -181,7 +190,10 @@ export default function ModelSettings() {
 
   const adopt = useCallback((next: ProviderSettingsView) => {
     setView(next);
-    setJudgeDraft(next.settings.active.judge);
+    const { judge } = next.settings.active;
+    setJudgeDraft(judge);
+    // 覆盖了模型名就展开，不让它藏着。
+    if ('card' in judge && judge.model) setJudgeAdvanced(true);
   }, []);
 
   const load = useCallback(() => {
@@ -271,14 +283,15 @@ export default function ModelSettings() {
         return;
       }
       if (settings.active.generation === 'siwc') {
-        // 重新应用：重载一次让线路读到登录里的新模型。后端对 PUT /active 一律做发布校验。
+        // 重新应用：重载一次让线路读到登录里的新模型，判分另选的模型原样带上。
+        // 后端对 PUT /active 一律做发布校验。
         void run(
-          () => switchActiveCards({ generation: 'siwc', judge: { follow: 'generation' } }),
+          () => switchActiveCards({ generation: 'siwc', judge: settings.active.judge }),
           (next) => `已重新应用「ChatGPT 套餐」，现在用 ${next.settings.generation.model}`,
         );
         return;
       }
-      // 套餐线路在 v1 只允许判分跟随生成。原来设了独立判分的，先说清楚它不会保留。
+      // 套餐线路的判分不能用别的卡片。原来设了独立判分的，先说清楚它不会保留。
       const previous = settings.active.judge;
       if (!('follow' in previous)) {
         const what = `「${nameOf(previous.card)}」${previous.model ? `（模型 ${previous.model}）` : ''}`;
@@ -296,17 +309,20 @@ export default function ModelSettings() {
       );
       return;
     }
-    // 只换生成卡片；独立判分的设置原样带上（审查 F10）。
+    // 只换生成卡片；独立判分的设置原样带上（审查 F10）。套餐不能单独拿来判分，
+    // 离开套餐时它的判分设置带不走，改回跟着生成。
+    const judge = settings.active.judge;
+    const leavesSiwcJudge = 'card' in judge && judge.card === 'siwc';
     void run(
-      () => switchActiveCards({ generation: id, judge: settings.active.judge }),
-      `已切换到「${nameOf(id)}」`,
+      () => switchActiveCards({ generation: id, judge: leavesSiwcJudge ? { follow: 'generation' } : judge }),
+      `已切换到「${nameOf(id)}」${leavesSiwcJudge ? '，判分改成跟着生成' : ''}`,
     );
   };
 
   const applyJudge = () => {
     if (!settings || judgeDraft === null) return;
     void run(
-      () => switchActiveCards({ generation: settings.active.generation, judge: judgeDraft }),
+      () => switchActiveCards({ generation: settings.active.generation, judge: cleanJudge(judgeDraft) }),
       '判分设置已生效',
     );
   };
@@ -458,9 +474,17 @@ export default function ModelSettings() {
   const allCards: AnyCard[] = settings
     ? [...settings.cards, settings.env_card, ...(settings.siwc_card ? [settings.siwc_card] : [])]
     : [];
-  // 判分能指定的卡片：套餐线路在 v1 不能单独拿来判分。
-  const judgeCards = allCards.filter((card) => card.id !== 'siwc');
+  // 判分能指定的卡片：套餐和别的卡片不混用，生成用套餐时判分只能是套餐（可另选模型）。
   const generationIsSiwc = settings?.active.generation === 'siwc';
+  const judgeCards = allCards.filter((card) => (card.id === 'siwc') === generationIsSiwc);
+  // 草稿改成跟随、还没应用时，说的是应用之后会用的模型，不是现在生效的那个。
+  const followModel = !settings
+    ? undefined
+    : settings.active.generation === 'env'
+      ? settings.env_card.judge_model ?? settings.env_card.model
+      : generationIsSiwc && settings.siwc_card?.connected
+        ? settings.siwc_card.model
+        : settings.generation.model;
   const judgeChanged = settings !== null && judgeDraft !== null && !sameJudge(judgeDraft, settings.active.judge);
 
   return (
@@ -520,7 +544,7 @@ export default function ModelSettings() {
                     <code>ssh -L 1455:127.0.0.1:1455</code> 连上去，再加 <code>login --no-browser</code>，把打印的链接贴到本机浏览器。
                   </li>
                   <li>Docker 部署时凭据要写进数据卷里的 <code>settings/</code>；连完在宿主机上对整个目录执行 <code>chown -R 10001:10001</code>（含隐藏的 <code>.siwc_profiles.lock</code>），容器才能读凭据、日后自动刷新。</li>
-                  <li>回到这里点「刷新」，再点「ChatGPT 套餐」卡片。判分会跟着一起走套餐。</li>
+                  <li>回到这里点「刷新」，再点「ChatGPT 套餐」卡片。判分会跟着一起走套餐，要换判分模型就在下面「判分用」里另选。</li>
                   <li>用完点回别的卡片；断开连接用 <code>python scripts/siwc_connect.py logout</code>。</li>
                 </ol>
               </details>
@@ -704,37 +728,39 @@ export default function ModelSettings() {
                     role="radio"
                     aria-checked={'card' in judgeDraft}
                     className={`toggle${'card' in judgeDraft ? ' on' : ''}`}
-                    disabled={generationIsSiwc}
                     onClick={() => setJudgeDraft('card' in judgeDraft ? judgeDraft : { card: settings.active.generation })}
                   >
-                    用指定的卡片
+                    {generationIsSiwc ? '另选模型' : '用指定的卡片'}
                   </button>
-                  {'card' in judgeDraft ? (
+                  {'card' in judgeDraft && !generationIsSiwc ? (
                     <select
                       aria-label="判分卡片"
                       value={judgeDraft.card}
-                      onChange={(e) => setJudgeDraft({ ...judgeDraft, card: e.target.value })}
+                      onChange={(e) => setJudgeDraft({ card: e.target.value })}
                     >
                       {judgeCards.map((card) => (
                         <option key={card.id} value={card.id}>{card.name}（{card.model ?? '—'}）</option>
                       ))}
                     </select>
-                  ) : (
-                    <span className="mcards-meta">
-                      现在是「{nameOf(settings.active.generation)}」· {settings.evaluator_model}
-                      {generationIsSiwc ? '（ChatGPT 套餐线路下判分只能跟着生成）' : ''}
-                    </span>
-                  )}
+                  ) : null}
+                  <span className="mcards-meta">
+                    现在是「{nameOf(settings.judge.card)}」· {settings.evaluator_model}
+                    {judgeChanged && 'follow' in judgeDraft
+                      ? `，应用后是「${nameOf(settings.active.generation)}」· ${followModel ?? '—'}`
+                      : ''}
+                  </span>
                 </div>
                 {'card' in judgeDraft ? (
                   <>
-                    <button type="button" className="command mcards-disclose" onClick={() => setJudgeAdvanced(!judgeAdvanced)}>
-                      {judgeAdvanced ? '▾' : '▸'} 换个模型名
-                    </button>
-                    {judgeAdvanced ? (
+                    {generationIsSiwc ? null : (
+                      <button type="button" className="command mcards-disclose" onClick={() => setJudgeAdvanced(!judgeAdvanced)}>
+                        {judgeAdvanced ? '▾' : '▸'} 换个模型名
+                      </button>
+                    )}
+                    {generationIsSiwc || judgeAdvanced ? (
                       <div className="mcards-fields">
                         <label>
-                          <span>判分模型（留空用卡片自己的）</span>
+                          <span>{generationIsSiwc ? '判分模型（留空就是跟着生成）' : '判分模型（留空用卡片自己的）'}</span>
                           <input
                             value={judgeDraft.model ?? ''}
                             spellCheck={false}

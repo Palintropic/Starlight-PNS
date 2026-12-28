@@ -714,18 +714,21 @@ def _parse_active(raw: Any, cards: Mapping[str, Card]) -> Active:
         if set(judge) != {"follow"} or judge["follow"] != LINE_GENERATION:
             raise ProviderSettingsError("判分跟随时只能写 { follow: generation }，不能再带卡片或模型")
         return Active(generation=generation, judge=JudgeChoice(follow=True))
-    if generation == SIWC_CARD:
-        raise ProviderSettingsError("ChatGPT 套餐线路在 v1 必须让判分跟随生成")
     if not set(judge) <= {"card", "model"} or "card" not in judge:
         raise ProviderSettingsError("判分要么跟随生成，要么指定一张卡片")
     card = judge["card"]
-    if card == SIWC_CARD:
-        raise ProviderSettingsError("ChatGPT 套餐线路在 v1 不支持仅用于判分")
-    if not isinstance(card, str) or (card != ENV_CARD and card not in cards):
+    # 套餐线路不和 API Key 线路混用：两条要么都走套餐（判分可以另选模型），要么都不走。
+    if generation == SIWC_CARD and card != SIWC_CARD:
+        raise ProviderSettingsError("ChatGPT 套餐线路的判分只能跟随生成，或者同样用套餐、另选模型")
+    if card == SIWC_CARD and generation != SIWC_CARD:
+        raise ProviderSettingsError("ChatGPT 套餐线路不支持仅用于判分")
+    if not isinstance(card, str) or (card not in (ENV_CARD, SIWC_CARD) and card not in cards):
         raise ProviderSettingsError("判分用的卡片不存在")
     model = judge.get("model")
     if model is not None and (not isinstance(model, str) or not model.strip()):
         raise ProviderSettingsError("判分的覆盖模型名不能为空")
+    if model is not None:
+        model = model.strip()
     return Active(generation=generation, judge=JudgeChoice(follow=False, card=card, model=model))
 
 
@@ -950,6 +953,7 @@ def expand(
       * 判分跟随、生成用 env      → EVALUATOR_MODEL or MODEL（特例：与文件不存在
         时一致，env 卡片本来就分开配生成和判分模型）；
       * 判分跟随、生成用 siwc     → siwc_profiles.json 里的模型；
+      * 判分指定 siwc、不覆盖     → 同上；
       * 判分指定 env、不覆盖      → EVALUATOR_MODEL or MODEL；
       * 判分指定卡片、不覆盖      → 那张卡片的模型；
       * 指定了覆盖                → 覆盖的模型。
@@ -969,11 +973,14 @@ def expand(
         return _card_line(name, card, catalog, model or card.model)
 
     generation = line_of(LINE_GENERATION, active.generation, None)
-    if active.judge.follow and active.generation == SIWC_CARD:
+    if active.generation == SIWC_CARD:
         # siwc_profiles.json is written outside this process (siwc_connect.py login
-        # --model ...). Reading it a second time could pick up a different model than the
-        # generation line; a following judge line must be the same line, renamed.
-        judge = replace(generation, name=LINE_JUDGE)
+        # --model ...). Reading it a second time could pick up a different login than the
+        # generation line; the judge line is always the same line, renamed, and only an
+        # explicit override may change its model.
+        judge = replace(
+            generation, name=LINE_JUDGE, model=active.judge.model or generation.model,
+        )
     elif active.judge.follow:
         judge = line_of(LINE_JUDGE, active.generation, None)
     else:
