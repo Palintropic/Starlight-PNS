@@ -406,7 +406,8 @@ def load_quota(path: Union[str, Path]) -> Optional[QuotaReading]:
         text = raw_bytes.decode("utf-8")
         data = json.loads(text, parse_constant=_reject_json_constant)
         return reading_from_dict(data)
-    except (UnicodeDecodeError, ValueError, TypeError, KeyError, OverflowError):
+    except (UnicodeDecodeError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        # 64 KB 足够塞下几万层嵌套，较旧的 Python 解析时会抛 RecursionError。
         return None
 
 

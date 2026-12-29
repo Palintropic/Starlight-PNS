@@ -473,6 +473,15 @@ class TestCodexQuota(unittest.TestCase):
             self.assertEqual(over_path.stat().st_size, MAX_QUOTA_FILE_BYTES + 1)
             self.assertIsNone(load_quota(over_path))
 
+    def test_load_quota_returns_none_when_json_nests_too_deep(self) -> None:
+        # 新版 Python 对深嵌套抛 ValueError，旧版抛 RecursionError；直接模拟后者。
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex_quota.json"
+            path.write_text("[" * 60000, encoding="utf-8")
+            self.assertIsNone(load_quota(path))
+            with mock.patch("pns.runtime.codex_quota.json.loads", side_effect=RecursionError):
+                self.assertIsNone(load_quota(path))
+
     def test_quota_state_rules(self) -> None:
         base_five_hour = QuotaWindow(
             used_percent=0.0,
