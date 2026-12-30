@@ -1,0 +1,19 @@
+# 默认全排除，再显式放行读额度容器真正需要的五个文件。
+# 构建上下文是仓库根；BuildKit 会优先读取与 Dockerfile 同名的 .dockerignore。
+*
+
+!pns/runtime/__init__.py
+!pns/runtime/codex_quota.py
+!scripts/codex_quota_probe.py
+!scripts/codex_quota_loop.py
+!deploy/codex-quota/config.toml
+
+# 下面这些本来就被上面的 `*` 挡住了，明写一遍以便审计一眼确认它们绝不进上下文。
+.env
+.env.*
+.git
+data
+history
+tests
+**/__pycache__
+**/*.py[cod]
