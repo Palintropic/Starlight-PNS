@@ -389,8 +389,10 @@ class _Generator(LineGenerator):
         return {"text": self._speak(context.character_id)}
 
 
-class WorldTests(WorkerTestCase):
+class PlanWorldCase(WorkerTestCase):
     """真的世界、真的时钟 worker、真的计量器；只有套餐那头是替身。"""
+
+    renewal = None
 
     def setUp(self):
         super().setUp()
@@ -428,12 +430,13 @@ class WorldTests(WorkerTestCase):
                 _Generator(lambda cid: call(self.plan, PATH_GENERATION, cid)),
                 recall=MemoryRecall(state)),
             usage_breaker=self.breaker,
+            allowance_renewal=self.renewal,
         )
 
-    def open_siwc(self):
+    def open_siwc(self, allowance=50):
         world = self.service.create("nightcord", _cold_state(), adapters=self.adapters(),
                                     clock=FAST, wall_clock=self.wall)
-        world.clock_worker.start_cognition(50)
+        world.clock_worker.start_cognition(allowance)
         return world
 
     def wake(self, world, name, minutes, character_id="mizuki"):
@@ -448,6 +451,8 @@ class WorldTests(WorkerTestCase):
     def spoken(self, world):
         return len(world.state.events.by_type(EventType.MESSAGE_SENT))
 
+
+class WorldTests(PlanWorldCase):
     def test_a_limit_sends_one_request_then_none_and_nothing_is_said_late(self):
         world = self.open_siwc()
         self.plan.fail = LIMIT

@@ -47,6 +47,7 @@ from pns.models.agency import AgencyBudget, AgencyOutcome
 from pns.models.authored import GenerationAudit
 from pns.models.clock_anchor import ClockAnchor, utc_now
 from pns.models.cognition import (
+    RENEWAL_BLOCKED_BY,
     RENEWAL_POLICIES,
     CognitionCause,
     CognitionTimeline,
@@ -88,6 +89,7 @@ from pns.runtime.formal_world import (
 from pns.runtime.agency.context import upcoming_routine
 from pns.runtime.rhythm import RhythmDirector
 from pns.runtime.scheduler import PersistentScheduler
+from pns.runtime.usage_pace import daytime_share, is_night
 from pns.world.occasions import describe_today
 
 # 已经是这些原因时 Stop 什么都不写：授权本来就没开，或已经关了。
@@ -95,6 +97,7 @@ from pns.world.occasions import describe_today
 # 的闸门关了（COG-2）。各记各的，最后一个解除才清。
 FAULT_CLOCK = "clock"
 FAULT_USAGE = "usage"
+FAULT_PACE = "pace"
 
 _STOP_IS_NOOP = frozenset({CognitionCause.NOT_STARTED, CognitionCause.OPERATOR_PAUSED})
 
@@ -181,6 +184,7 @@ class AutonomousRuntime:
         # 套餐线路的闸门（pns/runtime/usage_breaker.py）。不给就没有这回事。
         self._usage_breaker = usage_breaker
         self._fault_sources: Set[str] = set()
+        self._pace: Optional[Dict] = None
 
         # 已经绑在这个会话上的服务原样复用；没有的才建。协调器不是它们的
         # 拥有者，只是它们的编排者 —— 所以它绝不会造出第二份权威。
@@ -540,6 +544,7 @@ class AutonomousRuntime:
                     closure = self._agency.closure_plan(due)
                     if closure is not None:
                         return self._record(self._commit_admitted(due, closure, attempt))
+                self._sync_pace(may_clear=False)
                 closed = self._close_if_unavailable(due, attempt)
                 if closed is not None:
                     return closed
@@ -679,11 +684,64 @@ class AutonomousRuntime:
         if breaker is None or self._state.cognition is None:
             return
         with self._gate:
-            # 操作员没开、已经停、额度用完，或者时钟自己在故障：没有到期会真的去
-            # 说话，进入试探只会白白把 fault 清掉。
+            # 今天的安排先对齐，下面要用。它看的读数是上一轮的，晚几秒没有关系。
+            self._sync_pace(wall)
+            # 操作员没开、已经停、额度用完、今天的份用完，或者时钟自己在故障：没有
+            # 到期会真的去说话，进入试探只会白白把 fault 清掉。
             others = self._state.cognition.current.causes - {CognitionCause.FAULT}
-            breaker.poll(may_probe=not others and FAULT_CLOCK not in self._fault_sources)
+            breaker.poll(may_probe=not others and self._fault_sources <= {FAULT_USAGE})
             self._sync_usage_fault(wall)
+
+    @property
+    def pace_status(self) -> Optional[Dict]:
+        """最近一轮算出的今天的安排。只读缓存、不拿闸门：存盘时查状态不能被卡住。"""
+        return self._pace
+
+    def _plan_pace(self) -> Optional[Dict]:
+        """今天安排几次、深夜之前最多几次、此刻是不是该等。没有安排时是 None。"""
+        breaker, timeline = self._usage_breaker, self._state.cognition
+        pacer = breaker.pacer if breaker is not None else None
+        if pacer is None or timeline is None:
+            return None
+        current = timeline.current
+        if current.renewal is None or current.causes & RENEWAL_BLOCKED_BY:
+            return None
+        end = day_end(current.renewal, self.clock)
+        used = current.daily_allowance - self._run_remaining(current)
+        pace = pacer.plan(
+            self.session_id,
+            day_start=end - timedelta(days=1),
+            day_end=end,
+            clock=self.clock,
+            used=used,
+            reading=breaker.trusted_reading,
+        )
+        # 操作员填的 N 是天花板；深夜那一半按压过天花板之后的数算。
+        target = min(pace.target, current.daily_allowance)
+        daytime = daytime_share(target)
+        night = is_night(self.clock, end)
+        return {
+            "target": target,
+            "daytime": daytime,
+            "used": used,
+            "night": night,
+            "holding": used >= (target if night else daytime),
+            "source": pace.source,
+        }
+
+    def _sync_pace(self, wall: Optional[datetime] = None, *, may_clear: bool = True) -> None:
+        """今天（或白天）的次数用完就停下，到点再开。调用方持着闸门。
+
+        处理每条到期之前也要问一次：一轮里可能连着处理好几条，只在轮初问会超。
+        """
+        if self._usage_breaker is None or not self._running:
+            return
+        self._pace = self._plan_pace()
+        holding = self._pace is not None and self._pace["holding"]
+        if holding and FAULT_PACE not in self._fault_sources:
+            self.begin_fault(wall=wall, source=FAULT_PACE)
+        elif not holding and may_clear and FAULT_PACE in self._fault_sources:
+            self.clear_fault(wall=wall, source=FAULT_PACE)
 
     @property
     def usage_breaker(self):
@@ -1103,14 +1161,7 @@ class AutonomousRuntime:
         if timeline is None:
             return None
         current = timeline.current
-        remaining = None
-        if current.run_allowance is not None:
-            used = sum(
-                1
-                for record in state.agency.records()[current.allowance_since_log :]
-                if consumes_allowance(record)
-            )
-            remaining = max(0, current.run_allowance - used)
+        remaining = self._run_remaining(current)
         renews_at = current.renews_at
         report = {
             "available": current.available,
@@ -1138,6 +1189,17 @@ class AutonomousRuntime:
             report["anchor_minute"] = minute.isoformat()
             report["lag_minutes"] = int((minute - self.clock).total_seconds() // 60)
         return report
+
+    def _run_remaining(self, current) -> Optional[int]:
+        """这份授权还剩几次；不限额时是 None。"""
+        if current.run_allowance is None:
+            return None
+        used = sum(
+            1
+            for record in self._state.agency.records()[current.allowance_since_log :]
+            if consumes_allowance(record)
+        )
+        return max(0, current.run_allowance - used)
 
     def _ledger(self, change) -> None:
         with self._gate:

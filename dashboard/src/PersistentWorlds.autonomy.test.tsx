@@ -180,6 +180,39 @@ describe('认知开关与世界时钟', () => {
     expect(screen.getByRole('button', { name: '停止认知' })).toBeTruthy();
   });
 
+  it.each([
+    { name: '白天的份用完，不说成故障', night: false, state: 'open', label: '白天的份用完了，23:00 再开' },
+    { name: '今天的份用完，不说成故障', night: true, state: 'open', label: '今天的份用完了，明天 05:00 再开' },
+    { name: '同时撞限时照样说暂不可用', night: false, state: 'paused', label: '认知暂不可用' },
+  ])('$name', async ({ night, state, label }) => {
+    stubMountFetches();
+    vi.spyOn(api, 'fetchPersistentWorlds').mockResolvedValue({
+      worlds: [
+        world('yoake-mae', {
+          autonomy: driver('yoake-mae', 'running', {
+            cognition_available: false,
+            cognition_causes: ['fault'],
+            usage_pause: {
+              state,
+              reason: state === 'paused' ? 'usage_limited' : null,
+              since: null,
+              next_probe_at: null,
+              state_error: false,
+              quota: null,
+              pace: {
+                target: 320, daytime: 160, used: 160, night, holding: true, source: 'quota',
+              },
+            },
+          }),
+        }),
+      ],
+    });
+    renderAs(OPERATOR, <PersistentWorlds />);
+    expect((await screen.findAllByText(label)).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole('button', { expanded: false }));
+    expect(screen.getByText(/今天安排 320 次，23:00 前最多 160 次，已用 160 次/)).toBeTruthy();
+  });
+
   it('每天续额的授权用完了：说几点续，并且给的是「停止认知」', async () => {
     stubMountFetches();
     vi.spyOn(api, 'fetchPersistentWorlds').mockResolvedValue({

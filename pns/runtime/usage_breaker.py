@@ -16,8 +16,8 @@
 #   * 判断"撞限"只看账本那边的封闭枚举，不读错误消息。
 #   * 暂停写进一个小文件，重启不能绕过它。文件坏了按没有暂停处理并如实标出来：
 #     一个坏掉的运维文件不该让世界开不了口。
-#   * 额度读数（codex_quota）默认只展示、不控制。它是否包含套餐线路的花费还没有
-#     证实，证实之前拿它拦人，等于按一只没校准的表停摆。
+#   * 额度读数（codex_quota）默认只展示、不控制。操作者改成 enforce 之后才据此停，
+#     每天的次数（usage_pace）也只在那时生效。
 import json
 import os
 import tempfile
@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional
 
 from pns.runtime.codex_quota import QuotaReading, QuotaState, load_quota, quota_state
+from pns.runtime.usage_pace import UsagePacer
 
 STATE_FILE = "siwc_pause.json"
 STATE_SCHEMA = 1
@@ -128,6 +129,7 @@ class UsageBreaker:
         quota_path: Optional[Path] = None,
         fingerprint: Optional[Callable[[], Optional[str]]] = None,
         control: str = CONTROL_OBSERVE,
+        pacer: Optional[UsagePacer] = None,
     ) -> None:
         if control not in CONTROLS:
             raise ValueError("额度读数的控制方式只能是 observe 或 enforce")
@@ -136,6 +138,7 @@ class UsageBreaker:
         self._quota_path = Path(quota_path) if quota_path is not None else None
         self._fingerprint = fingerprint
         self._control = control
+        self._pacer = pacer
         self._lock = threading.RLock()
         self._pause: Optional[_Pause] = None
         self._probing = False
@@ -163,6 +166,17 @@ class UsageBreaker:
         if self._pause is None:
             return STATE_OPEN
         return STATE_PROBING if self._probing else STATE_PAUSED
+
+    @property
+    def pacer(self) -> Optional[UsagePacer]:
+        """每天次数的安排。只展示（observe）时没有。"""
+        return self._pacer if self._control == CONTROL_ENFORCE else None
+
+    @property
+    def trusted_reading(self) -> Optional[QuotaReading]:
+        """最近一次可信的读数：新鲜、账号对得上。"""
+        with self._lock:
+            return self._quota if self._quota_state is not QuotaState.UNKNOWN else None
 
     def status(self) -> Dict[str, Any]:
         with self._lock:

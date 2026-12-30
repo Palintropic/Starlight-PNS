@@ -95,10 +95,20 @@ function summarize(world: PersistentWorldStatus): { label: string; tone: string 
 }
 
 /** 认知那一格给人看的一句话。只由服务器字段推出来。 */
+/** 只是今天（或白天）的次数用完了在等，不是出了故障。时间线上两者都写成 fault。 */
+function pacedOut(driver: WorldDriverStatus): string | null {
+  const pause = driver.usage_pause;
+  if (!pause?.pace?.holding || pause.state !== 'open' || driver.clock_state === 'faulted') return null;
+  if (driver.cognition_causes.some((cause) => cause !== 'fault')) return null;
+  return pause.pace.night ? '今天的份用完了，明天 05:00 再开' : '白天的份用完了，23:00 再开';
+}
+
 function describeDriver(driver: WorldDriverStatus | null): { label: string; tone: string } {
   if (driver === null) return { label: '未打开', tone: 'dim' };
   if (driver.state === 'running') {
     // 操作者开着，但此刻可能因为故障、现实时钟落后而用不了：如实说。
+    const paced = pacedOut(driver);
+    if (paced) return { label: paced, tone: 'dim' };
     return driver.cognition_available
       ? { label: '认知运行中', tone: 'ok' }
       : { label: '认知暂不可用', tone: 'warn' };
@@ -157,6 +167,14 @@ function describePause(pause: UsagePause): string {
         ? '额度读数暂时不可用'
         : `5 小时用了 ${percent(quota.five_hour_percent)}，本周用了 ${percent(quota.weekly_percent)}` +
           (quota.control === 'observe' ? '（只看，不控制）' : ''),
+    );
+  }
+  const pace = pause.pace;
+  if (pace) {
+    parts.push(
+      `今天安排 ${pace.target} 次` +
+        (pace.source === 'fallback' ? '（读不到额度，按固定次数）' : '') +
+        `，23:00 前最多 ${pace.daytime} 次，已用 ${pace.used} 次`,
     );
   }
   return parts.join('，');
@@ -838,7 +856,7 @@ export default function PersistentWorlds() {
                           ? '—'
                           : driver.cognition_available
                             ? '可用'
-                            : `不可用：${causesText(driver.cognition_causes)}`}
+                            : (pacedOut(driver) ?? `不可用：${causesText(driver.cognition_causes)}`)}
                       </dd>
                     </div>
                     {driver?.usage_pause && (

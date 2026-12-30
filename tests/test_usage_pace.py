@@ -1,0 +1,328 @@
+# tests/test_usage_pace.py — 按周额度安排每天的次数，并给深夜留一半（COG-2 B、C）。
+#
+# 守的线：
+#   1. 只会比操作员填的 N 少，不会多；一天中间重算不多给一整天的份；
+#   2. 没有可信读数时用固定次数；刚读到、或周窗换了才重算；重启不重算；
+#   3. 世界时间 23:00 之前最多用一半，23:00 自动再开，05:00 换新的一天；
+#   4. 停着的时候一个请求都不发；只展示（observe）时完全不管。
+#
+# 运行: python -m unittest tests.test_usage_pace
+import json
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+for _path in (str(REPO_ROOT), str(REPO_ROOT / "scripts"), str(REPO_ROOT / "tests")):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+from pns.interfaces.composition import WorldControlPlane
+from pns.interfaces.usage_meter import MeteredClient, UsageMeter
+from pns.logic import openai_responses
+from pns.models.agency import AgencyOutcome
+from pns.runtime.codex_quota import QuotaReading, QuotaWindow, account_fingerprint, save_quota
+from pns.runtime.usage_breaker import CONTROL_ENFORCE, CONTROL_OBSERVE, UsageBreaker
+from pns.runtime.usage_pace import (
+    FALLBACK_PER_DAY,
+    SOURCE_FALLBACK,
+    SOURCE_QUOTA,
+    UsagePacer,
+    day_target,
+    is_night,
+)
+from pns.runtime.usage_ledger import (
+    CODE_USAGE_LIMIT,
+    PATH_GENERATION,
+    PATH_JUDGE,
+    UsageLedger,
+)
+from tests.test_clock_worker import FAST, wait_for
+from tests.test_usage_breaker import BreakerCase, PlanWorldCase, ScriptedPlan
+
+NOW = datetime(2026, 12, 31, 20, 0, tzinfo=timezone.utc)
+DAY_START = datetime(2026, 12, 31, 5, 0)
+DAY_END = datetime(2027, 1, 1, 5, 0)
+EMAIL = "world@example.com"
+
+
+def reading(weekly=0.0, resets_at=NOW + timedelta(days=7), at=NOW):
+    return QuotaReading(
+        read_at=at, account_fingerprint=account_fingerprint(EMAIL), plan_type="plus",
+        usage_allowed=True, five_hour=QuotaWindow(1, 300, None),
+        weekly=QuotaWindow(weekly, 10080, resets_at))
+
+
+class TargetTests(unittest.TestCase):
+    def target(self, weekly=0.0, resets=7.0, left=1.0, used=0, calls=0):
+        return day_target(weekly_percent=weekly, resets_in=timedelta(days=resets),
+                          day_left=timedelta(days=left), used=used, calls=calls)
+
+    def test_a_fresh_week_is_spread_over_seven_days(self):
+        self.assertEqual(self.target(), 321)  # 90% ÷ 7 天 ÷ 0.04%
+
+    def test_the_real_price_replaces_the_guess_once_there_is_enough_to_measure(self):
+        self.assertEqual(self.target(weekly=30, resets=4, calls=1000), 500)
+        self.assertEqual(self.target(weekly=4, resets=4, calls=1000), 537)
+        self.assertEqual(self.target(weekly=30, resets=4, calls=49), 375)
+
+    def test_half_a_day_left_gets_half_a_share_on_top_of_what_was_used(self):
+        self.assertEqual(self.target(left=0.5, used=40), 200)
+
+    def test_a_reset_later_today_lets_the_rest_go_today_but_no_more(self):
+        self.assertEqual(self.target(weekly=50, resets=0.2, calls=1000), 800)
+        self.assertEqual(self.target(weekly=50, resets=-0.1, calls=1000), 800)
+
+    def test_a_spent_week_leaves_nothing(self):
+        self.assertEqual(self.target(weekly=95, resets=3, used=12, calls=1000), 12)
+
+    def test_night_runs_from_23_to_the_boundary(self):
+        for clock, night in (
+            (DAY_START + timedelta(minutes=1), False),
+            (datetime(2026, 12, 31, 22, 59), False),
+            (datetime(2026, 12, 31, 23, 0), True),
+            (datetime(2027, 1, 1, 0, 30), True),
+            (DAY_END, True),
+        ):
+            with self.subTest(clock=clock):
+                self.assertEqual(is_night(clock, DAY_END), night)
+
+
+class PacerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "pace.json"
+        self.asked = []
+        self.pacer = self.new()
+
+    def new(self):
+        def calls_since(since):
+            self.asked.append(since)
+            return 0
+
+        return UsagePacer(self.path, calls_since=calls_since, clock=lambda: NOW)
+
+    def plan(self, pacer=None, *, quota=None, used=0, hours=0, day=0, world="w"):
+        shift = timedelta(days=day)
+        return (pacer or self.pacer).plan(
+            world, day_start=DAY_START + shift, day_end=DAY_END + shift,
+            clock=DAY_START + shift + timedelta(hours=hours), used=used, reading=quota)
+
+    def test_no_reading_uses_the_fixed_number_until_one_arrives(self):
+        pace = self.plan()
+        self.assertEqual((pace.target, pace.source), (FALLBACK_PER_DAY, SOURCE_FALLBACK))
+        pace = self.plan(quota=reading(), used=100, hours=12)
+        self.assertEqual((pace.target, pace.source), (260, SOURCE_QUOTA))
+
+    def test_a_reading_without_a_reset_time_is_no_reading(self):
+        self.assertEqual(self.plan(quota=reading(resets_at=None)).source, SOURCE_FALLBACK)
+
+    def test_the_day_keeps_its_number_when_the_reading_moves_or_goes_away(self):
+        first = self.plan(quota=reading())
+        self.assertEqual(self.plan(quota=reading(weekly=40), used=90, hours=9), first)
+        self.assertEqual(self.plan(used=90, hours=10), first)
+        self.assertNotEqual(self.plan(quota=reading(weekly=40), day=1), first)
+
+    def test_a_new_weekly_window_is_worked_out_again(self):
+        spent = self.plan(quota=reading(weekly=95, resets_at=NOW + timedelta(days=2)))
+        self.assertEqual(spent.target, 0)
+        jitter = reading(weekly=95, resets_at=NOW + timedelta(days=2, minutes=5))
+        self.assertEqual(self.plan(quota=jitter, hours=12), spent)
+        self.assertEqual(self.plan(quota=reading(), hours=12).target, 160)
+
+    def test_a_restart_keeps_the_day_and_a_broken_file_does_not_stop_the_world(self):
+        first = self.plan(quota=reading())
+        again = self.new()
+        self.assertEqual(self.plan(again, quota=reading(weekly=40), used=90, hours=9), first)
+        good = json.loads(self.path.read_text())
+        bad_day = {"schema": 1, "worlds": {"w": {**good["worlds"]["w"], "target": -1}}}
+        for raw in (b"{", b"[]", b"\xff", b"x" * 70000, json.dumps(bad_day).encode()):
+            with self.subTest(raw=raw[:12]):
+                self.path.write_bytes(raw)
+                self.assertEqual(self.plan(self.new(), quota=reading(), hours=12).target, 160)
+
+    def test_calls_are_counted_from_the_start_of_the_weekly_window(self):
+        self.plan(quota=reading(resets_at=NOW + timedelta(days=3)))
+        self.assertEqual(self.asked, [NOW - timedelta(days=4)])
+
+    def test_worlds_are_kept_apart(self):
+        self.plan(quota=reading())
+        self.assertEqual(self.plan(world="other").source, SOURCE_FALLBACK)
+
+
+class PacedWorldCase(PlanWorldCase):
+    """真的世界和时钟 worker。没有读数、固定次数压到 4，好在几条到期里走到头。"""
+
+    renewal = "world-day-0500"
+    control = CONTROL_ENFORCE
+
+    def setUp(self):
+        fixed = patch("pns.runtime.usage_pace.FALLBACK_PER_DAY", 4)
+        fixed.start()
+        self.addCleanup(fixed.stop)
+        super().setUp()
+
+    def new_breaker(self):
+        pacer = UsagePacer(self.usage / "pace.json", calls_since=lambda _since: 0, clock=self.wall)
+        return UsageBreaker(
+            self.usage / "siwc_pause.json", clock=self.wall, control=self.control, pacer=pacer,
+            quota_path=self.usage / "quota.json", fingerprint=lambda: account_fingerprint(EMAIL))
+
+    def pace(self, world):
+        return world.clock_worker.status()["usage_pause"]["pace"]
+
+    def wake_many(self, world, prefix, minutes):
+        for index, minute in enumerate(minutes):
+            self.wake(world, f"{prefix}{index}", minute, "mizuki" if index % 2 else "ena")
+
+
+class PacedWorldTests(PacedWorldCase):
+    def test_the_day_gets_half_the_night_the_rest_and_the_morning_a_new_share(self):
+        world = self.open_siwc()  # 19:00 开局，23:00 是第 240 分钟，05:00 是第 600 分钟
+        self.wake_many(world, "day", (10, 20, 30, 40))
+        self.go(world, 50)
+        self.assertEqual(self.plan.calls, 2, "白天的一半用完就一个请求都不发")
+        self.assertIs(self.record(world, "day3").outcome, AgencyOutcome.REJECTED_UNAVAILABLE)
+        wait_for(lambda: self.pace(world)["holding"], what="白天的份用完")
+        self.assertEqual(self.pace(world), {
+            "target": 4, "daytime": 2, "used": 2, "night": False, "holding": True,
+            "source": SOURCE_FALLBACK})
+        self.assertEqual(self.breaker.state, "open")
+
+        self.go(world, 241)
+        wait_for(lambda: not self.pace(world)["holding"], what="23:00 再开")
+        self.wake_many(world, "night", (250, 260, 270))
+        self.go(world, 280)
+        self.assertEqual(self.plan.calls, 4, "深夜用剩下的一半，再多也没有")
+        wait_for(lambda: self.pace(world)["holding"], what="今天的份用完")
+
+        self.go(world, 602)
+        wait_for(lambda: self.pace(world)["used"] == 0, what="新的一天")
+        self.wake_many(world, "next", (610, 620, 630))
+        self.go(world, 640)
+        self.assertEqual(self.plan.calls, 6)
+
+    def test_the_operators_number_is_the_ceiling(self):
+        world = self.open_siwc(allowance=2)
+        self.wake_many(world, "a", (10, 20))
+        self.go(world, 30)
+        self.assertEqual(self.plan.calls, 1)
+        self.assertEqual((self.pace(world)["target"], self.pace(world)["daytime"]), (2, 1))
+
+    def test_a_fresh_reading_replaces_the_fixed_number(self):
+        world = self.open_siwc(allowance=1000)
+        self.go(world, 1)
+        self.assertEqual(self.pace(world)["source"], SOURCE_FALLBACK)
+        save_quota(self.usage / "quota.json",
+                   reading(resets_at=self.wall() + timedelta(days=7), at=self.wall()))
+        self.go(world, 2)
+        wait_for(lambda: self.pace(world)["source"] == SOURCE_QUOTA, what="读到额度")
+        # 19:02 离 05:00 还有约 10 小时：约 321 × 10/24。
+        self.assertIn(self.pace(world)["target"], range(130, 136))
+
+    def test_another_accounts_or_a_stale_reading_never_sets_the_day(self):
+        world = self.open_siwc(allowance=1000)
+        good = reading(resets_at=self.wall() + timedelta(days=7), at=self.wall())
+        for name, wrong in (
+            ("另一个号", replace(good, account_fingerprint=account_fingerprint("x@example.com"))),
+            ("过期", replace(good, read_at=self.wall() - timedelta(hours=1))),
+        ):
+            with self.subTest(name=name):
+                save_quota(self.usage / "quota.json", wrong)
+                self.breaker._quota_polled_at = None
+                wait_for(lambda: self.breaker.status()["quota"]["read_at"] is not None, what="读到文件")
+                ticks = world.clock_worker.status()["ticks"]
+                wait_for(lambda: world.clock_worker.status()["ticks"] > ticks + 3, what="又走几轮")
+                self.assertEqual(self.pace(world)["source"], SOURCE_FALLBACK)
+
+    def test_stop_then_start_neither_resets_the_day_nor_leaves_a_hold(self):
+        world = self.open_siwc()
+        self.wake_many(world, "a", (10, 20, 30))
+        self.go(world, 35)
+        world.clock_worker.stop_cognition()
+        wait_for(lambda: self.pace(world) is None, what="停下之后没有安排")
+        self.assertNotIn("fault", world.clock_worker.status()["cognition_causes"])
+        world.clock_worker.start_cognition(50)
+        self.wake_many(world, "b", (45,))
+        self.go(world, 50)
+        self.assertEqual(self.plan.calls, 2)
+
+    def test_a_restart_keeps_holding(self):
+        world = self.open_siwc()
+        self.wake_many(world, "a", (10, 20, 30))
+        self.go(world, 35)
+        self.service.close("nightcord")
+        self.breaker = self.new_breaker()
+        world = self.service.restore("nightcord", adapters=self.adapters(), clock=FAST,
+                                     wall_clock=self.wall)
+        world.clock_worker.start_cognition(50)
+        self.wake_many(world, "b", (45,))
+        self.go(world, 50)
+        self.assertEqual(self.plan.calls, 2)
+
+    def test_a_limit_does_not_probe_while_the_day_share_is_spent(self):
+        world = self.open_siwc()
+        self.wake_many(world, "a", (10, 20))
+        self.go(world, 25)
+        wait_for(lambda: self.pace(world)["holding"], what="白天的份用完")
+        BreakerCase.limit(self.breaker)
+        self.wake_many(world, "b", (70, 250))
+        self.go(world, 80)
+        self.assertEqual((self.plan.calls, self.breaker.state), (2, "paused"))
+        self.go(world, 241)
+        wait_for(lambda: self.breaker.state == "probing", what="深夜开始试探")
+        self.go(world, 251)
+        self.assertEqual((self.plan.calls, self.breaker.state), (3, "open"))
+
+
+class ObservedWorldTests(PacedWorldCase):
+    control = CONTROL_OBSERVE
+
+    def test_only_watching_changes_nothing(self):
+        world = self.open_siwc()
+        self.wake_many(world, "a", (10, 20, 30, 40))
+        self.go(world, 50)
+        self.assertEqual(self.plan.calls, 4)
+        self.assertIsNone(self.pace(world))
+        self.assertFalse((self.usage / "pace.json").exists())
+
+
+class CallCountTests(BreakerCase):
+    def test_only_successful_plan_generations_since_the_window_began_count(self):
+        ledger = UsageLedger(self.dir / "usage", clock=self.wall)
+
+        def call(path, fail=None):
+            plan = ScriptedPlan()
+            plan.fail = fail
+            meter = UsageMeter(ledger, world_id="w", protocol="openai_siwc", prices={})
+            try:
+                with meter.operation(path, "ena", "m") as op:
+                    openai_responses.complete_text(
+                        MeteredClient(plan, meter), model="m", instructions="s",
+                        input_items=[{"role": "user", "content": "hi"}])
+                    op.settle(True)
+            except Exception:
+                pass
+
+        call(PATH_GENERATION)
+        self.wall.advance(hours=1)
+        since = self.wall()
+        call(PATH_GENERATION)
+        call(PATH_GENERATION)
+        call(PATH_JUDGE)
+        call(PATH_GENERATION, fail=CODE_USAGE_LIMIT)
+        template = next(r for r in ledger.read()[0] if r.path == PATH_GENERATION)
+        ledger.append(replace(template, at=self.wall(), protocol="openai"))
+        self.assertEqual(len(ledger.read()[0]), 6)
+        plane = SimpleNamespace(_usage_ledger=ledger)
+        self.assertEqual(WorldControlPlane._siwc_calls_since(plane, since), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

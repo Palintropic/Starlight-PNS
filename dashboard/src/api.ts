@@ -542,6 +542,18 @@ export interface UsagePause {
     five_hour_percent: number | null;
     weekly_percent: number | null;
   } | null;
+  /** 今天安排说几次；只展示额度、没 Start 时是 null，旧服务器没有。 */
+  pace?: {
+    target: number;
+    /** 世界时间 23:00 之前最多几次。 */
+    daytime: number;
+    used: number;
+    night: boolean;
+    /** 份用完了，在等深夜或明天。 */
+    holding: boolean;
+    /** quota = 按周额度算；fallback = 没有可信读数，用固定次数。 */
+    source: string;
+  } | null;
 }
 
 /** 「记录安静的分钟」开关（WORLD-1 存档增长设计 §3）。 */
