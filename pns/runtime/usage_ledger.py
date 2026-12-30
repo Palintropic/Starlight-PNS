@@ -58,6 +58,8 @@ OPERATIONS = (OPERATION_OK, OPERATION_TRUNCATED, OPERATION_UNUSABLE, OPERATION_F
 FAILURE_AUTH = "auth"
 FAILURE_PAYMENT = "payment"
 FAILURE_RATE_LIMITED = "rate_limited"
+# ChatGPT 套餐的用量到了上限。跟普通 429 分开：等几秒没有用，要停下来等（COG-2）。
+FAILURE_USAGE_LIMITED = "usage_limited"
 FAILURE_BAD_REQUEST = "bad_request"
 FAILURE_SERVER = "server"
 FAILURE_NETWORK = "network"
@@ -66,6 +68,7 @@ FAILURES = (
     FAILURE_AUTH,
     FAILURE_PAYMENT,
     FAILURE_RATE_LIMITED,
+    FAILURE_USAGE_LIMITED,
     FAILURE_BAD_REQUEST,
     FAILURE_SERVER,
     FAILURE_NETWORK,
@@ -89,6 +92,23 @@ _STATUS_FAILURES = MappingProxyType(
         429: FAILURE_RATE_LIMITED,
     }
 )
+
+# 错误码白名单（SIWC 官方文档 errors-and-recovery）。只拿整串来比对；不在表里的一律
+# 记成 `unlisted`，原文不留——对方给的字符串里可能有任何东西。
+CODE_USAGE_LIMIT = "subscription_sharing_usage_limit_exceeded"
+CODE_NOT_ELIGIBLE = "subscription_sharing_user_not_eligible"
+CODE_UNLISTED = "unlisted"
+_CODE_FAILURES = MappingProxyType(
+    {
+        CODE_USAGE_LIMIT: FAILURE_USAGE_LIMITED,
+        CODE_NOT_ELIGIBLE: FAILURE_AUTH,
+        "subscription_sharing_usage_unavailable": FAILURE_SERVER,
+        "subscription_sharing_user_unavailable": FAILURE_SERVER,
+        "rate_limit_exceeded": FAILURE_RATE_LIMITED,
+        "server_error": FAILURE_SERVER,
+    }
+)
+ERROR_CODES = frozenset(_CODE_FAILURES) | {CODE_UNLISTED}
 
 DEFAULT_FAILURE_ALERT = 6
 DEFAULT_BALANCE_WARN_YUAN = 10.0
@@ -141,14 +161,49 @@ def _sdk_classes() -> Tuple[tuple, tuple]:
     return tuple(status), tuple(connection)
 
 
+def listed_code(raw: Any) -> Optional[str]:
+    """把对方给的错误码收进封闭枚举：白名单里的原样，别的 `unlisted`，没有就是 None。"""
+    if raw is None:
+        return None
+    return raw if isinstance(raw, str) and raw in _CODE_FAILURES else CODE_UNLISTED
+
+
+class StreamFailure(RuntimeError):
+    """流在 HTTP 200 之后宣告失败。`code` 只可能是白名单里的值。"""
+
+    def __init__(self, code: Any = None) -> None:
+        super().__init__("Responses stream ended with failed status or without terminal event")
+        self.code = listed_code(code)
+
+
+def failure_detail(exc: BaseException) -> Tuple[Optional[int], Optional[str]]:
+    """（HTTP 状态码，白名单错误码）。只认 SDK 的异常类和 StreamFailure。"""
+    if isinstance(exc, StreamFailure):
+        return None, exc.code
+    try:
+        import openai
+    except ImportError:  # pragma: no cover - 生产装了
+        return None, None
+    if not isinstance(exc, openai.APIError):
+        return None, None
+    status = getattr(exc, "status_code", None)
+    return (status if type(status) is int else None), listed_code(getattr(exc, "code", None))
+
+
 def classify_failure(exc: BaseException) -> str:
     """把一个 SDK 调用点当场抓到的异常变成一个封闭枚举值。
 
-    只看两样东西：异常是不是 SDK 的某个类（`isinstance`），以及它的
-    `status_code` 是不是一个真正的 int。消息、类型名、其他属性一概不读；
+    只看三样东西：异常是不是 SDK 的某个类（`isinstance`）、它的 `status_code` 是不是
+    一个真正的 int、错误码在不在白名单里。消息、类型名、其他属性一概不读；
     认不出来的一律 `unknown`。返回值永远在 `FAILURES` 里。
     """
     status_classes, connection_classes = _sdk_classes()
+    status, error_code = failure_detail(exc)
+    if error_code == CODE_USAGE_LIMIT:
+        return FAILURE_USAGE_LIMITED
+    if status is None and error_code in _CODE_FAILURES:
+        # 流里报的错没有状态码，只剩错误码可看；有状态码时以状态码为准。
+        return _CODE_FAILURES[error_code]
     if connection_classes and isinstance(exc, connection_classes):
         # APITimeoutError 是 APIConnectionError 的子类。
         return FAILURE_NETWORK
@@ -357,6 +412,9 @@ class LedgerRecord:
     card: Optional[str] = None
     # 调用来源（"world" = 持久世界，"simulate" = 研究/模拟会话）；旧行没有。
     source: Optional[str] = None
+    # 套餐线路失败时的 HTTP 状态码与白名单错误码（COG-2）；别的线路和旧行没有。
+    status_code: Optional[int] = None
+    error_code: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         usage = self.usage.to_dict() if self.usage is not None else {}
@@ -365,6 +423,7 @@ class LedgerRecord:
             for key, value in (
                 ("line", self.line), ("account", self.account), ("host", self.host),
                 ("multiplier", self.multiplier), ("card", self.card), ("source", self.source),
+                ("status_code", self.status_code), ("error_code", self.error_code),
             )
             if value is not None
         }
@@ -442,6 +501,11 @@ def _record_from_dict(raw: Any) -> LedgerRecord:
         raise ValueError("provenance")
     if provenance["source"] is not None and provenance["source"] not in SOURCES:
         raise ValueError("source")
+    status_code, error_code = raw.get("status_code"), raw.get("error_code")
+    if status_code is not None and type(status_code) is not int:
+        raise ValueError("status_code")
+    if error_code is not None and error_code not in ERROR_CODES:
+        raise ValueError("error_code")
     return LedgerRecord(
         at=_parse_at(raw.get("at")),
         world_id=strings[0],
@@ -455,6 +519,8 @@ def _record_from_dict(raw: Any) -> LedgerRecord:
         usage=usage,
         prices=prices,
         cost_yuan=float(cost) if cost is not None else None,
+        status_code=status_code,
+        error_code=error_code,
         **provenance,
     )
 
@@ -1477,7 +1543,9 @@ __all__ = [
     "account_of",
     "balance_estimate",
     "card_of",
+    "StreamFailure",
     "classify_failure",
+    "failure_detail",
     "estimate_cost",
     "failure_streak",
     "is_simulate_record",

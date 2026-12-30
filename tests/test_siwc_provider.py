@@ -948,6 +948,25 @@ class SiwcProviderSettingsAndMeterTests(unittest.TestCase):
             )
         self.assertEqual(str(ctx.exception), expected)
 
+    def test_siwc_worlds_share_one_breaker_and_other_cards_get_none(self):
+        from pns.interfaces.composition import WorldControlPlane
+        from pns.runtime.codex_quota import account_fingerprint
+
+        registry = self._build_active_siwc_registry_then_corrupt()
+        (self.settings_dir / "siwc_profiles.json").unlink()
+        profile = self._save_connected_profile()
+        plane = WorldControlPlane(
+            root=self.settings_dir.parent / "worlds",
+            registry_provider=lambda: registry,
+            client_factory=lambda *_a, **_k: _FakeClient(lambda **_kw: iter([])),
+        )
+        first = plane.build_adapters(registry, world_id="a").usage_breaker
+        self.assertIsNotNone(first)
+        self.assertIs(plane.build_adapters(registry, world_id="b").usage_breaker, first)
+        self.assertEqual(plane._siwc_fingerprint(), account_fingerprint(profile.email))
+        plain = SimpleNamespace(api_format="openai")
+        self.assertIsNone(plane._breaker_for(plain, plain))
+
 
 async def _collect_async(aiter):
     out = []

@@ -30,7 +30,9 @@ from decimal import Decimal
 from typing import Any, Callable, Iterator, List, Mapping, Optional
 
 from pns.runtime.usage_ledger import (
+    CODE_NOT_ELIGIBLE,
     FAILURE_UNKNOWN,
+    FAILURE_USAGE_LIMITED,
     OPERATION_FAILED,
     OPERATION_OK,
     OPERATION_UNUSABLE,
@@ -38,10 +40,12 @@ from pns.runtime.usage_ledger import (
     TRANSPORT_RESPONSE,
     LedgerRecord,
     Prices,
+    StreamFailure,
     Usage,
     UsageLedger,
     classify_failure,
     estimate_cost,
+    failure_detail,
     normalize_usage,
 )
 
@@ -51,6 +55,10 @@ class _Call:
     transport: str
     failure: Optional[str]
     usage: Optional[Usage]
+    status_code: Optional[int] = None
+    error_code: Optional[str] = None
+    # 流以 failed 收尾但带着 usage：账上算拿到了响应，对闸门来说仍是失败。
+    stream_failed: bool = False
 
 
 @dataclass
@@ -102,6 +110,7 @@ class UsageMeter:
         multiplier: Optional[str] = None,
         card: Optional[str] = None,
         source: Optional[str] = None,
+        breaker: Optional[Any] = None,
     ) -> None:
         self._ledger = ledger
         self._world_id = world_id
@@ -117,6 +126,8 @@ class UsageMeter:
         self._multiplier = multiplier
         self._card = card or None
         self._source = source or None
+        # ChatGPT 套餐线路的闸门（COG-2，pns/runtime/usage_breaker.py）。不给就不拦。
+        self._breaker = breaker
         # 只有挂了续命的世界才串行发送：续命请求与真实请求不交错。没有续命的
         # client（研究会话、bench）对并发保持完全透明，跟 COST-1 时一样。
         # 可重入：续命在持锁时再确认一次准入，然后经同一个 MeteredClient 发送。
@@ -153,6 +164,7 @@ class UsageMeter:
         finally:
             _CURRENT.reset(token)
             self._write(op)
+            self._tell_breaker(op)
             if (
                 self._warmer is not None
                 and op.prefix is not None
@@ -162,6 +174,22 @@ class UsageMeter:
                     self._warmer.promote(op.prefix)
                 except Exception:  # 续命的簿记不许影响调用结果
                     pass
+
+    def admit(self) -> None:
+        """就要发请求了：闸门关着就抛 UsagePaused，什么都不发、不记账。"""
+        if self._breaker is not None:
+            self._breaker.admit()
+
+    def _tell_breaker(self, op: Operation) -> None:
+        if self._breaker is None or not op.calls:
+            return
+        # 只看最后一次：401 刷新后重试成功的那种，整次操作是成功的。
+        last = op.calls[-1]
+        self._breaker.observe(
+            succeeded=last.transport == TRANSPORT_RESPONSE and not last.stream_failed,
+            limited=last.failure == FAILURE_USAGE_LIMITED,
+            not_eligible=last.error_code == CODE_NOT_ELIGIBLE,
+        )
 
     def capture(self, request: Mapping[str, Any]) -> None:
         """一次真实请求就要发出：交给续命记下它的完整参数（没有续命或上下文就什么都不做）。"""
@@ -212,6 +240,8 @@ class UsageMeter:
                     multiplier=self._multiplier,
                     card=self._card,
                     source=self._source,
+                    status_code=call.status_code,
+                    error_code=call.error_code,
                 )
             )
 
@@ -224,7 +254,7 @@ class UsageMeter:
             return cost
         return float(Decimal(repr(cost)) * Decimal(self._multiplier))
 
-    def record_response(self, response: Any) -> None:
+    def record_response(self, response: Any, *, stream_failed: bool = False) -> None:
         op = _CURRENT.get()
         if op is None:
             return
@@ -237,7 +267,9 @@ class UsageMeter:
             usage = normalize_usage(self._protocol, raw_usage)
         except Exception:  # 读 usage 本身出错也不许影响调用结果
             usage = None
-        op.calls.append(_Call(TRANSPORT_RESPONSE, None, usage))
+        op.calls.append(
+            _Call(TRANSPORT_RESPONSE, None, usage, stream_failed=stream_failed)
+        )
 
     def record_error(self, exc: BaseException) -> None:
         op = _CURRENT.get()
@@ -247,7 +279,14 @@ class UsageMeter:
             failure = classify_failure(exc)
         except Exception:
             failure = FAILURE_UNKNOWN
-        op.calls.append(_Call(TRANSPORT_ERROR, failure, None))
+        status_code = error_code = None
+        if self._protocol == "openai_siwc":
+            status_code, error_code = failure_detail(exc)
+        op.calls.append(_Call(TRANSPORT_ERROR, failure, None, status_code, error_code))
+
+
+def _field(value: Any, name: str) -> Any:
+    return value.get(name) if isinstance(value, Mapping) else getattr(value, name, None)
 
 
 class _MeteredResponsesStream:
@@ -261,6 +300,7 @@ class _MeteredResponsesStream:
     def __iter__(self) -> Iterator[Any]:
         final_response: Any = None
         terminal_type: Optional[str] = None
+        error_code: Any = None
         try:
             for event in self._stream:
                 ev_type = (
@@ -285,6 +325,10 @@ class _MeteredResponsesStream:
                         terminal_type = "response.incomplete"
                     else:
                         terminal_type = ev_type
+                    if terminal_type == "response.failed":
+                        error_code = _field(_field(final_response, "error"), "code")
+                elif ev_type == "error":
+                    error_code = _field(event, "code")
                 yield event
         except Exception as e:
             if not self._recorded:
@@ -300,16 +344,15 @@ class _MeteredResponsesStream:
                     or getattr(final_response, "usage", None) is not None
                 )
             )
+            failure = StreamFailure(error_code)
+            limited = classify_failure(failure) == FAILURE_USAGE_LIMITED
+            failed = terminal_type == "response.failed"
             if terminal_type in ("response.completed", "response.incomplete") or (
-                terminal_type == "response.failed" and has_usage
+                failed and has_usage and not limited
             ):
-                self._meter.record_response(final_response)
+                self._meter.record_response(final_response, stream_failed=failed)
             else:
-                self._meter.record_error(
-                    RuntimeError(
-                        "SIWC Responses stream ended with failed status or without terminal event"
-                    )
-                )
+                self._meter.record_error(failure)
 
 
 class _MeteredMethod:
@@ -318,6 +361,7 @@ class _MeteredMethod:
         self._method = method
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self._meter.admit()
         try:
             with self._meter.send_lock:
                 # seq 在锁里分配：它的顺序就是真实发送的顺序（实现审 P2）。

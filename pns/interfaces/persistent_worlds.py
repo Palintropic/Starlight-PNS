@@ -153,6 +153,28 @@ class DriverTickModel(BaseModel):
     checkpoint_revision: Optional[int] = None
 
 
+class QuotaReadingModel(BaseModel):
+    """单独的容器读来的 ChatGPT 套餐额度。`control=observe` 时只展示。"""
+
+    state: str
+    control: str
+    read_at: Optional[str] = None
+    five_hour_percent: Optional[float] = None
+    weekly_percent: Optional[float] = None
+
+
+class UsagePauseModel(BaseModel):
+    """ChatGPT 套餐线路的闸门：open / paused / probing，为什么停、下次何时试。"""
+
+    state: str
+    reason: Optional[str] = None
+    since: Optional[str] = None
+    next_probe_at: Optional[str] = None
+    # 暂停状态文件读不出来或写不进去：重启后可能记不住这次暂停。
+    state_error: bool = False
+    quota: Optional[QuotaReadingModel] = None
+
+
 class DriverStatusModel(BaseModel):
     """时钟 worker 与认知此刻的样子。
 
@@ -199,6 +221,8 @@ class DriverStatusModel(BaseModel):
     # 认知此刻可不可用，为什么（全部原因，不选"主因"）。
     cognition_available: bool = False
     cognition_causes: List[str] = Field(default_factory=list)
+    # ChatGPT 套餐线路的闸门（COG-2）；不走套餐线路的世界是 null。
+    usage_pause: Optional[UsagePauseModel] = None
 
 
 class ArchiveFootprintModel(BaseModel):

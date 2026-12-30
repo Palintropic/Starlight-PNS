@@ -41,6 +41,7 @@ from pns.runtime.usage_ledger import (
     FAILURE_PAYMENT,
     FAILURE_RATE_LIMITED,
     FAILURE_SERVER,
+    FAILURE_USAGE_LIMITED,
     classify_failure,
 )
 from pns.world.characters import registry as character_registry
@@ -82,6 +83,7 @@ _FAILURE_TEXT = {
     FAILURE_AUTH: "鉴权失败，请检查 API Key",
     FAILURE_PAYMENT: "余额不足",
     FAILURE_RATE_LIMITED: "请求过于频繁或额度耗尽",
+    FAILURE_USAGE_LIMITED: "ChatGPT 套餐额度到上限",
     FAILURE_BAD_REQUEST: "请求被拒绝",
     FAILURE_SERVER: "模型服务端出错",
     FAILURE_NETWORK: "网络不通或超时",

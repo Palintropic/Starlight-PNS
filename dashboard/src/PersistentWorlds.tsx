@@ -38,9 +38,11 @@ import {
   SCOPE_OPERATE,
   type ArchiveFootprint,
   type PersistentWorldStatus,
+  type UsagePause,
   type WorldDriverStatus,
 } from './api';
 import { useCan } from './principal';
+import { beijingMinute } from './usageAlerts';
 import { UsagePanel } from './UsagePanel';
 import './worlds.css';
 
@@ -124,9 +126,41 @@ const CAUSE_TEXT: Record<string, string> = {
   run_budget_exhausted: '额度用完',
   world_action_cap: '世界动作上限',
   process_stopped: '停机期间',
-  fault: '时钟故障',
+  fault: '故障',
   wall_clock_behind: '现实时钟落后于存档',
 };
+
+const PAUSE_TEXT: Record<string, string> = {
+  usage_limited: 'ChatGPT 套餐额度到上限，已暂停',
+  not_eligible: '这个 ChatGPT 号不能把套餐用在这里，已暂停；处理好后再按 Start',
+  failures: '套餐线路连续失败，已暂停',
+  quota_blocked: 'ChatGPT 显示额度不可用，已暂停',
+  quota_high: '5 小时额度快用完了，已暂停',
+};
+
+/** 套餐线路的闸门。只说已知的事：不写预计恢复时刻，只写下次什么时候试。 */
+function describePause(pause: UsagePause): string {
+  const parts: string[] = [];
+  if (pause.state === 'open') parts.push('正常');
+  else if (pause.state === 'probing') parts.push('正在放一条去试');
+  else {
+    parts.push(PAUSE_TEXT[pause.reason ?? ''] ?? '已暂停');
+    if (pause.since) parts.push(`从 ${beijingMinute(pause.since)} 起`);
+    if (pause.next_probe_at) parts.push(`${beijingMinute(pause.next_probe_at)} 之后再试`);
+  }
+  if (pause.state_error) parts.push('暂停记录读写出错，重启后可能记不住');
+  const quota = pause.quota;
+  if (quota) {
+    const percent = (value: number | null) => (value === null ? '—' : `${Math.round(value)}%`);
+    parts.push(
+      quota.state === 'unknown'
+        ? '额度读数暂时不可用'
+        : `5 小时用了 ${percent(quota.five_hour_percent)}，本周用了 ${percent(quota.weekly_percent)}` +
+          (quota.control === 'observe' ? '（只看，不控制）' : ''),
+    );
+  }
+  return parts.join('，');
+}
 
 const CLOCK_STATE_TEXT: Record<string, string> = {
   catching_up: '补跑中',
@@ -807,6 +841,12 @@ export default function PersistentWorlds() {
                             : `不可用：${causesText(driver.cognition_causes)}`}
                       </dd>
                     </div>
+                    {driver?.usage_pause && (
+                      <div>
+                        <dt>套餐额度</dt>
+                        <dd>{describePause(driver.usage_pause)}</dd>
+                      </div>
+                    )}
                     <div>
                       <dt>时钟节拍</dt>
                       <dd>

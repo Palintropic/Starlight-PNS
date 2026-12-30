@@ -36,7 +36,9 @@ class ResponsesResult:
 def _build_raw_openai_client(access_token: str, base_url: str = SIWC_BASE_URL) -> Any:
     from openai import OpenAI
 
-    return OpenAI(api_key=access_token, base_url=base_url)
+    # SDK 默认会把 429 和 5xx 再发两遍。套餐撞限时那是白敲门；要不要再试由上层的
+    # 重试预算和闸门决定（COG-2）。
+    return OpenAI(api_key=access_token, base_url=base_url, max_retries=0)
 
 
 class _SiwcClientHandle:

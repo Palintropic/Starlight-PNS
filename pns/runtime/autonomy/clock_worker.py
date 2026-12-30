@@ -336,6 +336,7 @@ class ClockWorker:
             runtime.mark_wall_clock_behind(wall=wall)
         elif target >= runtime.clock and CognitionCause.WALL_CLOCK_BEHIND in causes:
             runtime.mark_wall_clock_caught_up(wall=wall)
+        runtime.poll_usage(wall=wall)
         report = runtime.advance_to_anchor(
             wall,
             max_steps=self._config.max_steps_per_iteration,
@@ -432,6 +433,7 @@ class ClockWorker:
         `clock_state`。
         """
         runtime = self._world.runtime
+        breaker = getattr(runtime, "usage_breaker", None)
         wall = self._wall_now()
         cognition = runtime.cognition_status(wall) or {}
         causes = set(cognition.get("causes") or [])
@@ -507,6 +509,8 @@ class ClockWorker:
                 "last_clock_error": self._last_error,
                 "cognition_available": bool(cognition.get("available")),
                 "cognition_causes": sorted(causes),
+                # 套餐线路的闸门与额度读数（COG-2）；不走套餐线路的世界是 None。
+                "usage_pause": breaker.status() if breaker is not None else None,
             }
 
     @staticmethod

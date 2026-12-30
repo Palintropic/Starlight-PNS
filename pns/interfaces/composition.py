@@ -96,6 +96,9 @@ from pns.world.scene_compat import SceneMappingError
 from .paths import DATA_DIR
 from .cache_warmer import CacheWarmer
 from .usage_meter import MeteredClient, UsageMeter
+from pns.runtime.codex_quota import account_fingerprint
+from pns.runtime.siwc_profile import SiwcSecret, load_profile
+from pns.runtime.usage_breaker import CONTROL_OBSERVE, STATE_FILE, UsageBreaker
 
 # 存档根是**服务器配置**，不是浏览器能传的路径。环境变量在调用时才读，不在
 # 导入时读 —— 导入这个模块不该固化任何一次进程环境的快照。
@@ -103,6 +106,10 @@ WORLD_ROOT_ENV = "PNS_WORLD_ROOT"
 DEFAULT_WORLD_ROOT = DATA_DIR / "worlds"
 # 用量账本（COST-1）在存档根的旁边：生产上是 /app/data/usage。
 USAGE_DIR_NAME = "usage"
+# 额度读数文件（COG-2，由单独的容器写）。不设就没有读数。控制方式默认 observe：只在
+# 面板上展示；读数包不包含套餐线路的花费证实之后，才由操作者改成 enforce。
+QUOTA_FILE_ENV = "PNS_CODEX_QUOTA_FILE"
+QUOTA_CONTROL_ENV = "PNS_CODEX_QUOTA_CONTROL"
 
 # 自主运行的节律与生成参数。全部是**服务器侧**配置：环境变量在调用时才读，
 # 浏览器一个字节都传不进来（见 AutonomySettings.from_env）。
@@ -404,6 +411,9 @@ class WorldControlPlane:
             else CheckpointPolicy(every_boundaries=1, min_interval_seconds=60.0)
         )
         self._shutdown_lock = threading.Lock()
+        self._usage_breaker: Optional[UsageBreaker] = None
+        self._breaker_lock = threading.Lock()
+        self._siwc_token: Optional[SiwcSecret] = None
 
     # ── 读 ──────────────────────────────────────────────────────────────
     @property
@@ -437,6 +447,40 @@ class WorldControlPlane:
 
     def registry(self) -> ContentRegistry:
         return self._registry_provider()
+
+    def _breaker_for(self, *lines) -> Optional[UsageBreaker]:
+        """任何一条线路走 ChatGPT 套餐，就交回这个进程共用的那一个闸门。"""
+        siwc = [line for line in lines if line.api_format == "openai_siwc"]
+        if not siwc:
+            return None
+        with self._breaker_lock:
+            token = siwc[0].token
+            if isinstance(token, SiwcSecret):
+                self._siwc_token = token
+            if self._usage_breaker is None:
+                quota_file = os.environ.get(QUOTA_FILE_ENV, "").strip()
+                control = os.environ.get(QUOTA_CONTROL_ENV, "").strip() or CONTROL_OBSERVE
+                try:
+                    self._usage_breaker = UsageBreaker(
+                        self._usage_ledger.root / STATE_FILE,
+                        clock=self._usage_ledger.now,
+                        quota_path=Path(quota_file) if quota_file else None,
+                        fingerprint=self._siwc_fingerprint,
+                        control=control,
+                    )
+                except ValueError as e:
+                    raise AdaptersUnavailable(
+                        f"{QUOTA_CONTROL_ENV} 只能是 observe 或 enforce"
+                    ) from e
+            return self._usage_breaker
+
+    def _siwc_fingerprint(self) -> Optional[str]:
+        """套餐线路此刻登着的账号，跟额度读数用同一种指纹。读不到就是 None。"""
+        token = self._siwc_token
+        if token is None:
+            return None
+        profile = load_profile(token.settings_dir, profile_id=token.profile_id)
+        return account_fingerprint(profile.email) if profile and profile.email else None
 
     # ── 冷内容 → 一份全新的初始状态 ─────────────────────────────────────
     def new_session_state(
@@ -596,6 +640,7 @@ class WorldControlPlane:
             account = registry.accounts.get(line.account)
             return account.multiplier if account is not None else None
 
+        breaker = self._breaker_for(generation, judge_line)
         meter = UsageMeter(
             self._usage_ledger,
             world_id=world_id,
@@ -608,6 +653,7 @@ class WorldControlPlane:
             multiplier=multiplier_of(generation),
             card=generation.card,
             source=SOURCE_WORLD,
+            breaker=breaker if generation.api_format == "openai_siwc" else None,
         )
         judge_meter = UsageMeter(
             self._usage_ledger,
@@ -620,6 +666,7 @@ class WorldControlPlane:
             multiplier=multiplier_of(judge_line),
             card=judge_line.card,
             source=SOURCE_WORLD,
+            breaker=breaker if judge_line.api_format == "openai_siwc" else None,
         )
         client = MeteredClient(raw_client, meter)
         judge_client = MeteredClient(raw_judge_client, judge_meter)
@@ -765,6 +812,7 @@ class WorldControlPlane:
             seed=seed,
             allowance_renewal=allowance_renewal,
             warmer=warmer,
+            usage_breaker=breaker,
         )
 
     # ── 生命周期操作 ────────────────────────────────────────────────────

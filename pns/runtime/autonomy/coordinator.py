@@ -91,6 +91,11 @@ from pns.runtime.scheduler import PersistentScheduler
 from pns.world.occasions import describe_today
 
 # 已经是这些原因时 Stop 什么都不写：授权本来就没开，或已经关了。
+# 认知时间线上只有一种 fault，但有两个来源会报它：时钟 worker 自己故障，和套餐线路
+# 的闸门关了（COG-2）。各记各的，最后一个解除才清。
+FAULT_CLOCK = "clock"
+FAULT_USAGE = "usage"
+
 _STOP_IS_NOOP = frozenset({CognitionCause.NOT_STARTED, CognitionCause.OPERATOR_PAUSED})
 
 # 状态投影里默认回看多少条。
@@ -147,6 +152,7 @@ class AutonomousRuntime:
         recall_budget=None,
         rhythm: Optional[RhythmDirector] = None,
         allowance_renewal: Optional[str] = None,
+        usage_breaker=None,
         name: str = "autonomy",
     ) -> None:
         if not isinstance(state, SessionState):
@@ -172,6 +178,9 @@ class AutonomousRuntime:
         if allowance_renewal is not None and allowance_renewal not in RENEWAL_POLICIES:
             raise AutonomyError(f"未知的续额策略: {allowance_renewal!r}")
         self._allowance_renewal = allowance_renewal
+        # 套餐线路的闸门（pns/runtime/usage_breaker.py）。不给就没有这回事。
+        self._usage_breaker = usage_breaker
+        self._fault_sources: Set[str] = set()
 
         # 已经绑在这个会话上的服务原样复用；没有的才建。协调器不是它们的
         # 拥有者，只是它们的编排者 —— 所以它绝不会造出第二份权威。
@@ -508,7 +517,13 @@ class AutonomousRuntime:
             self._in_flight.add(due.due_id)
             attempt = self._attempts.get(due.due_id, 0) + 1
         try:
-            return self._process(due, attempt)
+            if self._usage_breaker is None:
+                return self._process(due, attempt)
+            with self._usage_breaker.activation() as granted:
+                if not granted:
+                    # 别的线程正拿着唯一一条试探。这一条先不动，也不算试过一次。
+                    return self._record(self._waiting_result(due, attempt=attempt - 1))
+                return self._process(due, attempt)
         finally:
             with self._gate:
                 self._in_flight.discard(due.due_id)
@@ -525,20 +540,9 @@ class AutonomousRuntime:
                     closure = self._agency.closure_plan(due)
                     if closure is not None:
                         return self._record(self._commit_admitted(due, closure, attempt))
-                if self._running and self._agency.unavailable_causes_for(due):
-                    return self._record(
-                        self._commit_admitted(
-                            due,
-                            ProposalPlan(
-                                due=due,
-                                character_id=self._agency._require_character(due),
-                                policy="",
-                                proposed_at=self.clock,
-                                verdict=AgencyOutcome.REJECTED_UNAVAILABLE,
-                            ),
-                            attempt,
-                        )
-                    )
+                closed = self._close_if_unavailable(due, attempt)
+                if closed is not None:
+                    return closed
                 # ── 免费收尾：不问策略就能结案的当场结案（PLAN-1） ───────
                 # 前置门收尾、失效回话、角色已不在。同一个理由放在闸门里：这些
                 # 条件（同处者、观察、作息、对话媒介）也只经闸门改变，签发与
@@ -550,6 +554,9 @@ class AutonomousRuntime:
 
             # ── 提案（含生成，纯的） ───────────────────────────────────
             plan = self._agency.propose(due)
+            closed = self._close_if_usage_paused(due, attempt)
+            if closed is not None:
+                return closed
             if not self._running:
                 # 生成期间被要求停止。模型回来晚了，这句话就不算数 —— 不提交、
                 # 不确认、不消耗重试预算。
@@ -586,6 +593,9 @@ class AutonomousRuntime:
             try:
                 audit = self._auditor.audit(self._audit_request(plan))
             except AuditError as e:
+                closed = self._close_if_usage_paused(due, attempt)
+                if closed is not None:
+                    return closed
                 return self._record(
                     self._audit_failure(due, plan, attempt, e.retryable, str(e))
                 )
@@ -595,6 +605,11 @@ class AutonomousRuntime:
                         due, plan, attempt, False, f"{type(e).__name__}: {e}"
                     )
                 )
+            # 判分撞限时 Router 交回的是一份"没判完"的结果，不是异常。先看闸门，
+            # 免得把它当成"判了，不接受"。
+            closed = self._close_if_usage_paused(due, attempt)
+            if closed is not None:
+                return closed
             if not isinstance(audit, GenerationAudit):
                 # 判分器交回来的不是一份凭据。这不是"判成了不接受"，也不是
                 # 一次可以重试的故障 —— 一个返回错类型的判分器不会自己好起来。
@@ -615,6 +630,64 @@ class AutonomousRuntime:
             plan = plan.with_audit(audit)
 
         return self._record(self._commit(due, plan, attempt, as_failure=exhausted))
+
+    def _close_if_unavailable(
+        self, due: ActivationDue, attempt: int
+    ) -> Optional[ActivationResult]:
+        """认知此刻不可用就当场收尾。调用方持着闸门。"""
+        if not self._running or not self._agency.unavailable_causes_for(due):
+            return None
+        return self._record(
+            self._commit_admitted(
+                due,
+                ProposalPlan(
+                    due=due,
+                    character_id=self._agency._require_character(due),
+                    policy="",
+                    proposed_at=self.clock,
+                    verdict=AgencyOutcome.REJECTED_UNAVAILABLE,
+                ),
+                attempt,
+            )
+        )
+
+    def _close_if_usage_paused(
+        self, due: ActivationDue, attempt: int
+    ) -> Optional[ActivationResult]:
+        """慢调用刚回来：闸门要是在这期间关了，这条按认知不可用收尾，不再重试。"""
+        if self._usage_breaker is None or self._state.cognition is None:
+            return None
+        if not self._usage_breaker.paused:
+            return None
+        with self._gate:
+            if not self._running:
+                return None
+            self._sync_usage_fault()
+            return self._close_if_unavailable(due, attempt)
+
+    def _sync_usage_fault(self, wall: Optional[datetime] = None) -> None:
+        """让时间线上的 fault 跟闸门一致。调用方持着闸门。"""
+        paused = self._usage_breaker.paused
+        if paused and FAULT_USAGE not in self._fault_sources:
+            self.begin_fault(wall=wall, source=FAULT_USAGE)
+        elif not paused and FAULT_USAGE in self._fault_sources:
+            self.clear_fault(wall=wall, source=FAULT_USAGE)
+
+    def poll_usage(self, *, wall: Optional[datetime] = None) -> None:
+        """时钟 worker 每一轮推进之前调一次：读数、试探时刻、时间线对齐。"""
+        breaker = self._usage_breaker
+        if breaker is None or self._state.cognition is None:
+            return
+        with self._gate:
+            # 操作员没开、已经停、额度用完，或者时钟自己在故障：没有到期会真的去
+            # 说话，进入试探只会白白把 fault 清掉。
+            others = self._state.cognition.current.causes - {CognitionCause.FAULT}
+            breaker.poll(may_probe=not others and FAULT_CLOCK not in self._fault_sources)
+            self._sync_usage_fault(wall)
+
+    @property
+    def usage_breaker(self):
+        return self._usage_breaker
 
     def process_pending(
         self, max_results: Optional[int] = None
@@ -784,6 +857,8 @@ class AutonomousRuntime:
             )
 
         self._ledger(change)
+        if self._usage_breaker is not None:
+            self._usage_breaker.operator_start()
         return self.cognition_status(wall)
 
     def stop_cognition(self, *, wall: Optional[datetime] = None) -> Dict:
@@ -808,28 +883,41 @@ class AutonomousRuntime:
         self._ledger(change)
         return self.cognition_status(wall)
 
-    def begin_fault(self, *, wall: Optional[datetime] = None) -> None:
-        """时钟 worker 进入故障（设计 §7.2）。按时钟生效。"""
-        self._ledger(
-            lambda state: state.set_cognition(
-                self._timeline(state).fault_began(
-                    log_length=len(state.agency), sim=self.clock, wall=self._wall(wall)
+    def begin_fault(
+        self, *, wall: Optional[datetime] = None, source: str = FAULT_CLOCK
+    ) -> None:
+        """一个来源进入故障（设计 §7.2）。按时钟生效；已经有别的来源在就只记名。"""
+        with self._gate:
+            if not self._fault_sources - {source}:
+                self._ledger(
+                    lambda state: state.set_cognition(
+                        self._timeline(state).fault_began(
+                            log_length=len(state.agency), sim=self.clock, wall=self._wall(wall)
+                        )
+                    )
                 )
-            )
-        )
+            self._fault_sources.add(source)
 
-    def clear_fault(self, *, wall: Optional[datetime] = None) -> None:
-        """故障解除。补跑经过的故障时段触发的到期仍带 fault（backlog）。"""
+    def clear_fault(
+        self, *, wall: Optional[datetime] = None, source: str = FAULT_CLOCK
+    ) -> None:
+        """一个来源的故障解除；最后一个解除时才写时间线。
+
+        补跑经过的故障时段触发的到期仍带 fault（backlog）。
+        """
         wall = wall if wall is not None else utc_now()
-        self._ledger(
-            lambda state: state.set_cognition(
-                self._timeline(state).fault_cleared(
-                    log_length=len(state.agency),
-                    sim=self._anchor_minute(wall),
-                    wall=self._wall(wall),
+        with self._gate:
+            if not self._fault_sources - {source}:
+                self._ledger(
+                    lambda state: state.set_cognition(
+                        self._timeline(state).fault_cleared(
+                            log_length=len(state.agency),
+                            sim=self._anchor_minute(wall),
+                            wall=self._wall(wall),
+                        )
+                    )
                 )
-            )
-        )
+            self._fault_sources.discard(source)
 
     def mark_wall_clock_behind(self, *, wall: Optional[datetime] = None) -> None:
         self._ledger(
@@ -1719,6 +1807,16 @@ class AutonomousRuntime:
                 "reason": self._stop_reason or "not_started",
                 "still_pending": True,
             },
+        )
+
+    def _waiting_result(self, due: ActivationDue, *, attempt: int) -> ActivationResult:
+        return ActivationResult(
+            due_id=due.due_id,
+            character_id=due.character_id or "",
+            outcome=ActivationOutcome.FAILED_RETRYABLE,
+            attempt=max(attempt, 0),
+            at=self.clock,
+            detail={"reason": "usage_probe_in_flight", "still_pending": True},
         )
 
     def _record(self, result: ActivationResult) -> ActivationResult:
