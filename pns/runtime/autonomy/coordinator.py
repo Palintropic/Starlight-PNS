@@ -733,6 +733,7 @@ class AutonomousRuntime:
         """今天（或白天）的次数用完就停下，到点再开。调用方持着闸门。
 
         处理每条到期之前也要问一次：一轮里可能连着处理好几条，只在轮初问会超。
+        只数已经落账的次数，跟每日上限一样：一个世界只有时钟 worker 一个线程在逐条处理。
         """
         if self._usage_breaker is None or not self._running:
             return

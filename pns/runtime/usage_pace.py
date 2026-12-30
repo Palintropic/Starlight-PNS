@@ -138,7 +138,10 @@ class UsagePacer:
         """今天的安排；需要时重算。`reading` 只能是可信的读数，否则给 None。"""
         with self._lock:
             weekly = reading.weekly if reading is not None else None
-            if weekly is not None and weekly.resets_at is None:
+            # 窗口已经过了重置时刻，读数却还是旧窗口的：等新读数，别拿旧的百分比算今天。
+            if weekly is not None and (
+                weekly.resets_at is None or weekly.resets_at <= self._clock()
+            ):
                 weekly = None
             current = self._days.get(world_id)
             if current is not None and current.day_start != day_start.isoformat():

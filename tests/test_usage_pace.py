@@ -123,6 +123,13 @@ class PacerTests(unittest.TestCase):
     def test_a_reading_without_a_reset_time_is_no_reading(self):
         self.assertEqual(self.plan(quota=reading(resets_at=None)).source, SOURCE_FALLBACK)
 
+    def test_a_reading_from_a_window_that_already_ended_waits_for_the_next_one(self):
+        ended = reading(weekly=95, resets_at=NOW - timedelta(minutes=1))
+        first = self.plan(quota=ended)
+        self.assertEqual((first.target, first.source), (FALLBACK_PER_DAY, SOURCE_FALLBACK))
+        self.assertEqual(self.plan(quota=reading()).target, 321)
+        self.assertEqual(self.plan(quota=ended).target, 321)
+
     def test_the_day_keeps_its_number_when_the_reading_moves_or_goes_away(self):
         first = self.plan(quota=reading())
         self.assertEqual(self.plan(quota=reading(weekly=40), used=90, hours=9), first)
