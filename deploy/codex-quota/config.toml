@@ -9,7 +9,7 @@ approval_policy = "never"
 sandbox_mode = "read-only"
 web_search = "disabled"
 
-# 这个容器用不到任何工具，能关的都关掉。键名按 `codex features list` 核对过（0.177.3）；
+# 这个容器用不到任何工具，能关的都关掉。键名按 `codex features list` 核对过（0.180.0）；
 # 换版本时重新核对。
 [features]
 shell_tool = false
