@@ -510,7 +510,11 @@ class ClockWorker:
                 "cognition_available": bool(cognition.get("available")),
                 "cognition_causes": sorted(causes),
                 # 套餐线路的闸门与额度读数（COG-2）；不走套餐线路的世界是 None。
-                "usage_pause": breaker.status() if breaker is not None else None,
+                "usage_pause": (
+                    {**breaker.status(), "pace": runtime.pace_status}
+                    if breaker is not None
+                    else None
+                ),
             }
 
     @staticmethod

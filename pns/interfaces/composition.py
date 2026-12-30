@@ -85,6 +85,7 @@ from pns.runtime.provider_switch import SWITCH_GATE, ProviderSwitchGate
 from pns.runtime.reload import BOUNDARY
 from pns.runtime.rhythm import RhythmDirector
 from pns.runtime.usage_ledger import (
+    OPERATION_OK,
     OPERATION_TRUNCATED,
     PATH_GENERATION,
     PATH_JUDGE,
@@ -99,6 +100,7 @@ from .usage_meter import MeteredClient, UsageMeter
 from pns.runtime.codex_quota import account_fingerprint
 from pns.runtime.siwc_profile import SiwcSecret, load_profile
 from pns.runtime.usage_breaker import CONTROL_OBSERVE, STATE_FILE, UsageBreaker
+from pns.runtime.usage_pace import PACE_FILE, UsagePacer
 
 # 存档根是**服务器配置**，不是浏览器能传的路径。环境变量在调用时才读，不在
 # 导入时读 —— 导入这个模块不该固化任何一次进程环境的快照。
@@ -107,7 +109,7 @@ DEFAULT_WORLD_ROOT = DATA_DIR / "worlds"
 # 用量账本（COST-1）在存档根的旁边：生产上是 /app/data/usage。
 USAGE_DIR_NAME = "usage"
 # 额度读数文件（COG-2，由单独的容器写）。不设就没有读数。控制方式默认 observe：只在
-# 面板上展示；读数包不包含套餐线路的花费证实之后，才由操作者改成 enforce。
+# 面板上展示；操作者改成 enforce 之后才据此停，并按周额度安排每天的次数（usage_pace）。
 QUOTA_FILE_ENV = "PNS_CODEX_QUOTA_FILE"
 QUOTA_CONTROL_ENV = "PNS_CODEX_QUOTA_CONTROL"
 
@@ -467,12 +469,28 @@ class WorldControlPlane:
                         quota_path=Path(quota_file) if quota_file else None,
                         fingerprint=self._siwc_fingerprint,
                         control=control,
+                        pacer=UsagePacer(
+                            self._usage_ledger.root / PACE_FILE,
+                            calls_since=self._siwc_calls_since,
+                            clock=self._usage_ledger.now,
+                        ),
                     )
                 except ValueError as e:
                     raise AdaptersUnavailable(
                         f"{QUOTA_CONTROL_ENV} 只能是 observe 或 enforce"
                     ) from e
             return self._usage_breaker
+
+    def _siwc_calls_since(self, since: datetime) -> int:
+        """套餐线路从那时起说成了几次。判分跟着生成走，不另数。"""
+        records, _ = self._usage_ledger.read(since)
+        return sum(
+            1
+            for record in records
+            if record.protocol == "openai_siwc"
+            and record.path == PATH_GENERATION
+            and record.operation == OPERATION_OK
+        )
 
     def _siwc_fingerprint(self) -> Optional[str]:
         """套餐线路此刻登着的账号，跟额度读数用同一种指纹。读不到就是 None。"""

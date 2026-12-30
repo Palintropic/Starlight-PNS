@@ -163,6 +163,20 @@ class QuotaReadingModel(BaseModel):
     weekly_percent: Optional[float] = None
 
 
+class UsagePaceModel(BaseModel):
+    """今天安排说几次（COG-2）。`control=observe`、没 Start 时没有。"""
+
+    # 今天一共几次；深夜（世界时间 23:00）之前最多几次；已经用了几次。
+    target: int
+    daytime: int
+    used: int
+    night: bool
+    # 份用完了，在等深夜或明天。
+    holding: bool
+    # quota = 按周额度算的；fallback = 没有可信读数，用固定次数。
+    source: str
+
+
 class UsagePauseModel(BaseModel):
     """ChatGPT 套餐线路的闸门：open / paused / probing，为什么停、下次何时试。"""
 
@@ -173,6 +187,7 @@ class UsagePauseModel(BaseModel):
     # 暂停状态文件读不出来或写不进去：重启后可能记不住这次暂停。
     state_error: bool = False
     quota: Optional[QuotaReadingModel] = None
+    pace: Optional[UsagePaceModel] = None
 
 
 class DriverStatusModel(BaseModel):
