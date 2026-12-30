@@ -520,6 +520,28 @@ export interface WorldDriverStatus {
   cognition_available: boolean;
   /** 认知不可用的全部原因（not_started / operator_paused / fault …）。 */
   cognition_causes: string[];
+  /** ChatGPT 套餐线路的闸门；不走套餐线路的世界是 null，旧服务器没有。 */
+  usage_pause?: UsagePause | null;
+}
+
+/** ChatGPT 套餐线路的闸门（COG-2）。 */
+export interface UsagePause {
+  /** open / paused / probing */
+  state: string;
+  /** usage_limited / not_eligible / failures / quota_blocked / quota_high */
+  reason: string | null;
+  since: string | null;
+  next_probe_at: string | null;
+  state_error: boolean;
+  quota: {
+    /** allowed / blocked / unknown */
+    state: string;
+    /** observe = 只展示；enforce = 会据此暂停 */
+    control: string;
+    read_at: string | null;
+    five_hour_percent: number | null;
+    weekly_percent: number | null;
+  } | null;
 }
 
 /** 「记录安静的分钟」开关（WORLD-1 存档增长设计 §3）。 */
@@ -784,6 +806,7 @@ export type UsageFailure =
   | 'auth'
   | 'payment'
   | 'rate_limited'
+  | 'usage_limited'
   | 'bad_request'
   | 'server'
   | 'network'

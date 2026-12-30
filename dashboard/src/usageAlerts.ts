@@ -22,6 +22,7 @@ export const FAILURE_TEXT: Record<UsageFailure, string> = {
   payment: '欠费（余额不足）',
   auth: 'key 无效或没有权限',
   rate_limited: '被限流',
+  usage_limited: 'ChatGPT 套餐额度到上限',
   bad_request: '请求被拒',
   server: 'provider 服务器出错',
   network: '连不上或超时',

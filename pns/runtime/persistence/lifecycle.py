@@ -163,6 +163,9 @@ class RuntimeAdapters:
     # 提示词缓存续命（COST-2，pns/interfaces/cache_warmer.py）。跟判分器同一档：
     # 是代码和配置，挂在这个世界自己的模型 client 上，存档里不存它。不给就不续。
     warmer: Optional[object] = None
+    # ChatGPT 套餐线路的闸门（COG-2，pns/runtime/usage_breaker.py）。同一个进程里各世界
+    # 共用一个；不走套餐线路就不给。暂停状态在它自己的文件里，不进存档。
+    usage_breaker: Optional[object] = None
     name: str = "autonomy"
 
     def __post_init__(self) -> None:
@@ -246,6 +249,7 @@ class RuntimeAdapters:
             recall_budget=self.recall_budget,
             rhythm=rhythm,
             allowance_renewal=self.allowance_renewal,
+            usage_breaker=self.usage_breaker,
             name=self.name,
         )
         return runtime, gate
