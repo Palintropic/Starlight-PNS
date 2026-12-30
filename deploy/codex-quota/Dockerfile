@@ -24,7 +24,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PNS_CODEX_CONFIG_TEMPLATE=/app/config.toml
 
 # 核对必填构建参数，从 npm 官方包下载 linux-x64 压缩包、核对 sha512 后只提取 codex 二进制。
-# 包名（@openai/codex-linux-x64）与包内二进制路径须按目标版本的真实 tarball 核对。
+# 各平台的二进制是同一个包 @openai/codex 的不同版本号（<版本>-linux-x64）。
 RUN set -eu; \
     if [ -z "${CODEX_VERSION:-}" ] || [ -z "${CODEX_SHA512:-}" ]; then \
         echo "ERROR: build args CODEX_VERSION and CODEX_SHA512 are required (no defaults)" >&2; \
@@ -47,8 +47,8 @@ RUN set -eu; \
         '    expected_digest = bytes.fromhex(expected_sha)' \
         'else:' \
         '    sys.exit("ERROR: CODEX_SHA512 must be 128-char hex or sha512-<base64>")' \
-        'url = f"https://registry.npmjs.org/@openai/codex-linux-x64/-/codex-linux-x64-{version}.tgz"' \
-        'target_member = "package/vendor/x86_64-unknown-linux-musl/codex/codex"' \
+        'url = f"https://registry.npmjs.org/@openai/codex/-/codex-{version}-linux-x64.tgz"' \
+        'target_member = "package/vendor/x86_64-unknown-linux-musl/bin/codex"' \
         'with tempfile.TemporaryDirectory() as tmpdir:' \
         '    tgz_path = os.path.join(tmpdir, "codex.tgz")' \
         '    hasher = hashlib.sha512()' \

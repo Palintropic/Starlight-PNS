@@ -12,11 +12,13 @@ PNS 主容器（`app`）只在叠加 `compose.codex-quota.yaml` 时只读挂载 
 
 `deploy/codex-quota/Dockerfile` 不给 `CODEX_VERSION` 和 `CODEX_SHA512` 设默认值，构建时必须显式传入；缺任何一个或 sha512 对不上都会直接构建失败。
 
-先从 npm 官方元数据核对目标版本和对应的 sha512（支持 128 位十六进制或 npm 的 `sha512-<base64>`）：
+先从 npm 官方元数据取 linux-x64 那一份的 sha512（支持 128 位十六进制或 npm 的 `sha512-<base64>`）。
+2026-12-30 查到 0.180.0 的值是
+`sha512-J4NDVus5omTCK+onN+a8KFUcXmP2ddc3FB/FPikrGQfIU5eJyMZ/5gu5bvp49+9pbbvx2YwO6VDMqmT+arcyQg==`，应当一致：
 
 ```bash
-export CODEX_VERSION="<目标版本号>"
-export CODEX_SHA512="<对应 tarball 的 sha512>"
+export CODEX_VERSION="0.180.0"
+export CODEX_SHA512="$(npm view @openai/codex@${CODEX_VERSION}-linux-x64 dist.integrity)"
 ```
 
 在目标机器（Ubuntu Server，`linux/amd64`）上直接构建：
@@ -49,7 +51,7 @@ gunzip -c starlight-pns-codex-quota.tar.gz | docker load
 
 ## 2. 启动与首次登录
 
-如需通过代理访问 OpenAI，在执行 `docker compose` 前导出 `HTTPS_PROXY`、`HTTP_PROXY`、`NO_PROXY`（未设则传空，不会读 `.env`）。轮询间隔默认 300 秒，可通过 `PNS_CODEX_QUOTA_INTERVAL_SECONDS`（范围 60–3600）调整。
+如需通过代理访问 OpenAI，在执行 `docker compose` 前导出 `HTTPS_PROXY`、`HTTP_PROXY`、`NO_PROXY`（未设则传空，不会读 `.env`）。轮询间隔默认 300 秒，可通过 `PNS_CODEX_QUOTA_INTERVAL_SECONDS`（范围 60–900）调整。
 
 首次启动建议先拉起 `codex-quota` 初始化两个具名卷的属主，再拉起整个叠加栈：
 

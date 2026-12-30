@@ -9,8 +9,15 @@ approval_policy = "never"
 sandbox_mode = "read-only"
 web_search = "disabled"
 
-# 待瑞希按所钉死的 codex 版本核对后再补进 [features] 的开关（不凭猜测写未知键名，
-# 避免新旧版本严格反序列化时直接拒绝启动）：
-#   - 关闭 shell 工具
-#   - 关闭插件 / apps
-#   - 关闭子代理（multi-agent / sub-agents）
+# 这个容器用不到任何工具，能关的都关掉。键名按 `codex features list` 核对过（0.177.3）；
+# 换版本时重新核对。
+[features]
+shell_tool = false
+apps = false
+plugins = false
+hooks = false
+multi_agent = false
+browser_use = false
+computer_use = false
+image_generation = false
+daemon_auto_start = false

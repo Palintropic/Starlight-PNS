@@ -61,8 +61,10 @@ COPY --from=dashboard --chown=10001:10001 /build/dist ./dashboard/dist
 
 # 运行时数据的挂载点。镜像里是空目录且归应用用户所有——具名卷首次挂载时
 # Docker 会继承这份属主，所以非 root 的进程直接就能写。
-RUN mkdir -p /app/data /app/history \
-    && chown 10001:10001 /app/data /app/history
+# /app/quota 只在叠加 compose.codex-quota.yaml 时才挂卷；先建好，谁先启动属主都对。
+RUN mkdir -p /app/data /app/history /app/quota \
+    && chown 10001:10001 /app/data /app/history /app/quota \
+    && chmod 0700 /app/quota
 
 USER 10001:10001
 

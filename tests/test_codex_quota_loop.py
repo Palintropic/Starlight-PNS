@@ -106,9 +106,9 @@ class IntervalConfigTests(unittest.TestCase):
         )
         self.assertEqual(
             codex_quota_loop.parse_interval_seconds(
-                {"PNS_CODEX_QUOTA_INTERVAL_SECONDS": "3600"}
+                {"PNS_CODEX_QUOTA_INTERVAL_SECONDS": "900"}
             ),
-            3600,
+            900,
         )
 
     def test_invalid_interval_exits_with_fixed_message_without_echoing_value(self):
@@ -116,7 +116,7 @@ class IntervalConfigTests(unittest.TestCase):
             "",
             "   ",
             "59",
-            "3601",
+            "901",
             "0",
             "-300",
             "300.5",

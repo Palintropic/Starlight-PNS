@@ -42,7 +42,8 @@ from pns.runtime.codex_quota import (  # noqa: E402
 
 DEFAULT_INTERVAL_SECONDS = 300
 MIN_INTERVAL_SECONDS = 60
-MAX_INTERVAL_SECONDS = 3600
+# 比健康检查的 20 分钟短，留出错开和一次失败的余量。
+MAX_INTERVAL_SECONDS = 900
 MAX_JITTER_SECONDS = 30.0
 MAX_BACKOFF_SECONDS = 1800
 HEALTHCHECK_MAX_AGE = timedelta(minutes=20)
@@ -54,7 +55,7 @@ CODEX_HOME_ENV_NAME = "CODEX_HOME"
 CONFIG_TEMPLATE_ENV_NAME = "PNS_CODEX_CONFIG_TEMPLATE"
 
 INVALID_INTERVAL_MESSAGE = (
-    "codex-quota-loop config error: PNS_CODEX_QUOTA_INTERVAL_SECONDS must be an integer between 60 and 3600"
+    "codex-quota-loop config error: PNS_CODEX_QUOTA_INTERVAL_SECONDS must be an integer between 60 and 900"
 )
 CONFIG_SYNC_ERROR_MESSAGE = (
     "codex-quota-loop config error: failed to sync config.toml into CODEX_HOME"
@@ -78,7 +79,7 @@ def parse_interval_seconds(
     *,
     override: Optional[str] = None,
 ) -> int:
-    """解析并校验轮询基准间隔（60–3600 秒）；不合法时抛固定文案错误。"""
+    """解析并校验轮询基准间隔（60–900 秒）；不合法时抛固定文案错误。"""
     source = os.environ if env is None else env
     raw = override if override is not None else source.get(INTERVAL_ENV_NAME)
     if raw is None:
