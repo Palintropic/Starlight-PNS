@@ -1,0 +1,16 @@
+# Codex 读额度容器的固定配置。
+# 启动时由 scripts/codex_quota_loop.py 原子覆盖进 $CODEX_HOME/config.toml。
+#
+# 无桌面密钥环的最小容器必须把登录凭据存文件（$CODEX_HOME/auth.json）。
+cli_auth_credentials_store = "file"
+
+# 兜底收紧运行面：本容器只调 account/read 与 account/rateLimits/read，不开对话。
+approval_policy = "never"
+sandbox_mode = "read-only"
+web_search = "disabled"
+
+# 待瑞希按所钉死的 codex 版本核对后再补进 [features] 的开关（不凭猜测写未知键名，
+# 避免新旧版本严格反序列化时直接拒绝启动）：
+#   - 关闭 shell 工具
+#   - 关闭插件 / apps
+#   - 关闭子代理（multi-agent / sub-agents）

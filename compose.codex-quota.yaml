@@ -1,0 +1,76 @@
+# Starlight-PNS Codex 读额度容器叠加文件
+#
+# 只在显式叠加时生效：
+#   docker compose -f compose.yaml -f compose.codex-quota.yaml ...
+# 单独运行 compose.yaml 时本文件不参与，主服务一切照旧。
+#
+# 安全边界：
+#   - codex-quota 只挂自己的令牌卷（pns-codex-home）和共享读数卷（pns-codex-quota），
+#     不挂 pns-data / pns-history，不读 .env，不开端口。
+#   - app 只读挂载 pns-codex-quota，不挂令牌卷，也不 depends_on codex-quota，
+#     确保读额度容器未登录或不健康时绝不阻塞 PNS 启动。
+
+services:
+  app:
+    environment:
+      PNS_CODEX_QUOTA_FILE: /app/quota/codex_quota.json
+    volumes:
+      - pns-codex-quota:/app/quota:ro
+
+  codex-quota:
+    build:
+      context: .
+      dockerfile: deploy/codex-quota/Dockerfile
+      args:
+        - CODEX_VERSION
+        - CODEX_SHA512
+    image: starlight-pns-codex-quota:local
+    container_name: starlight-pns-codex-quota
+    user: "10001:10001"
+    init: true
+    restart: unless-stopped
+
+    environment:
+      CODEX_HOME: /app/codex-home
+      PNS_CODEX_QUOTA_FILE: /app/quota/codex_quota.json
+      PNS_CODEX_QUOTA_INTERVAL_SECONDS: "${PNS_CODEX_QUOTA_INTERVAL_SECONDS-300}"
+      HTTPS_PROXY: "${HTTPS_PROXY:-}"
+      HTTP_PROXY: "${HTTP_PROXY:-}"
+      NO_PROXY: "${NO_PROXY:-}"
+
+    volumes:
+      - pns-codex-home:/app/codex-home
+      - pns-codex-quota:/app/quota
+
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /work:size=16m,mode=0700,uid=10001,gid=10001
+
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    mem_limit: 512m
+    # cgroups pids 计数包含线程；Tokio 在多核机上会开一组工作线程，128 足以限制异常派生。
+    pids_limit: 128
+
+    stop_grace_period: 10s
+
+    healthcheck:
+      test: ["CMD", "python", "/app/scripts/codex_quota_loop.py", "--healthcheck"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 900s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  pns-codex-home:
+  pns-codex-quota:
