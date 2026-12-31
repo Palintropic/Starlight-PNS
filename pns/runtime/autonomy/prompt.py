@@ -29,7 +29,7 @@
 #      的消息会被 Agency 引擎原样写进 detail，跟着存档一起落盘、再从 API 交
 #      出去。原始异常留在 __cause__ 里，谁在服务器侧调试谁自己去看。
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import Callable, List, Mapping, Optional, Sequence, Tuple
 
@@ -53,6 +53,10 @@ PROMPT_FAILURE = _FailureReason.PROMPT.value
 # 一份无限长的情境会把一次生成的成本变成世界活跃度的函数。
 MAX_OBSERVED_LINES = 12
 MAX_RECALLED_LINES = 8
+
+# 当面聊到这么久、或者句数多过上面列得出的，才告诉角色聊了多久：最近几句里看不出
+# 这一场已经多长（12-30 奏和真冬围着同一段曲子说了快三个小时）。
+LONG_TALK = timedelta(minutes=20)
 
 _ACTIVITY_LABELS = {
     "unspecified": "未指定（不要根据职业、地点或习惯猜测具体活动）",
@@ -80,10 +84,13 @@ _HANDS_ON_ACTIVITIES = frozenset(
     {"drawing", "composing", "editing_video", "writing_lyrics", "working_part_time"}
 )
 
-_QUIET_ALONE = (
-    "一个人待着的时候，大多数时刻"
-    "人是不出声的。如果这一刻没有自然开口的必要，或者想说的跟刚才差不多，"
-    "只输出 <ABSTAIN>。"
+_QUIET_ALONE = "一个人待着的时候，大多数时刻人是不出声的。"
+_QUIET_TOGETHER = (
+    "跟别人待在一起时也不用为了不冷场找话说，各做各的、安静一会儿很平常；"
+    "真有想说的，还是照常说。对方在等你回答的时候照常回答。"
+)
+_NOTHING_TO_SAY = (
+    "如果这一刻没有自然开口的必要，或者想说的跟刚才差不多，只输出 <ABSTAIN>。"
 )
 # 10-09 维护者的原话：自己剪视频时会念叨"这里剪一下，这里做个代理"。原来那句
 # 对所有独处的人都说"不出声"，模型照做，于是干活的人也一声不吭。
@@ -260,6 +267,18 @@ def _mutters_at_work(context: GenerationContext) -> bool:
     )
 
 
+def _long_talk(context: GenerationContext, max_observed: int) -> bool:
+    """当面跟别人聊久了没有。线上频道的写法没有试过，先不动。"""
+    if (
+        context.action_id is not ActionId.SPEAK_HERE
+        or not context.co_located_characters
+        or context.talk_here is None
+    ):
+        return False
+    since, count = context.talk_here
+    return context.now - since >= LONG_TALK or count > max_observed
+
+
 def _action_line(context: GenerationContext, channels) -> str:
     """这一刻要做的那个动作，说成角色听得懂的一句话。
 
@@ -325,6 +344,7 @@ def render_situation(
     if view is None:
         view = build_world_view(context, channels=channels)
 
+    long_talk = _long_talk(context, max_observed)
     parts: List[str] = [
         # 只读这个角色自己的位置与频道 —— 问它别人在哪，这份投影会抛错。
         "【此刻】" + render_world_context(view, context.character_id)
@@ -487,6 +507,14 @@ def render_situation(
         # ActivationCue.from_due() 那道白名单就已经被挡在外面了。
         parts.append(f"【此刻你心里的事】{cue}")
 
+    if long_talk:
+        since, count = context.talk_here
+        parts.append(
+            f"【你们已经聊了多久】在这里断断续续说了 {_span(context.now - since)}，"
+            f"一共 {count} 句"
+            + ("；上面只列出最近的几句。" if count > max_observed else "。")
+        )
+
     parts.append(_action_line(context, channels))
     parts.append(
         "【输出语言与事实边界】\n"
@@ -498,7 +526,15 @@ def render_situation(
         "上面那些台词里的停顿和省略号，只是说话那一刻的样子，不是谁的口头禅。"
         "照你自己平时的说话习惯开口，别跟着别人、也别跟着过去的自己越说越碎。"
         "不要把你自己刚说过的意思换个说法再说一遍。"
-        + (_MUTTER_AT_WORK if _mutters_at_work(context) else _QUIET_ALONE)
+        + (
+            _MUTTER_AT_WORK
+            if _mutters_at_work(context)
+            # 只在聊久了、又是自己起头时说。一直挂着的话，静下来以后也在劝人别开口
+            # （1-1 试演有一场从此不说话）；接话时也说的话，刚被搭话就不理人（12-31）。
+            else _QUIET_ALONE
+            + (_QUIET_TOGETHER if long_talk and not context.replying else "")
+            + _NOTHING_TO_SAY
+        )
         + "否则只输出你要说的那一句话本身：不要旁白、不要动作"
         "描写、不要加你自己的名字前缀，也不要解释你为什么这么说。"
     )
@@ -511,6 +547,13 @@ def render_situation(
             "不是道别就不要加。"
         )
     return "\n\n".join(parts)
+
+
+def _span(length: timedelta) -> str:
+    hours, minutes = divmod(int(length.total_seconds() // 60), 60)
+    if not hours:
+        return f"{minutes} 分钟"
+    return f"{hours} 小时 {minutes} 分钟" if minutes else f"{hours} 小时"
 
 
 def _ago(then: datetime, now: datetime) -> str:

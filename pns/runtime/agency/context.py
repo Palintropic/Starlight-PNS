@@ -125,6 +125,9 @@ class AgencyContext:
     # 此刻这个角色的观察里，哪些台词是说话人自己标明的告别（FIX-62）。
     # 只含这个角色已经观察到的事件 ID，不带任何别的东西。
     farewell_event_ids: frozenset = frozenset()
+    # 这个地点断断续续聊到现在的这一场：(第一句的时刻, 一共几句)。也是在观察被
+    # 裁剪之前派生的。只数说话，不判断是不是同一个话题；没在聊就是 None。
+    talk_here: Optional[Tuple[datetime, int]] = None
 
     def has_legal(self, action_id, target_id: Optional[str] = None) -> bool:
         candidate = LegalAction(action_id=action_id, target_id=target_id)
@@ -172,6 +175,11 @@ class AgencyContext:
                 else None
             ),
             "farewell_event_ids": sorted(self.farewell_event_ids),
+            "talk_here": (
+                {"since": self.talk_here[0].isoformat(), "lines": self.talk_here[1]}
+                if self.talk_here is not None
+                else None
+            ),
         }
 
 
@@ -240,6 +248,32 @@ def recent_departures(
     return tuple(found)
 
 
+# 两句话隔得比这久，就算上一场已经散了，从后面那句重新数。
+TALK_GAP = timedelta(minutes=30)
+
+
+def talk_here(
+    observations: Sequence[Observation], *, location_id: Optional[str], now: datetime
+) -> Optional[Tuple[datetime, int]]:
+    """从自己的完整观察里，数出此刻这个地点断断续续聊了多久、多少句。
+
+    从最近一句往回数，碰到隔得比 TALK_GAP 久的就停。
+    """
+    if location_id is None:
+        return None
+    since, lines = now, 0
+    for observation in reversed(observations):
+        if since - observation.observed_at > TALK_GAP:
+            break
+        perceived = observation.perceived
+        if (
+            perceived.get("type") == EventType.DIALOGUE_SPOKEN.value
+            and perceived.get("location_id") == location_id
+        ):
+            since, lines = observation.observed_at, lines + 1
+    return (since, lines) if lines else None
+
+
 def build_agency_context(
     world: WorldState,
     character_id: str,
@@ -289,6 +323,8 @@ def build_agency_context(
         co_located=co_located,
         now=world.clock,
     )
+
+    talk = talk_here(own, location_id=location_id, now=world.clock)
 
     observations_truncated = False
     if max_observations is not None and len(own) > max_observations:
@@ -342,6 +378,7 @@ def build_agency_context(
         legal_actions_truncated=truncated,
         observations_truncated=observations_truncated,
         recent_departures=departures,
+        talk_here=talk,
         picshare_target_snapshots=frozen_snapshots,
     )
 
@@ -350,9 +387,11 @@ __all__ = [
     "AgencyContext",
     "AgencyContextError",
     "RECENT_DEPARTURE_WINDOW",
+    "TALK_GAP",
     "UPCOMING_ROUTINE_HORIZON",
     "UpcomingRoutine",
     "upcoming_routine",
     "build_agency_context",
     "recent_departures",
+    "talk_here",
 ]
