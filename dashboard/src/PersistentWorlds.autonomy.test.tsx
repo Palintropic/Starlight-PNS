@@ -213,6 +213,36 @@ describe('认知开关与世界时钟', () => {
     expect(screen.getByText(/今天安排 320 次，23:00 前最多 160 次，已用 160 次/)).toBeTruthy();
   });
 
+  it('白天这一段放出的用完了：说下一段几点，不说成白天全用完', async () => {
+    stubMountFetches();
+    vi.spyOn(api, 'fetchPersistentWorlds').mockResolvedValue({
+      worlds: [
+        world('yoake-mae', {
+          autonomy: driver('yoake-mae', 'running', {
+            cognition_available: false,
+            cognition_causes: ['fault'],
+            usage_pause: {
+              state: 'open',
+              reason: null,
+              since: null,
+              next_probe_at: null,
+              state_error: false,
+              quota: null,
+              pace: {
+                target: 320, daytime: 160, released: 54, used: 54, night: false, holding: true,
+                resumes_at: '2026-12-31T11:00:00', source: 'quota',
+              },
+            },
+          }),
+        }),
+      ],
+    });
+    renderAs(OPERATOR, <PersistentWorlds />);
+    expect((await screen.findAllByText('这一段的份用完了，11:00 再开')).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole('button', { expanded: false }));
+    expect(screen.getByText(/23:00 前最多 160 次，现在放到 54 次，已用 54 次/)).toBeTruthy();
+  });
+
   it('每天续额的授权用完了：说几点续，并且给的是「停止认知」', async () => {
     stubMountFetches();
     vi.spyOn(api, 'fetchPersistentWorlds').mockResolvedValue({

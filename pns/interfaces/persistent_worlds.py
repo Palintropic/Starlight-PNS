@@ -166,13 +166,15 @@ class QuotaReadingModel(BaseModel):
 class UsagePaceModel(BaseModel):
     """今天安排说几次（COG-2）。`control=observe`、没 Start 时没有。"""
 
-    # 今天一共几次；深夜（世界时间 23:00）之前最多几次；已经用了几次。
+    # 今天一共几次；深夜（世界时间 23:00）之前最多几次；到此刻放出几次；已经用了几次。
     target: int
     daytime: int
+    released: int
     used: int
     night: bool
-    # 份用完了，在等深夜或明天。
+    # 放出的用完了，在等下一段、深夜或明天；resumes_at 是等到什么时候（世界时间）。
     holding: bool
+    resumes_at: Optional[str] = None
     # quota = 按周额度算的；fallback = 没有可信读数，用固定次数。
     source: str
 

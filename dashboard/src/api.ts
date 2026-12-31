@@ -547,10 +547,14 @@ export interface UsagePause {
     target: number;
     /** 世界时间 23:00 之前最多几次。 */
     daytime: number;
+    /** 到此刻一共放出几次。旧服务器没有这项和 resumes_at。 */
+    released?: number;
     used: number;
     night: boolean;
-    /** 份用完了，在等深夜或明天。 */
+    /** 放出的用完了，在等下一段、深夜或明天。 */
     holding: boolean;
+    /** 等到什么时候（世界时间）；没在等是 null。 */
+    resumes_at?: string | null;
     /** quota = 按周额度算；fallback = 没有可信读数，用固定次数。 */
     source: string;
   } | null;

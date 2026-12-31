@@ -100,7 +100,10 @@ function pacedOut(driver: WorldDriverStatus): string | null {
   const pause = driver.usage_pause;
   if (!pause?.pace?.holding || pause.state !== 'open' || driver.clock_state === 'faulted') return null;
   if (driver.cognition_causes.some((cause) => cause !== 'fault')) return null;
-  return pause.pace.night ? '今天的份用完了，明天 05:00 再开' : '白天的份用完了，23:00 再开';
+  const { night, used, daytime, resumes_at: resumesAt } = pause.pace;
+  if (night) return '今天的份用完了，明天 05:00 再开';
+  if (used < daytime && resumesAt) return `这一段的份用完了，${resumesAt.slice(11, 16)} 再开`;
+  return '白天的份用完了，23:00 再开';
 }
 
 function describeDriver(driver: WorldDriverStatus | null): { label: string; tone: string } {
@@ -174,7 +177,9 @@ function describePause(pause: UsagePause): string {
     parts.push(
       `今天安排 ${pace.target} 次` +
         (pace.source === 'fallback' ? '（读不到额度，按固定次数）' : '') +
-        `，23:00 前最多 ${pace.daytime} 次，已用 ${pace.used} 次`,
+        `，23:00 前最多 ${pace.daytime} 次` +
+        (!pace.night && pace.released !== undefined ? `，现在放到 ${pace.released} 次` : '') +
+        `，已用 ${pace.used} 次`,
     );
   }
   return parts.join('，');

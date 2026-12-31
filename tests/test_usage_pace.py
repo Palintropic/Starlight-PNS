@@ -3,7 +3,7 @@
 # 守的线：
 #   1. 只会比操作员填的 N 少，不会多；一天中间重算不多给一整天的份；
 #   2. 没有可信读数时用固定次数；刚读到、或周窗换了才重算；重启不重算；
-#   3. 世界时间 23:00 之前最多用一半，23:00 自动再开，05:00 换新的一天；
+#   3. 世界时间 23:00 之前最多用一半，分段放出；23:00 自动再开，05:00 换新的一天；
 #   4. 停着的时候一个请求都不发；只展示（observe）时完全不管。
 #
 # 运行: python -m unittest tests.test_usage_pace
@@ -34,7 +34,9 @@ from pns.runtime.usage_pace import (
     SOURCE_QUOTA,
     UsagePacer,
     day_target,
+    daytime_released,
     is_night,
+    next_release,
 )
 from pns.runtime.usage_ledger import (
     CODE_USAGE_LIMIT,
@@ -43,7 +45,7 @@ from pns.runtime.usage_ledger import (
     UsageLedger,
 )
 from tests.test_clock_worker import FAST, wait_for
-from tests.test_usage_breaker import BreakerCase, PlanWorldCase, ScriptedPlan
+from tests.test_usage_breaker import BreakerCase, PlanWorldCase, ScriptedPlan, _cold_clock
 
 NOW = datetime(2026, 12, 31, 20, 0, tzinfo=timezone.utc)
 DAY_START = datetime(2026, 12, 31, 5, 0)
@@ -91,6 +93,39 @@ class TargetTests(unittest.TestCase):
         ):
             with self.subTest(clock=clock):
                 self.assertEqual(is_night(clock, DAY_END), night)
+
+
+class ReleaseTests(unittest.TestCase):
+    def at(self, hours):
+        return DAY_START + timedelta(hours=hours)
+
+    def released(self, daytime, hours):
+        return daytime_released(daytime, self.at(hours), DAY_END)
+
+    def test_the_daytime_share_opens_every_two_hours_and_is_all_out_by_the_last_one(self):
+        self.assertEqual(
+            [self.released(105, hours) for hours in range(0, 18, 2)],
+            [12, 24, 35, 47, 59, 70, 82, 94, 105])
+        self.assertEqual(self.released(105, 1.99), 12)
+        self.assertEqual(self.released(105, 17.99), 105)
+
+    def test_a_small_share_is_never_rounded_away(self):
+        self.assertEqual([self.released(2, h) for h in (0, 7.9, 8, 17)], [1, 1, 2, 2])
+        self.assertEqual(self.released(0, 17), 0)
+
+    def test_the_next_release_is_the_first_one_that_adds_something(self):
+        for daytime, used, hours, expected in (
+            (105, 12, 0.5, 2),
+            (105, 12, 2, 4),
+            (105, 40, 0.5, 6),  # 一次重算把安排调小了：要等到放出的超过已用的
+            (2, 1, 0, 8),
+            (105, 105, 6, 18),
+            (105, 94, 16, 18),
+            (0, 0, 3, 18),
+        ):
+            with self.subTest(daytime=daytime, used=used, hours=hours):
+                self.assertEqual(
+                    next_release(daytime, used, self.at(hours), DAY_END), self.at(expected))
 
 
 class PacerTests(unittest.TestCase):
@@ -184,6 +219,10 @@ class PacedWorldCase(PlanWorldCase):
     def pace(self, world):
         return world.clock_worker.status()["usage_pause"]["pace"]
 
+    @staticmethod
+    def minute(minutes):
+        return (_cold_clock() + timedelta(minutes=minutes)).isoformat()
+
     def wake_many(self, world, prefix, minutes):
         for index, minute in enumerate(minutes):
             self.wake(world, f"{prefix}{index}", minute, "mizuki" if index % 2 else "ena")
@@ -198,8 +237,8 @@ class PacedWorldTests(PacedWorldCase):
         self.assertIs(self.record(world, "day3").outcome, AgencyOutcome.REJECTED_UNAVAILABLE)
         wait_for(lambda: self.pace(world)["holding"], what="白天的份用完")
         self.assertEqual(self.pace(world), {
-            "target": 4, "daytime": 2, "used": 2, "night": False, "holding": True,
-            "source": SOURCE_FALLBACK})
+            "target": 4, "daytime": 2, "released": 2, "used": 2, "night": False, "holding": True,
+            "resumes_at": self.minute(240), "source": SOURCE_FALLBACK})
         self.assertEqual(self.breaker.state, "open")
 
         self.go(world, 241)
@@ -213,7 +252,28 @@ class PacedWorldTests(PacedWorldCase):
         wait_for(lambda: self.pace(world)["used"] == 0, what="新的一天")
         self.wake_many(world, "next", (610, 620, 630))
         self.go(world, 640)
-        self.assertEqual(self.plan.calls, 6)
+        self.assertEqual(self.plan.calls, 5, "新的一天从第一段放起，不是一早就给一整半")
+
+    def test_the_morning_cannot_spend_the_whole_daytime_share(self):
+        with patch("pns.runtime.usage_pace.FALLBACK_PER_DAY", 36):  # 白天 18，每段 2
+            world = self.open_siwc()
+            self.go(world, 602)  # 05:02，第一段
+            wait_for(lambda: self.pace(world)["used"] == 0, what="新的一天")
+            self.wake_many(world, "a", (610, 620, 630, 640))
+            self.go(world, 650)
+            self.assertEqual(self.plan.calls, 2)
+            self.assertIs(self.record(world, "a3").outcome, AgencyOutcome.REJECTED_UNAVAILABLE)
+            wait_for(lambda: self.pace(world)["holding"], what="第一段用完")
+            self.assertEqual(self.pace(world)["resumes_at"], self.minute(720))
+
+            self.go(world, 721)
+            wait_for(lambda: not self.pace(world)["holding"], what="07:00 放出第二段")
+            self.assertIsNone(self.pace(world)["resumes_at"])
+            self.go(world, 841)  # 第二段没用，留到第三段
+            wait_for(lambda: self.pace(world)["released"] == 6, what="09:00 放出第三段")
+            self.wake_many(world, "b", (850, 855, 860, 865, 870))
+            self.go(world, 880)
+            self.assertEqual(self.plan.calls, 6)
 
     def test_the_operators_number_is_the_ceiling(self):
         world = self.open_siwc(allowance=2)

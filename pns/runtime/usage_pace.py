@@ -10,6 +10,8 @@
 # 误差大，先用一个偏高的起始值。别的程序也在用这个号的话，算出来的单价会偏高、次数
 # 偏少，方向是安全的。
 #
+# 白天的份分段放出（RELEASE_EVERY），免得一早就说完、之后整天没声。
+#
 # 几条约束：
 #
 #   * 同一个世界日里次数不变，除非一直没读数、刚读到，或周额度窗换了一个。公式里带
@@ -51,6 +53,9 @@ WINDOW_MOVED = timedelta(hours=1)
 # 世界时间 23:00 到次日边界（05:00）是深夜；在那之前最多用掉今天的这个比例。
 NIGHT_FROM = time(23, 0)
 DAYTIME_SHARE = 0.5
+# 白天的份每隔这么久放出一段，没用完的留着往后用。分段而不是匀速滴，是为了一段对话
+# 能接着说完；段太长又会一早说完、之后整天没声。
+RELEASE_EVERY = timedelta(hours=2)
 
 
 @dataclass(frozen=True)
@@ -80,10 +85,32 @@ def daytime_share(target: int) -> int:
     return int(target * DAYTIME_SHARE)
 
 
+def _evening(day_end: datetime) -> datetime:
+    return datetime.combine(day_end.date() - DAY, NIGHT_FROM)
+
+
 def is_night(clock: datetime, day_end: datetime) -> bool:
     """`day_end` 是这个世界日结束的边界；它前一晚的 NIGHT_FROM 起算深夜。"""
-    evening = datetime.combine(day_end.date() - DAY, NIGHT_FROM)
-    return clock >= evening
+    return clock >= _evening(day_end)
+
+
+def daytime_released(daytime: int, clock: datetime, day_end: datetime) -> int:
+    """深夜之前，到此刻为止一共放出几次（含已用的）。一天开头就有第一段。"""
+    start = day_end - DAY
+    segments = -((start - _evening(day_end)) // RELEASE_EVERY)
+    opened = max(1, min(segments, (clock - start) // RELEASE_EVERY + 1))
+    return -(-daytime * opened // segments)
+
+
+def next_release(daytime: int, used: int, clock: datetime, day_end: datetime) -> datetime:
+    """白天已用 `used` 次，下一次有得用是什么时候（世界时间）；没有了就是深夜开始。"""
+    start, evening = day_end - DAY, _evening(day_end)
+    at = start + ((clock - start) // RELEASE_EVERY + 1) * RELEASE_EVERY
+    while at < evening:
+        if daytime_released(daytime, at, day_end) > used:
+            return at
+        at += RELEASE_EVERY
+    return evening
 
 
 def percent_per_call(weekly_percent: float, calls: int) -> float:
@@ -222,6 +249,8 @@ __all__ = [
     "DayPace",
     "UsagePacer",
     "day_target",
+    "daytime_released",
     "daytime_share",
     "is_night",
+    "next_release",
 ]
