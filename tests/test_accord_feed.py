@@ -33,7 +33,7 @@ for _path in (str(REPO_ROOT), str(REPO_ROOT / "scripts"), str(REPO_ROOT / "tests
 from fastapi.testclient import TestClient  # noqa: E402
 
 from accounts_support import cheap_store  # noqa: E402
-from pns.integrations.accord.feed import Cursor, CursorError, _LineChain  # noqa: E402
+from pns.integrations.accord.feed import Cursor, CursorError, FeedSession, _LineChain  # noqa: E402
 from pns.interfaces.accord import ENV_ACCORD_FEED, FeedSettings  # noqa: E402
 from pns.interfaces.app import create_app  # noqa: E402
 from pns.interfaces.composition import WorldControlPlane  # noqa: E402
@@ -426,19 +426,25 @@ class StreamTests(FeedTestCase):
             recheck_seconds=1.0, lifetime_seconds=2.0,
         )
         expected = [f"第 {i} 句" for i in range(200)]
-        started = threading.Event()
+        # 没带游标的流从 hello 那一刻起算，之前说的不补：等它真的打过招呼再开口。
+        greeted = threading.Event()
+        greet = FeedSession._greet
+
+        def greet_then_tell(session, world):
+            messages = greet(session, world)
+            greeted.set()
+            return messages
 
         def talk():
-            started.wait(5)
-            time.sleep(0.1)
+            greeted.wait(5)
             for text in expected:
                 self.say(text)
                 time.sleep(0.002)
 
         thread = threading.Thread(target=talk)
-        thread.start()
-        started.set()
-        messages = self.messages()
+        with patch.object(FeedSession, "_greet", greet_then_tell):
+            thread.start()
+            messages = self.messages()
         thread.join()
         self.assertEqual(messages[0][1], "hello")
         self.assertEqual(lines_of(messages), expected)
