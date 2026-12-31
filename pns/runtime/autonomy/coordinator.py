@@ -89,7 +89,7 @@ from pns.runtime.formal_world import (
 from pns.runtime.agency.context import upcoming_routine
 from pns.runtime.rhythm import RhythmDirector
 from pns.runtime.scheduler import PersistentScheduler
-from pns.runtime.usage_pace import daytime_share, is_night
+from pns.runtime.usage_pace import daytime_released, daytime_share, is_night, next_release
 from pns.world.occasions import describe_today
 
 # 已经是这些原因时 Stop 什么都不写：授权本来就没开，或已经关了。
@@ -698,7 +698,7 @@ class AutonomousRuntime:
         return self._pace
 
     def _plan_pace(self) -> Optional[Dict]:
-        """今天安排几次、深夜之前最多几次、此刻是不是该等。没有安排时是 None。"""
+        """今天安排几次、深夜之前最多几次、到此刻放出几次、是不是该等。没有安排时是 None。"""
         breaker, timeline = self._usage_breaker, self._state.cognition
         pacer = breaker.pacer if breaker is not None else None
         if pacer is None or timeline is None:
@@ -720,17 +720,24 @@ class AutonomousRuntime:
         target = min(pace.target, current.daily_allowance)
         daytime = daytime_share(target)
         night = is_night(self.clock, end)
+        released = target if night else daytime_released(daytime, self.clock, end)
+        holding = used >= released
+        resumes = None
+        if holding:
+            resumes = end if night else next_release(daytime, used, self.clock, end)
         return {
             "target": target,
             "daytime": daytime,
+            "released": released,
             "used": used,
             "night": night,
-            "holding": used >= (target if night else daytime),
+            "holding": holding,
+            "resumes_at": resumes.isoformat() if resumes is not None else None,
             "source": pace.source,
         }
 
     def _sync_pace(self, wall: Optional[datetime] = None, *, may_clear: bool = True) -> None:
-        """今天（或白天）的次数用完就停下，到点再开。调用方持着闸门。
+        """今天（或白天到此刻放出）的次数用完就停下，到点再开。调用方持着闸门。
 
         处理每条到期之前也要问一次：一轮里可能连着处理好几条，只在轮初问会超。
         只数已经落账的次数，跟每日上限一样：一个世界只有时钟 worker 一个线程在逐条处理。
