@@ -39,6 +39,7 @@ from . import accord, accounts_api
 from . import auth as auth_routes
 from . import config, health, persistent_worlds, provider_api, review, simulate, usage, world
 from .accounts import AccountError, AccountStore
+from .body_limit import BodyLimitMiddleware
 from .composition import AutonomySettings, WorldControlPlane
 from .paths import ACCOUNTS_DB_FILE, DASHBOARD_DIST
 from .recheck import RecheckSlots
@@ -344,6 +345,9 @@ def create_app(
     # /readyz 的正文。启动那一刻就定下来，健康检查因此不需要碰任何磁盘。
     # `auth_required` 取自 auth 而不是 settings：账户库里有人也算要凭据。
     app.state.readiness = {**auth.public_dict(), "dashboard": dist.exists()}
+
+    # 后加的中间件在外层，所以请求体上限在鉴权里面。
+    app.add_middleware(BodyLimitMiddleware)
 
     # 鉴权包在**整个**应用外面，而不是挂在某几个路由上：它要在路由匹配和
     # 请求体解析之前决定放不放行，而且要同时管住 WebSocket。默认拒绝，公开

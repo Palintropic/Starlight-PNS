@@ -8,7 +8,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from oobe import ENV_FILE, PROVIDERS, write_env
+from oobe import ENV_FILE, PROVIDERS, check_env_value, write_env
 from pns.runtime import content_registry
 from pns.runtime.provider_settings import (
     API_FORMAT_SIWC,
@@ -85,6 +85,11 @@ def post_config(payload: ConfigPayload):
 
     generator_model = payload.generator_model or payload.model
     evaluator_model = payload.evaluator_model or payload.model
+    try:
+        for field in ("model", "api_key", "generator_model", "evaluator_model"):
+            check_env_value(field, getattr(payload, field) or "")
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
 
     # .env 属于 reloadable configuration：写盘 + 重载作为一次事务，没生效就把
     # .env 原子恢复成写之前的样子，免得下次重启读到一份没人验证过的配置。

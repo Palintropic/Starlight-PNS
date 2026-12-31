@@ -32,7 +32,7 @@ prepare_production_data(app)
 if __name__ == "__main__":
     import uvicorn
 
-    host = os.environ.get("PNS_HOST", "0.0.0.0")
+    host = os.environ.get("PNS_HOST") or app.state.deployment.default_host
     port = int(os.environ.get("PORT", 7860))
     # 优雅停机的连接等待上限。它必须**小于** Compose 的 stop_grace_period，
     # 否则容器会在应用还没走到最后一次 checkpoint 之前就被 SIGKILL——那等于
