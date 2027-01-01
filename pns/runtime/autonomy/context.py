@@ -25,6 +25,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from pns.models.arrangement import ARRANGEMENT_PREFIX
 from pns.models.action import ActionId, LegalAction
+from pns.models.cognition import REPLY_ACTIVATION_PREFIX
 from pns.models.frozen import freeze_json_value, thaw_json_value
 from pns.models.observation import Observation
 from pns.models.picshare import PicshareError, decode_reply_target
@@ -273,6 +274,10 @@ class GenerationContext:
     # FIX-62：observations 里哪几条（下标）是说话人标明的告别。用下标不用事件
     # ID：事件 ID 是系统侧身份，不进生成上下文。
     farewell_observations: Tuple[int, ...] = ()
+    # 此刻这个地点断断续续聊到现在的这一场：(第一句的时刻, 一共几句)，没有就是 None。
+    talk_here: Optional[Tuple[datetime, int]] = None
+    # 这次是接别人刚说的那句，还是自己起头。只有这一个真假，不带是哪条排期。
+    replying: bool = False
 
     def __post_init__(self) -> None:
         set_ = object.__setattr__
@@ -396,6 +401,12 @@ class GenerationContext:
                 else None
             ),
             "farewell_observations": list(self.farewell_observations),
+            "talk_here": (
+                {"since": self.talk_here[0].isoformat(), "lines": self.talk_here[1]}
+                if self.talk_here is not None
+                else None
+            ),
+            "replying": self.replying,
             "grounded_evidence": (
                 self.grounded_evidence.to_dict()
                 if self.grounded_evidence is not None
@@ -535,6 +546,10 @@ def build_generation_context(
             for index, observation in enumerate(observations_tuple)
             if observation.source_event_id
             in getattr(agency_context, "farewell_event_ids", frozenset())
+        ),
+        talk_here=getattr(agency_context, "talk_here", None),
+        replying=agency_context.activation.activation_id.startswith(
+            REPLY_ACTIVATION_PREFIX
         ),
     )
 
