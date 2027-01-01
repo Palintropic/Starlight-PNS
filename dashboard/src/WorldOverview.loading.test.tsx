@@ -213,4 +213,55 @@ describe('World tab loading', () => {
 
     expect(screen.queryByText('别的世界的一句')).toBeNull();
   });
+
+  it('shows a world that opens after the page did', async () => {
+    const worlds = vi
+      .spyOn(api, 'fetchPersistentWorlds')
+      .mockResolvedValueOnce(openWorlds())
+      .mockResolvedValue(openWorlds('yoake-mae'));
+    vi.spyOn(api, 'fetchWorldOverview').mockResolvedValue(overview('醒来的一句'));
+
+    render(<WorldOverview />);
+    await advance(0);
+    expect(screen.getByText(/没有开着的世界/)).toBeTruthy();
+    await advance(15_000);
+
+    expect(screen.getByText('醒来的一句')).toBeTruthy();
+
+    // Once a world is open, its own polling takes over and the list is left alone.
+    const asked = worlds.mock.calls.length;
+    await advance(60_000);
+    expect(worlds).toHaveBeenCalledTimes(asked);
+  });
+
+  it('recovers when the first read of the world list failed', async () => {
+    vi.spyOn(api, 'fetchPersistentWorlds')
+      .mockRejectedValueOnce(new Error('连不上服务器'))
+      .mockResolvedValue(openWorlds('yoake-mae'));
+    vi.spyOn(api, 'fetchWorldOverview').mockResolvedValue(overview('连上后的一句'));
+
+    render(<WorldOverview />);
+    await advance(0);
+    expect(screen.getByText(/连不上服务器/)).toBeTruthy();
+    await advance(15_000);
+
+    expect(screen.getByText('连上后的一句')).toBeTruthy();
+    expect(screen.queryByText(/连不上服务器/)).toBeNull();
+  });
+
+  it('does not pile up list requests while the server is slow or the page is hidden', async () => {
+    const worlds = vi
+      .spyOn(api, 'fetchPersistentWorlds')
+      .mockResolvedValueOnce(openWorlds())
+      .mockReturnValue(new Promise(() => {}));
+
+    render(<WorldOverview />);
+    await advance(0);
+    await advance(30_000);
+    expect(worlds).toHaveBeenCalledTimes(2);
+
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    await advance(120_000);
+    expect(worlds).toHaveBeenCalledTimes(2);
+  });
 });

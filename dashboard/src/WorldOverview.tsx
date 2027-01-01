@@ -66,6 +66,9 @@ const SPEECH_TAG = { alone: '独自', together: '当面', online: '线上' } as 
 
 // How often the page re-reads the world. The clock runs on its own; this only refreshes the view.
 const POLL_MS = 5000;
+// How often to look for an open world while there is none. Restoring one takes minutes and keeps
+// the server busy, so this is slower than the poll above.
+const LOOK_FOR_WORLD_MS = 15_000;
 // A poll waits for the answer before it. After this long the answer counts as lost.
 const GIVE_UP_MS = 30_000;
 const EVENT_LIMIT = 200;
@@ -99,6 +102,24 @@ function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/** Calls `ask` every `everyMs` while the page is visible, one at a time. Returns the stop function. */
+function poll(ask: () => Promise<void>, everyMs: number, firstAskNow: boolean): () => void {
+  let waitingSince: number | null = null;
+  const run = async () => {
+    const startedAt = Date.now();
+    waitingSince = startedAt;
+    await ask();
+    if (waitingSince === startedAt) waitingSince = null;
+  };
+  if (firstAskNow) void run();
+  const timer = window.setInterval(() => {
+    if (document.visibilityState !== 'visible') return;
+    if (waitingSince !== null && Date.now() - waitingSince < GIVE_UP_MS) return;
+    void run();
+  }, everyMs);
+  return () => window.clearInterval(timer);
+}
+
 export default function WorldOverview() {
   const [openWorlds, setOpenWorlds] = useState<string[] | null>(null);
   const [worldId, setWorldId] = useState<string | null>(null);
@@ -117,6 +138,7 @@ export default function WorldOverview() {
       const { worlds } = await fetchPersistentWorlds();
       const open = worlds.filter((w) => w.owned).map((w) => w.world_id);
       setOpenWorlds(open);
+      setError(null);
       setWorldId((current) => (current && open.includes(current) ? current : (open[0] ?? null)));
       if (!open.length) setData(null);
     } catch (e) {
@@ -152,25 +174,19 @@ export default function WorldOverview() {
     void loadWorlds();
   }, [loadWorlds]);
 
+  // No open world yet: it may still be restoring, or the list could not be read. Keep looking.
+  const noWorld = !openWorlds?.length;
+  useEffect(() => {
+    if (!noWorld) return;
+    return poll(loadWorlds, LOOK_FOR_WORLD_MS, false);
+  }, [noWorld, loadWorlds]);
+
   useEffect(() => {
     if (!worldId) return;
     setData((current) => (current?.world_id === worldId ? current : null));
     // Anything asked before this point was about another world.
     oldestWelcome.current = requestSeq.current + 1;
-    let waitingSince: number | null = null;
-    const load = async () => {
-      const startedAt = Date.now();
-      waitingSince = startedAt;
-      await loadOverview(worldId);
-      if (waitingSince === startedAt) waitingSince = null;
-    };
-    void load();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== 'visible') return;
-      if (waitingSince !== null && Date.now() - waitingSince < GIVE_UP_MS) return;
-      void load();
-    }, POLL_MS);
-    return () => window.clearInterval(timer);
+    return poll(() => loadOverview(worldId), POLL_MS, true);
   }, [worldId, loadOverview]);
 
   const locationById = useMemo(() => new Map((data?.locations ?? []).map((l) => [l.id, l])), [data]);
@@ -329,7 +345,7 @@ export default function WorldOverview() {
       <div className="world-overview">
         <UsageAlert />
         <p className="wo-note">
-          本进程里没有开着的世界。去「持久世界」页开局或恢复一个，这里就会显示它此刻的样子。
+          本进程里没有开着的世界。去「持久世界」页开局或恢复一个，准备好之后这里会自己显示它此刻的样子。
         </p>
       </div>
     );
