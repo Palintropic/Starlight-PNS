@@ -780,6 +780,55 @@ class PromptScopeTests(MvpTestCase):
         self.assertIn("不是谁的口头禅", situation)
         self.assertIn("别跟着别人、也别跟着过去的自己越说越碎", situation)
 
+    def _alone(self, character_id, activity, **changes):
+        return render_situation(
+            replace(
+                _context(character_id),
+                action_id=ActionId.SPEAK_HERE,
+                target_id=None,
+                channel_ids=(),
+                activity=activity,
+                **changes,
+            ),
+            channels=self.registry.new_channel_registry(),
+        )
+
+    def test_working_alone_may_mutter_about_the_work_at_hand(self):
+        for activity in (
+            "editing_video",
+            "drawing",
+            "composing",
+            "writing_lyrics",
+            "working_part_time",
+        ):
+            with self.subTest(activity):
+                situation = self._alone("mizuki", activity)
+                self.assertIn("你正一个人忙着手上的活", situation)
+                self.assertNotIn("大多数时刻人是不出声的", situation)
+                # 仍然可以不出声，仍然不许复读。
+                self.assertIn("只输出 <ABSTAIN>", situation)
+                self.assertIn("想说的跟刚才差不多", situation)
+
+    def test_alone_without_work_at_hand_stays_quiet(self):
+        for activity in ("idle", "resting", "eating", "unspecified"):
+            with self.subTest(activity):
+                situation = self._alone("mizuki", activity)
+                self.assertIn("大多数时刻人是不出声的", situation)
+                self.assertNotIn("你正一个人忙着手上的活", situation)
+
+    def test_working_beside_someone_or_in_a_channel_is_not_muttering(self):
+        beside = self._alone(
+            "mizuki", "editing_video", co_located_characters=("ena",)
+        )
+        channel = render_situation(
+            replace(_context("mizuki"), activity="editing_video"),
+            channels=self.registry.new_channel_registry(),
+        )
+        for label, situation in (("beside", beside), ("channel", channel)):
+            with self.subTest(label):
+                self.assertIn("大多数时刻人是不出声的", situation)
+                self.assertNotIn("你正一个人忙着手上的活", situation)
+
     def test_a_solo_speaker_is_not_told_they_are_alone_when_someone_is_there(self):
         context = replace(
             _context("mizuki"),

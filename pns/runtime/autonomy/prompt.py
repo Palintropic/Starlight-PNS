@@ -74,6 +74,31 @@ _ACTIVITY_LABELS = {
     "idol_work": "偶像工作",
 }
 
+# 手上有具体的活、一个人做着会随口念叨两句的活动。休息、吃饭、上课、在路上
+# 不算；偶像的练习和工作先不放进来，等这几种听过再说。
+_HANDS_ON_ACTIVITIES = frozenset(
+    {"drawing", "composing", "editing_video", "writing_lyrics", "working_part_time"}
+)
+
+_QUIET_ALONE = (
+    "一个人待着的时候，大多数时刻"
+    "人是不出声的。如果这一刻没有自然开口的必要，或者想说的跟刚才差不多，"
+    "只输出 <ABSTAIN>。"
+)
+# 10-09 维护者的原话：自己剪视频时会念叨"这里剪一下，这里做个代理"。原来那句
+# 对所有独处的人都说"不出声"，模型照做，于是干活的人也一声不吭。
+# 不举台词例子：写了例子，模型会照着念。
+_MUTTER_AT_WORK = (
+    "你正一个人忙着手上的活。先想想你是不是干活时会出声的人：平时话就少的人，"
+    "埋头做事时多半一声不出，偶尔才漏出几个字，不出声就只输出 <ABSTAIN>；"
+    "平时就爱说话的人，手上忙着嘴也闲不住，多半会念叨一句。"
+    "真要出声，就是随口冒出来的很短一句，说给自己听：手上这一下弄得怎么样、"
+    "接着想怎么弄，带着你自己的口气和当下的反应，嫌弃、得意、犯懒都行，"
+    "别像在念操作步骤，也不是抒发感想、总结自己。只说眼前这一下，"
+    "别说得像之前已经试过几次、出过什么问题，也别编作品的名字、内容、"
+    "截止日期或者别人提的要求。想说的跟刚才差不多，也只输出 <ABSTAIN>。"
+)
+
 
 class _Named:
     """一个只有显示名的最小条目。查不到内容包条目时的兜底形状。"""
@@ -224,6 +249,15 @@ def _picshare_account_voice_hint(account_id: Optional[str]) -> str:
     if spec is None or not spec.voice_notes:
         return ""
     return f"当前账号（@{spec.account.display_handle}）风格与发布约束：{spec.voice_notes}"
+
+
+def _mutters_at_work(context: GenerationContext) -> bool:
+    """一个人在原地做着手上的活：身边没有人，这句话也不发到频道。"""
+    return (
+        context.action_id is ActionId.SPEAK_HERE
+        and context.activity in _HANDS_ON_ACTIVITIES
+        and not context.co_located_characters
+    )
 
 
 def _action_line(context: GenerationContext, channels) -> str:
@@ -463,9 +497,9 @@ def render_situation(
         # 对方说话时，会互相学、跟着过去的自己学，一周周越来越碎（10-28 奏和真冬）。
         "上面那些台词里的停顿和省略号，只是说话那一刻的样子，不是谁的口头禅。"
         "照你自己平时的说话习惯开口，别跟着别人、也别跟着过去的自己越说越碎。"
-        "不要把你自己刚说过的意思换个说法再说一遍。一个人待着的时候，大多数时刻"
-        "人是不出声的。如果这一刻没有自然开口的必要，或者想说的跟刚才差不多，"
-        "只输出 <ABSTAIN>。否则只输出你要说的那一句话本身：不要旁白、不要动作"
+        "不要把你自己刚说过的意思换个说法再说一遍。"
+        + (_MUTTER_AT_WORK if _mutters_at_work(context) else _QUIET_ALONE)
+        + "否则只输出你要说的那一句话本身：不要旁白、不要动作"
         "描写、不要加你自己的名字前缀，也不要解释你为什么这么说。"
     )
     if context.action_id in (ActionId.SPEAK_HERE, ActionId.SEND_CHANNEL_MESSAGE):
