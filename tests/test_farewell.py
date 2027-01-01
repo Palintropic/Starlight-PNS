@@ -240,12 +240,12 @@ class ParseUtteranceTests(unittest.TestCase):
     def test_a_trailing_token_marks_the_line(self):
         context = _context("mizuki")
         self.assertEqual(
-            parse_utterance("晚安～" + FAREWELL_TOKEN, context), ("晚安～", True)
+            parse_utterance("晚安～" + FAREWELL_TOKEN, context)[:2], ("晚安～", True)
         )
         self.assertEqual(
-            parse_utterance("晚安～ " + FAREWELL_TOKEN + " ", context), ("晚安～", True)
+            parse_utterance("晚安～ " + FAREWELL_TOKEN + " ", context)[:2], ("晚安～", True)
         )
-        self.assertEqual(parse_utterance("晚安～", context), ("晚安～", False))
+        self.assertEqual(parse_utterance("晚安～", context)[:2], ("晚安～", False))
 
     def test_a_misplaced_token_is_refused(self):
         context = _context("mizuki")

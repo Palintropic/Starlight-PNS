@@ -51,6 +51,7 @@ from pns.models.cognition import (
 )
 from pns.models.event import AUTHORITY_EVENT_TYPES, EventType
 from pns.models.frozen import thaw_json_value
+from pns.models.promise import dropped_detail, promise_detail
 from pns.models.session import SessionState
 from pns.models.world_state import WorldState
 from pns.runtime.agency.context import (
@@ -90,6 +91,18 @@ FAREWELL_HOLD_MAX = timedelta(hours=4)
 # 告别标记在 ACTED 记录 detail 里的键。放在 detail 而不是事件 payload：事件
 # payload 必须逐键等于提案声明的 payload，多一个键旧镜像就读不了存档。
 FAREWELL_DETAIL_KEY = "farewell"
+# 说话人自己标的约定，和摘掉了却没记下来的标记（pns/models/promise.py）。
+# 放在 detail 的理由同上。
+PROMISE_DETAIL_KEY = "promise"
+PROMISE_DROPPED_DETAIL_KEY = "promise_dropped"
+# 只有说出口的话才带得走的标记：没说成，就没有谁道过别、约过什么。
+_SPOKEN_DETAIL_KEYS = (
+    FAREWELL_DETAIL_KEY,
+    PROMISE_DETAIL_KEY,
+    PROMISE_DROPPED_DETAIL_KEY,
+)
+# 弃权的那次本来选的是哪个动作。
+DECLINED_ACTION_DETAIL_KEY = "declined_action"
 # 这些事件说明说话人自己的状态变了，告别到此为止。
 _FAREWELL_RESET_TYPES = frozenset(
     {
@@ -288,10 +301,11 @@ class ProposalPlan:
         提案对象留着不动：commit() 只会给 acted 记录写提案，被拒记录的细节
         全在 detail 里（见 AgencyRecord 的字段一致性约束）。
 
-        告别标记不跟过来：这句话没说出口，也就没有谁道过别。
+        告别和约定的标记不跟过来：这句话没说出口，也就没有谁道过别、约过什么。
         """
         merged = dict(self.detail)
-        merged.pop(FAREWELL_DETAIL_KEY, None)
+        for key in _SPOKEN_DETAIL_KEYS:
+            merged.pop(key, None)
         merged.update(detail)
         return replace(self, verdict=AgencyOutcome(verdict), detail=merged)
 
@@ -793,7 +807,16 @@ class AgencyEngine:
 
         if decision.abstains:
             # 显式不动：合法结果，不是错误，也不是编造出来的一句台词。
-            return plan(AgencyOutcome.ABSTAINED, rationale=decision.rationale)
+            declined = decision.detail.get(DECLINED_ACTION_DETAIL_KEY)
+            return plan(
+                AgencyOutcome.ABSTAINED,
+                detail=(
+                    {DECLINED_ACTION_DETAIL_KEY: declined}
+                    if any(legal.action_id.value == declined for legal in context.legal_actions)
+                    else {}
+                ),
+                rationale=decision.rationale,
+            )
 
         if len(decision.proposals) > self._budget.max_proposals_per_activation:
             return plan(
@@ -819,9 +842,17 @@ class AgencyEngine:
             decision.detail.get(FAREWELL_DETAIL_KEY) is True
             and proposal.action_id in _SPEECH_ACTIONS
         ):
-            # 策略说这一句是告别（FIX-62）。只认这一个键、只认说话动作；策略
-            # detail 里的其它东西不进审计记录。
+            # 策略说这一句是告别（FIX-62）。只认说话动作；策略 detail 里除了这里
+            # 逐个认过的键，别的都不进审计记录。
             acted_detail[FAREWELL_DETAIL_KEY] = True
+        if proposal.action_id in _SPEECH_ACTIONS:
+            # 策略只说了哪个词；换成哪天由这里按开口的时刻算。
+            promise = promise_detail(decision.detail.get(PROMISE_DETAIL_KEY), proposed_at)
+            if promise is not None:
+                acted_detail[PROMISE_DETAIL_KEY] = promise
+        dropped = dropped_detail(decision.detail.get(PROMISE_DROPPED_DETAIL_KEY))
+        if dropped is not None:
+            acted_detail[PROMISE_DROPPED_DETAIL_KEY] = dropped
         return plan(
             AgencyOutcome.ACTED,
             proposal=proposal,
@@ -1145,6 +1176,10 @@ class AgencyEngine:
             refusal = self._commit_refusal(plan)
             if refusal is not None:
                 verdict, detail = refusal
+        if not verdict.acted:
+            # 不管从哪条路没说成，标记都不留。
+            for key in _SPOKEN_DETAIL_KEYS:
+                detail.pop(key, None)
 
         if isinstance(plan.audit, GenerationAudit):
             # 凭据进审计细节，而且是**唯一**一份可以在存档里重新读出来的副本：
