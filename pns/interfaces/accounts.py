@@ -151,6 +151,10 @@ class InvalidPassword(AccountError):
     category = "invalid_password"
 
 
+class WrongCurrentPassword(InvalidPassword):
+    """改密码时旧密码不对。跟"新密码不合规"分开，节流只数这一种。"""
+
+
 class AccountStoreError(AccountError):
     """这个账户库本身打不开或者不该被这个版本打开。"""
 
@@ -1058,7 +1062,7 @@ class AccountStore:
                 "auth.password_change", "failure",
                 actor=target, target=target, detail={"reason": LOGIN_BAD_PASSWORD},
             )
-            raise InvalidPassword("当前密码不正确")
+            raise WrongCurrentPassword("当前密码不正确")
         # Argon2 verification and hashing stay outside the database lock.
         verified_hash = row["password_hash"]
         password_hash = self.hash_password(new_password)

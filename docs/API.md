@@ -9,6 +9,10 @@ scope 决定，非安全方法默认要求 `operate`。既没配管理凭据、�
 
 所有 JSON 请求/响应均为 `application/json`，字符编码 UTF-8。
 
+HTTP 请求体最大 1 MiB，超过返回 413 `body_too_large`。没登录的请求仍然先返回 401。
+
+本地开发服务器默认只监听 `127.0.0.1`；要让局域网里的设备连进来，启动时设 `PNS_HOST=0.0.0.0`。生产模式默认监听所有网卡，对外范围由 Compose 的 `PNS_BIND` 决定。
+
 ---
 
 ## 1. 实时对话生成
@@ -177,7 +181,7 @@ scope 决定，非安全方法默认要求 `operate`。既没配管理凭据、�
 { "session_id": "20260802_170000_gate", "turn": 2, "character": "mizuki", "decision": "rewrite", "note": "去掉征询式收尾" }
 ```
 
-`decision` 只能是 `approve` / `reject` / `rewrite`。响应是写入的完整记录（附带服务端生成的 `decided_at`）。追加写入 `review_decisions.jsonl`。
+`decision` 只能是 `approve` / `reject` / `rewrite`。响应是写入的完整记录（附带服务端生成的 `decided_at` 和 `decided_by`，后者是操作者的主体 ID；旧记录没有这个字段）。追加写入 `review_decisions.jsonl`。
 
 ---
 
@@ -689,7 +693,7 @@ CSRF 有两把锁：`SameSite=Strict`（跨站请求带不上这张 Cookie），
 | `GET /api/auth/session` | `{"mode", "auth_required", "authenticated", "principal"}`。`principal` 是 `{principal_id, username, kind, role, scopes, via}` 或 `null`；**不带任何凭据材料**，也不含密码哈希或安全修订号 |
 | `POST /api/auth/login` | 请求体 `{"username", "password"}`；成功 200 并下发会话 Cookie；失败一律 401 `invalid_credential`——用户名不存在、密码不对、账户被停用三者的响应**逐字节相同**（区别只写进审计）；按账户分桶节流，失败够多返回 429 并带 `Retry-After`；这台服务器没有账户体系时 409 |
 | `POST /api/auth/logout` | 作废当前会话并清 Cookie。公开是刻意的：登出不该需要先证明自己登着 |
-| `POST /api/auth/password` | **需要已认证**（不在公开清单里）。请求体 `{"current_password", "new_password"}`；成功之后该账户的**全部会话（含当前这张）**立刻作废，响应 `authenticated: false`，前端退回登录框。旧密码不对返回 400，并留下一条审计。break-glass 和开放的开发主体没有密码可改，返回 409 `not_an_account` |
+| `POST /api/auth/password` | **需要已认证**（不在公开清单里）。请求体 `{"current_password", "new_password"}`；成功之后该账户的**全部会话（含当前这张）**立刻作废，响应 `authenticated: false`，前端退回登录框。旧密码不对返回 400，并留下一条审计；一分钟内错 10 次返回 429 `too_many_attempts`，跟登录节流分开计数。break-glass 和开放的开发主体没有密码可改，返回 409 `not_an_account` |
 
 ### 6.3.1 `/api/accounts/*`（需要 `accounts:manage`）
 

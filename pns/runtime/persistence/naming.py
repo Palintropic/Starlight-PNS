@@ -21,7 +21,7 @@ import unicodedata
 
 # 64 是给人看的上限，不是文件系统的上限：更长的 ID 大概率是拼进来的路径。
 MAX_WORLD_ID_LENGTH = 64
-WORLD_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+WORLD_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]*")
 
 
 class WorldIdError(ValueError):
@@ -49,7 +49,8 @@ def validate_world_id(world_id) -> str:
         )
     if unicodedata.normalize("NFC", world_id) != world_id:
         raise WorldIdError(f"world_id 必须是 NFC 形式: {world_id!r}")
-    if not WORLD_ID_PATTERN.match(world_id):
+    # fullmatch，不是 match 加 `$`：`$` 会放过结尾的一个换行。
+    if not WORLD_ID_PATTERN.fullmatch(world_id):
         raise WorldIdError(
             f"world_id 只允许小写字母、数字和 . _ -，且必须以字母或数字开头: "
             f"{world_id!r}"

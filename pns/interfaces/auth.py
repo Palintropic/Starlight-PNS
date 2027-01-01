@@ -31,10 +31,11 @@ from .accounts import (
     InvalidPassword,
     SsoManagedError,
     StaleCredential,
+    WrongCurrentPassword,
     canonical_username,
 )
 from .authz import VIA_SESSION, RequestPrincipal, current_principal
-from .security import SESSION_COOKIE, AdminAuth
+from .security import SESSION_COOKIE, AdminAuth, LoginThrottle
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -126,18 +127,24 @@ def get_session(request: Request):
     return _session_view(_auth(request), request)
 
 
+def _reserve_attempt(throttle: LoginThrottle, key: str, what: str) -> None:
+    """在跑 Argon2 之前占一个名额；占不到就 429。"""
+    if throttle.reserve(key):
+        return
+    retry = throttle.retry_after(key)
+    raise HTTPException(
+        429,
+        {
+            "category": "too_many_attempts",
+            "message": f"{what}次数过多，请 {retry} 秒后再试",
+        },
+        headers={"Retry-After": str(retry)},
+    )
+
+
 def verify_password(auth, store, username, password):
     key = _throttle_key(username)
-    if not auth.throttle.reserve(key):
-        retry = auth.throttle.retry_after(key)
-        raise HTTPException(
-            429,
-            {
-                "category": "too_many_attempts",
-                "message": f"登录失败次数过多，请 {retry} 秒后再试",
-            },
-            headers={"Retry-After": str(retry)},
-        )
+    _reserve_attempt(auth.throttle, key, "登录失败")
     outcome = None
     try:
         outcome = store.authenticate(username, password)
@@ -250,10 +257,18 @@ def post_password(
             400,
             {"category": "invalid_password", "message": "新密码不能和当前密码相同"},
         )
+    # 拿着一张偷来的 Cookie 也不能在这里无限猜旧密码。
+    throttle, key = auth.password_throttle, principal.principal_id
+    _reserve_attempt(throttle, key, "旧密码输错")
+    success: Optional[bool] = None
     try:
         store.change_own_password(
             principal.principal_id, payload.current_password, payload.new_password
         )
+        success = True
+    except WrongCurrentPassword as e:
+        success = False
+        raise HTTPException(400, {"category": e.category, "message": str(e)}) from e
     except (SsoManagedError, StaleCredential) as e:
         raise HTTPException(409, {"category": e.category, "message": str(e)}) from e
     except InvalidPassword as e:
@@ -262,6 +277,9 @@ def post_password(
         raise HTTPException(
             401, {"category": "unauthenticated", "message": "需要管理凭据"}
         ) from e
+    finally:
+        # 新密码不合规、凭据中途变化都不算猜错，只归还名额。
+        throttle.finish(key, success=success)
     # security_revision 已经前进，所以旧会话在下一次请求就对不上号；这里再
     # 显式清一遍，让"立刻失效"不依赖于下一次请求什么时候来。
     auth.sessions.revoke_principal(principal.principal_id)

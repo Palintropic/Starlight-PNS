@@ -5,9 +5,10 @@ import json
 from datetime import datetime
 from typing import Literal, Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
+from .authz import RequestPrincipal, current_principal
 from .paths import DRIFT_SCORES_FILE, REVIEW_DECISIONS_FILE
 
 router = APIRouter(prefix="/api/review", tags=["review"])
@@ -54,8 +55,13 @@ def get_review_decisions():
 
 
 @router.post("/decision")
-def post_review_decision(decision: ReviewDecision):
+def post_review_decision(
+    decision: ReviewDecision,
+    principal: RequestPrincipal = Depends(current_principal),
+):
     record = decision.model_dump()
+    # 只记主体 ID，不记用户名：GET /decisions 只读账户也能看。
+    record["decided_by"] = principal.principal_id
     record["decided_at"] = datetime.now().isoformat()
     # data/ 在全新的卷上可能还不存在。
     REVIEW_DECISIONS_FILE.parent.mkdir(parents=True, exist_ok=True)

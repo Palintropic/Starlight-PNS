@@ -352,6 +352,15 @@ class DeploymentSettings:
         return self.mode == PRODUCTION
 
     @property
+    def default_host(self) -> str:
+        """没设 `PNS_HOST` 时监听哪里。
+
+        开发服务器可以完全不鉴权，所以默认只听本机。生产跑在容器里，端口映射
+        要求进程听所有网卡，对外开不开由 compose 的 `PNS_BIND` 决定。
+        """
+        return "0.0.0.0" if self.production else "127.0.0.1"
+
+    @property
     def auth_required(self) -> bool:
         """配了 token 就一定强制。开发模式下配了也强制——它不是开关。"""
         return self.admin_token is not None
@@ -807,6 +816,9 @@ class AdminAuth:
             else SessionStore(settings.session_ttl_seconds)
         )
         self.throttle = throttle if throttle is not None else LoginThrottle()
+        # 改密码单独一份，不跟登录共用：登录框是公开的，共用的话外面的人乱猜
+        # 就能让已登录的人改不了密码。
+        self.password_throttle = LoginThrottle()
         self.accounts = accounts
         self.lookup_slots = LookupSlots()
         self.lookup_timeout_seconds = GUARD_LOOKUP_TIMEOUT_SECONDS

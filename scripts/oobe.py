@@ -133,9 +133,21 @@ def input_api_key(key_name: str) -> str:
     print(f"\n  输入 {key_name}：")
     while True:
         key = _masked_input("  > ").strip()
-        if key:
+        if not key:
+            print("  API Key 不能为空")
+        elif not key.isprintable():
+            print("  API Key 里混进了不可见字符，请重新输入")
+        else:
             return key
-        print("  API Key 不能为空")
+
+
+def check_env_value(field: str, value: str) -> None:
+    """拒绝换行和其他控制字符：.env 一行一项，值里带换行就能多写出一项。
+
+    报错不带原值，它可能是 API Key。
+    """
+    if not value.isprintable():
+        raise ValueError(f"{field} 不能包含换行或其他不可见字符")
 
 
 def write_env(
@@ -147,6 +159,13 @@ def write_env(
 ):
     generator_model = generator_model or model
     evaluator_model = evaluator_model or model
+    for field, value in (
+        ("model", model),
+        ("generator_model", generator_model),
+        ("evaluator_model", evaluator_model),
+        ("api_key", api_key),
+    ):
+        check_env_value(field, value)
     lines = [
         f"PROVIDER={provider['name']}",
         f"API_FORMAT={provider['format']}",
