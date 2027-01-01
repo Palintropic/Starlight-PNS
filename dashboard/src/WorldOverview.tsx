@@ -66,6 +66,8 @@ const SPEECH_TAG = { alone: '独自', together: '当面', online: '线上' } as 
 
 // How often the page re-reads the world. The clock runs on its own; this only refreshes the view.
 const POLL_MS = 5000;
+// A poll waits for the answer before it. After this long the answer counts as lost.
+const GIVE_UP_MS = 30_000;
 const EVENT_LIMIT = 200;
 
 // Simulation clock values are naive local world time. Only the first 16 characters
@@ -104,8 +106,11 @@ export default function WorldOverview() {
   const [error, setError] = useState<string | null>(null);
   const [focus, setFocus] = useState<string | null>(null);
   const [unitFilter, setUnitFilter] = useState<string | null>(null);
-  // Only the newest request may land: an older response arriving late must not overwrite a newer one.
+  // Responses may only land in the order they were asked for: one older than what is on screen is
+  // dropped. Comparing with what has landed, not with the newest request sent, keeps a slow server
+  // from having every answer thrown away because the next poll already went out.
   const requestSeq = useRef(0);
+  const oldestWelcome = useRef(0);
 
   const loadWorlds = useCallback(async () => {
     try {
@@ -124,11 +129,13 @@ export default function WorldOverview() {
       const seq = ++requestSeq.current;
       try {
         const next = await fetchWorldOverview(id, EVENT_LIMIT);
-        if (seq !== requestSeq.current) return;
+        if (seq < oldestWelcome.current) return;
+        oldestWelcome.current = seq;
         setData(next);
         setError(null);
       } catch (e) {
-        if (seq !== requestSeq.current) return;
+        if (seq < oldestWelcome.current) return;
+        oldestWelcome.current = seq;
         if (e instanceof ApiError && e.category === 'world_not_open') {
           // Closed from the other tab or another operator: re-read which worlds are open.
           void loadWorlds();
@@ -148,9 +155,20 @@ export default function WorldOverview() {
   useEffect(() => {
     if (!worldId) return;
     setData((current) => (current?.world_id === worldId ? current : null));
-    void loadOverview(worldId);
+    // Anything asked before this point was about another world.
+    oldestWelcome.current = requestSeq.current + 1;
+    let waitingSince: number | null = null;
+    const load = async () => {
+      const startedAt = Date.now();
+      waitingSince = startedAt;
+      await loadOverview(worldId);
+      if (waitingSince === startedAt) waitingSince = null;
+    };
+    void load();
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void loadOverview(worldId);
+      if (document.visibilityState !== 'visible') return;
+      if (waitingSince !== null && Date.now() - waitingSince < GIVE_UP_MS) return;
+      void load();
     }, POLL_MS);
     return () => window.clearInterval(timer);
   }, [worldId, loadOverview]);
@@ -362,6 +380,8 @@ export default function WorldOverview() {
           {data ? '这一页可能不是最新的：' : '读不到这个世界：'}
           {error}
         </p>
+      ) : !data ? (
+        <p className="wo-note" role="status">正在读取世界…</p>
       ) : null}
 
       {data ? (

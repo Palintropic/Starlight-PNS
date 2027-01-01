@@ -4,7 +4,7 @@
 // request never overwrites a newer one; a failed poll keeps the last good view and says it may
 // be stale; world_not_open re-reads which worlds are open instead of showing an error.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import WorldOverview from './WorldOverview';
 import * as api from './api';
 import type { OverviewEvent, WorldOverview as WorldOverviewData } from './api';
@@ -89,9 +89,11 @@ describe('World tab loading', () => {
       .mockResolvedValue(overview('新的一句', 2));
 
     render(<WorldOverview />);
-    // Let the first (slow) request go out and the poll timer start, then poll once.
+    // Let the first (slow) request go out, then wait until it is given up on and asked again.
     await vi.waitFor(() => expect(api.fetchWorldOverview).toHaveBeenCalledTimes(1));
-    await poll();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
     await screen.findByText('新的一句');
 
     await act(async () => {
@@ -142,5 +144,73 @@ describe('World tab loading', () => {
     // With no open world left, polling stops asking for that world's overview.
     await poll();
     expect(fetchOverview).toHaveBeenCalledTimes(1);
+  });
+
+  // A busy server (right after a restore, for one) can take longer than the poll interval.
+  const answersAfter = (ms: number) => () =>
+    new Promise<WorldOverviewData>((resolve) => {
+      setTimeout(() => resolve(overview('慢慢来的一句')), ms);
+    });
+  const advance = (ms: number) =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+
+  it('shows the world when every answer takes longer than the poll interval', async () => {
+    vi.spyOn(api, 'fetchPersistentWorlds').mockResolvedValue(openWorlds('yoake-mae'));
+    vi.spyOn(api, 'fetchWorldOverview').mockImplementation(answersAfter(POLL_MS + 1000));
+
+    render(<WorldOverview />);
+    await advance(0);
+    expect(screen.getByText('正在读取世界…')).toBeTruthy();
+    await advance(POLL_MS + 1000);
+
+    expect(screen.getByText('慢慢来的一句')).toBeTruthy();
+    expect(screen.queryByText('正在读取世界…')).toBeNull();
+  });
+
+  it('does not ask again while an answer is still on its way', async () => {
+    vi.spyOn(api, 'fetchPersistentWorlds').mockResolvedValue(openWorlds('yoake-mae'));
+    const fetchOverview = vi
+      .spyOn(api, 'fetchWorldOverview')
+      .mockImplementation(answersAfter(POLL_MS * 3 + 1000));
+
+    render(<WorldOverview />);
+    await advance(0); // let the first request go out and the poll timer start
+    await advance(POLL_MS * 3);
+    expect(fetchOverview).toHaveBeenCalledTimes(1);
+
+    await advance(POLL_MS);
+    expect(fetchOverview).toHaveBeenCalledTimes(2);
+  });
+
+  it('asks again when an answer never arrives', async () => {
+    vi.spyOn(api, 'fetchPersistentWorlds').mockResolvedValue(openWorlds('yoake-mae'));
+    vi.spyOn(api, 'fetchWorldOverview')
+      .mockReturnValueOnce(new Promise(() => {}))
+      .mockResolvedValue(overview('后来的一句'));
+
+    render(<WorldOverview />);
+    await advance(0);
+    await advance(30_000);
+
+    expect(screen.getByText('后来的一句')).toBeTruthy();
+  });
+
+  it('drops a late answer about the world that was switched away from', async () => {
+    vi.spyOn(api, 'fetchPersistentWorlds').mockResolvedValue(openWorlds('yoake-mae', 'other'));
+    const first = deferred<WorldOverviewData>();
+    vi.spyOn(api, 'fetchWorldOverview').mockImplementation((id) =>
+      id === 'yoake-mae' ? first.promise : new Promise(() => {}),
+    );
+
+    render(<WorldOverview />);
+    fireEvent.change(await screen.findByLabelText('选择世界'), { target: { value: 'other' } });
+    await act(async () => {
+      first.resolve(overview('别的世界的一句'));
+      await first.promise;
+    });
+
+    expect(screen.queryByText('别的世界的一句')).toBeNull();
   });
 });
