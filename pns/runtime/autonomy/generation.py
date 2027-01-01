@@ -24,9 +24,10 @@
 import re
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Callable, Mapping, Optional, Tuple
+from typing import Callable, Mapping, NamedTuple, Optional, Tuple
 
 from pns.models.action import ActionError, ActionId, ActionProposal, LegalAction
+from pns.models.promise import strip_promise
 from pns.runtime.agency.context import AgencyContext
 from pns.runtime.agency.policy import (
     AgencyPolicy,
@@ -57,7 +58,7 @@ ABSTAIN_TOKEN = "<ABSTAIN>"
 # 句末、只能跟说话动作一起用。别的位置一律按不合法输出拒绝，理由跟混用
 # ABSTAIN 一样：令牌原样进世界历史就会被别人听见。
 FAREWELL_TOKEN = "<告别>"
-_FAREWELL_ACTIONS = frozenset({ActionId.SPEAK_HERE, ActionId.SEND_CHANNEL_MESSAGE})
+_SPEECH_ACTIONS = frozenset({ActionId.SPEAK_HERE, ActionId.SEND_CHANNEL_MESSAGE})
 
 _LEADING_STAGE_DIRECTION = re.compile(r"^(?:（[^）]*）|\([^)]*\))")
 _JAPANESE_KANA = re.compile(r"[\u3040-\u30ff]")
@@ -143,20 +144,32 @@ def _safe_retryable(e: GenerationError) -> bool:
         return False
 
 
+class Utterance(NamedTuple):
+    """一句台词，和说话人自己在句末标明的事。"""
+
+    text: str
+    farewell: bool = False
+    # 约定标记里的日子（pns/models/promise.py）；没标、或者标错了就是 None。
+    promise: Optional[str] = None
+    # 摘掉了却没记下来的约定标记：原因和原来的词。
+    promise_dropped: Optional[Mapping] = None
+
+
 def parse_line(raw, context: GenerationContext) -> str:
     """把生成器交回来的**原始形状**变成一句台词（不认告别令牌）。
 
     规则见 parse_utterance()；这里只是不接受 FAREWELL_TOKEN 的那一半，给不关心
-    告别的调用方用 —— 令牌不会被悄悄剥掉、标记也不会被悄悄丢掉。
+    告别的调用方用 —— 令牌不会被悄悄剥掉、标记也不会被悄悄丢掉。约定标记照样
+    摘掉：它标没标都不影响这句话能不能说。
     """
-    text, farewell = parse_utterance(raw, context)
-    if farewell:
+    utterance = parse_utterance(raw, context)
+    if utterance.farewell:
         raise _LocalGenerationError(_FailureReason.MISPLACED_FAREWELL)
-    return text
+    return utterance.text
 
 
-def parse_utterance(raw, context: GenerationContext) -> Tuple[str, bool]:
-    """把生成器交回来的**原始形状**变成 (一句台词, 是不是告别)。
+def parse_utterance(raw, context: GenerationContext) -> Utterance:
+    """把生成器交回来的**原始形状**变成一句台词，外加句末的标记。
 
     接受两种形状，别的一律拒绝：
 
@@ -181,13 +194,22 @@ def parse_utterance(raw, context: GenerationContext) -> Tuple[str, bool]:
         raise _LocalGenerationError(_FailureReason.OUTPUT_TYPE)
     if not text:
         raise _LocalGenerationError(_FailureReason.EMPTY)
+    speech = getattr(context, "action_id", None) in _SPEECH_ACTIONS
+    # 约定标记先摘干净，再验告别：两个标记谁先谁后都行。
+    tagged = strip_promise(text, speech=speech, farewell_token=FAREWELL_TOKEN)
+    if tagged.word is not None or tagged.dropped is not None:
+        text = tagged.text
+        if not text:
+            raise _LocalGenerationError(_FailureReason.EMPTY)
+        if ABSTAIN_TOKEN in text:
+            raise _LocalGenerationError(_FailureReason.MIXED_ABSTAIN)
     farewell = False
     if FAREWELL_TOKEN in text:
         body = text[: -len(FAREWELL_TOKEN)].rstrip() if text.endswith(FAREWELL_TOKEN) else None
         if (
             body is None
             or FAREWELL_TOKEN in body
-            or getattr(context, "action_id", None) not in _FAREWELL_ACTIONS
+            or not speech
         ):
             raise _LocalGenerationError(_FailureReason.MISPLACED_FAREWELL)
         if not body:
@@ -201,7 +223,7 @@ def parse_utterance(raw, context: GenerationContext) -> Tuple[str, bool]:
         raise _LocalGenerationError(_FailureReason.KANA)
     if len(text) > MAX_LINE_CHARS:
         raise _LocalGenerationError(_FailureReason.OVERLONG)
-    return text, farewell
+    return Utterance(text, farewell, tagged.word, tagged.dropped)
 
 
 class LineGenerator:
@@ -365,7 +387,7 @@ class AuthoredLinePolicy(AgencyPolicy):
             ) from e
 
         try:
-            text, farewell = parse_utterance(raw, generation_context)
+            utterance = parse_utterance(raw, generation_context)
         except GenerationError as e:
             # 输出结构不对是**不可重试**的：同一个坏模板会一直吐同样的垃圾。
             raise self._generation_failure(
@@ -378,10 +400,14 @@ class AuthoredLinePolicy(AgencyPolicy):
                 retryable=False,
             ) from e
 
-        if text == ABSTAIN_TOKEN:
-            return PolicyDecision(rationale="model chose silence")
+        if utterance.text == ABSTAIN_TOKEN:
+            return PolicyDecision(
+                rationale="model chose silence",
+                # 不说话的记录没有提案，不写明就分不清是不想开口还是不想发动态。
+                detail={"declined_action": choice.action_id.value},
+            )
 
-        payload = {"text": text}
+        payload = {"text": utterance.text}
         if choice.action_id not in (ActionId.PICSHARE_POST, ActionId.PICSHARE_REPLY):
             char_name = self._names.get(context.character_id)
             if char_name:
@@ -392,7 +418,15 @@ class AuthoredLinePolicy(AgencyPolicy):
             proposal_id,
             payload=payload,
             grounded_evidence=generation_context.grounded_evidence,
-            detail={"farewell": True} if farewell else None,
+            detail={
+                key: value
+                for key, value in (
+                    ("farewell", utterance.farewell or None),
+                    ("promise", utterance.promise),
+                    ("promise_dropped", utterance.promise_dropped),
+                )
+                if value is not None
+            },
         )
 
     def _proposal(

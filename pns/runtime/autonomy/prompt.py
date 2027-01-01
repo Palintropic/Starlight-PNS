@@ -37,6 +37,7 @@ from pns.models.action import ActionId
 from pns.models.observation import DEPARTED_PERCEIVED_TYPE
 from pns.models.picshare import PicshareError, decode_reply_target
 from pns.models.picshare_pack import PicshareAccountCatalog, load_picshare_accounts
+from pns.models.promise import DAY_WORDS
 from pns.runtime.autonomy.context import DIALOGUE_OUTPUT_RULES, GenerationContext
 from pns.runtime.autonomy.generation import (
     GenerationError, LineGenerator, _FailureReason, _LocalGenerationError,
@@ -91,6 +92,18 @@ _QUIET_TOGETHER = (
 )
 _NOTHING_TO_SAY = (
     "如果这一刻没有自然开口的必要，或者想说的跟刚才差不多，只输出 <ABSTAIN>。"
+)
+# 约定由说话人自己标（pns/models/promise.py）。措辞是 1-1 试演定下来的；"只是最后贴
+# 上去的"那句治的是一试演就把每句话都往约定上说满。
+_PROMISE_TAG = (
+    "如果这一句是你在跟人约好以后要一起做、或者替对方做的一件具体的事，或者是你答应了"
+    "对方这样的约，在这句话的最后加上 <约定:哪天>，哪天只能从这些里挑："
+    + "、".join(DAY_WORDS)
+    + "。分不清的时候想一想：到了那天，能不能问一句「做了没有」。"
+    "加油打气、客套、只跟自己有关的打算、唱的歌词、没说准哪天的、现在当场就做的，都不要加。"
+    "早就定好的演出、比赛、考试，到时候一起加油、一起上台，也不算约，不要加。"
+    "不用为了加这个特意去约人。先照你平时的样子把话说好，该顾到谁就顾到谁，"
+    "这个标记只是最后贴上去的。跟 <告别> 可以一起加。"
 )
 # 10-09 维护者的原话：自己剪视频时会念叨"这里剪一下，这里做个代理"。原来那句
 # 对所有独处的人都说"不出声"，模型照做，于是干活的人也一声不吭。
@@ -546,6 +559,7 @@ def render_situation(
             "（比如说晚安、说先下线了、说先走了），在这句话的最后加上 <告别>。"
             "不是道别就不要加。"
         )
+        parts.append(_PROMISE_TAG)
     return "\n\n".join(parts)
 
 
