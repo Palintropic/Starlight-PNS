@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState, type KeyboardEvent } from 'react';
+import { lazy, useCallback, useEffect, useState, type KeyboardEvent } from 'react';
 import ReviewDashboard from './ReviewDashboard';
-import WorldEditor from './world/WorldEditor';
+import LazyPage from './LazyPage';
 import SetupWizard from './SetupWizard';
 import Login from './Login';
 import AccountLink from './AccountLink';
@@ -23,6 +23,9 @@ import {
 import { PrincipalProvider } from './PrincipalProvider';
 import WorldOverview from './WorldOverview';
 import './App.css';
+
+// Carries a code editor bigger than everything else here together, and few visits open it.
+const WorldEditor = lazy(() => import('./world/WorldEditor'));
 
 type Tab = 'overview' | 'simulate' | 'review' | 'world' | 'worlds' | 'models' | 'accounts';
 
@@ -257,7 +260,7 @@ function App() {
           </div>
         )}
         <main className="pivot-item" role="tabpanel" aria-labelledby={`pivot-${tab}`} key={tab}>
-          {tab === 'overview' ? <WorldOverview /> : tab === 'simulate' && canOperate ? <Simulate /> : tab === 'review' ? <ReviewDashboard /> : tab === 'world' ? <WorldEditor /> : tab === 'accounts' && canManageAccounts ? <Accounts /> : tab === 'models' && canManageAccounts ? <ModelSettings /> : <PersistentWorlds />}
+          {tab === 'overview' ? <WorldOverview /> : tab === 'simulate' && canOperate ? <Simulate /> : tab === 'review' ? <ReviewDashboard /> : tab === 'world' ? <LazyPage><WorldEditor /></LazyPage> : tab === 'accounts' && canManageAccounts ? <Accounts /> : tab === 'models' && canManageAccounts ? <ModelSettings /> : <PersistentWorlds />}
         </main>
         <footer className="command-bar">
           <span className="command-bar-account" title={principal ? `principal ${principal.principal_id}` : undefined}>{principal ? `${principal.username} · ${principal.role}` : null}</span>
