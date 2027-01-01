@@ -557,16 +557,28 @@ class PromptScopeTests(MvpTestCase):
                     SENTINEL[other], whole, f"{other} 的记忆漏进了 {owner} 的提示词"
                 )
 
-    def test_a_planted_memory_never_reaches_the_audit_the_result_or_the_archive(self):
+    def test_the_judge_reads_only_the_speakers_own_memory_and_keeps_no_copy(self):
         world = self.create()
         self.plant_memories(world.state)
         self.advance(world, 10)
         world.checkpoint("test")
 
-        judged = json.dumps(self.provider.judgements, ensure_ascii=False)
-        for cid in CHARACTERS:
-            # 判分只看那一句话，不看任何人的记忆。
-            self.assertNotIn(SENTINEL[cid], judged)
+        # 判分看得到说话人开口前想起的那几行，否则提起真事会被当成编的；别人的
+        # 记忆一个字都不许进。
+        judged_speakers = set()
+        for call in self.provider.judgements:
+            whole = call["system"] + json.dumps(call["messages"], ensure_ascii=False)
+            speakers = [
+                cid
+                for cid in CHARACTERS
+                if f"轮，{self.registry.character_name(cid)}说：" in whole
+            ]
+            self.assertEqual(len(speakers), 1, "这次判分认不出是谁说的")
+            judged_speakers.add(speakers[0])
+            for cid in CHARACTERS:
+                check = self.assertIn if cid == speakers[0] else self.assertNotIn
+                check(SENTINEL[cid], whole)
+        self.assertEqual(judged_speakers, set(CHARACTERS))
         # 存档里当然有它自己那条记忆；但**事件、观察、Agency 记录**里不该有。
         events = json.dumps(world.state.events.to_dict(), ensure_ascii=False)
         observations = json.dumps(world.state.observations.to_dict(), ensure_ascii=False)

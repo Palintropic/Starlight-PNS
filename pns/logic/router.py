@@ -357,6 +357,17 @@ def _format_grounded_evidence(grounded_evidence: dict | None) -> str:
         lines.append(f"- 互动目标帖子：{_quoted({'account': str(handle), 'text': str(text)})}")
     for rumor in grounded_evidence.get("rumor_lines") or ():
         lines.append(f"- 刷到的传闻：{_quoted(str(rumor))}")
+    recalled = [
+        str(line).removeprefix("- ") for line in grounded_evidence.get("recalled_memories") or ()
+    ]
+    if recalled:
+        # 召回行是截断过的摘要。不说清楚，判分会拿"开头"去否定后半句，或者反过来
+        # 把没写出来的细节也当成有依据。
+        lines.append(
+            "- 角色开口前想起的旧事（「我」是角色本人；引文只有开头。能证明这些事发生过，"
+            "不能证明没写出来的细节；注明是网上看到的，只能证明 ta 看到过这个说法）："
+            f"{_quoted(recalled)}"
+        )
     if not lines:
         return ""
     return "【生成前冻结证据快照】\n" + "\n".join(lines) + "\n\n"
