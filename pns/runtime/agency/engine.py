@@ -847,7 +847,7 @@ class AgencyEngine:
             acted_detail[FAREWELL_DETAIL_KEY] = True
         if proposal.action_id in _SPEECH_ACTIONS:
             # 策略只说了哪个词；换成哪天由这里按开口的时刻算。
-            promise = promise_detail(decision.detail.get(PROMISE_DETAIL_KEY), self.clock)
+            promise = promise_detail(decision.detail.get(PROMISE_DETAIL_KEY), proposed_at)
             if promise is not None:
                 acted_detail[PROMISE_DETAIL_KEY] = promise
         dropped = dropped_detail(decision.detail.get(PROMISE_DROPPED_DETAIL_KEY))
@@ -1172,12 +1172,14 @@ class AgencyEngine:
         ):
             verdict = AgencyOutcome.REJECTED_STALE
             detail.update(reason="arrangement_stale")
-            for key in _SPOKEN_DETAIL_KEYS:
-                detail.pop(key, None)
         if verdict.acted:
             refusal = self._commit_refusal(plan)
             if refusal is not None:
                 verdict, detail = refusal
+        if not verdict.acted:
+            # 不管从哪条路没说成，标记都不留。
+            for key in _SPOKEN_DETAIL_KEYS:
+                detail.pop(key, None)
 
         if isinstance(plan.audit, GenerationAudit):
             # 凭据进审计细节，而且是**唯一**一份可以在存档里重新读出来的副本：
