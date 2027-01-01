@@ -23,6 +23,7 @@ from typing import Callable, Optional
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from pns.runtime import content_registry, provider_txn
@@ -382,7 +383,9 @@ def create_app(
     # 挂在所有 API/WS 路由之后，作为兜底：`dashboard/` 是唯一前端（`npm run
     # build` 产出 dist/），未构建时给出提示而不是裸 404。
     if dist.exists():
-        app.mount("/", StaticFiles(directory=str(dist), html=True), name="dashboard")
+        # 只压缩前端静态文件；API 和实时消息不经过这里。
+        files = StaticFiles(directory=str(dist), html=True)
+        app.mount("/", GZipMiddleware(files, minimum_size=1024, compresslevel=6), name="dashboard")
     else:
         @app.get("/")
         def index():
