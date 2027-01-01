@@ -1003,6 +1003,19 @@ class TestPicshareS2ReviewFixes(unittest.TestCase):
                 self.assertIsNotNone(passed)
                 self.assertIn("FREEZE_MARKER_POST", str(passed))
 
+                # 想起来的旧事也要到判分手里，一行不多、一行不少
+                recalled = ("- 3 天前｜情节：RECALLED_MARKER", "- 昨天｜约定：另一件")
+                adapters.auditor.audit(
+                    dataclasses.replace(
+                        req,
+                        grounded_evidence=dataclasses.replace(
+                            req.grounded_evidence, recalled_memories=recalled
+                        ),
+                    )
+                )
+                passed = mock_judge.call_args.kwargs["grounded_evidence"]
+                self.assertEqual(passed["recalled_memories"], list(recalled))
+
     def test_f3_reject_browsed_self_correction_and_sync_working_memory_projection(self):
         from pns.runtime.memory.encoder import MemoryEncoderError
 

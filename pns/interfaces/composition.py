@@ -734,6 +734,11 @@ class WorldControlPlane:
                             request.grounded_evidence.to_dict()["picshare_target_snapshot"]
                         ),
                         "rumor_lines": list(request.grounded_evidence.rumor_lines),
+                        # 生成时进了提示词的那几行。判分看不到，角色提起真事就会被
+                        # 当成编的。
+                        "recalled_memories": list(
+                            request.grounded_evidence.recalled_memories
+                        ),
                     }
                     if request.grounded_evidence is not None
                     else None

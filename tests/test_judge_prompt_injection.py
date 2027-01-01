@@ -85,8 +85,28 @@ class UntrustedTextStaysQuotedTests(unittest.TestCase):
             ATTACK,
         )
 
+    def test_a_recalled_memory(self):
+        self.assert_contained(
+            prompt_for(grounded_evidence={"recalled_memories": ["a", ATTACK]}),
+            prompt_for(grounded_evidence={"recalled_memories": ["a", "b"]}),
+            ["a", ATTACK],
+        )
+
     def test_chinese_stays_readable(self):
         self.assertIn('"バカ、早く寝なよ。"', prompt_for("バカ、早く寝なよ。"))
+
+
+class RecalledMemoryEvidenceTests(unittest.TestCase):
+    LINE = "- 3 天前｜情节：绘名说了一句话，开头是「明天一起去」"
+
+    def test_the_judge_reads_what_the_character_recalled(self):
+        prompt = prompt_for(grounded_evidence={"recalled_memories": [self.LINE]})
+        self.assertIn("开口前想起的旧事", prompt)
+        self.assertIn("只能证明 ta 看到过这个说法", prompt)
+        self.assertIn(self.LINE.removeprefix("- "), prompt)
+
+    def test_nothing_recalled_leaves_the_prompt_unchanged(self):
+        self.assertEqual(prompt_for(grounded_evidence={"recalled_memories": []}), prompt_for())
 
 
 if __name__ == "__main__":
