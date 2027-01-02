@@ -668,6 +668,24 @@ class AgencyEngine:
         closure = self._closure(due, self._require_character(due))
         return self._issue(closure) if closure is not None else None
 
+    def closes_for_free(self, due: ActivationDue) -> bool:
+        """此刻是不是不问策略就能收尾。跟 closure_plan() 同一个判断，但不领浏览唤醒。
+
+        有一次还没领的浏览唤醒就不算免费收尾：直接问 closure_plan() 会当场领走它，
+        这条到期若接着按认知不可用收尾，那次唤醒就白白用掉了。
+        """
+        character_id = self._require_character(due)
+        state = self._state
+        if (
+            state.claimed_browse_wake.get(character_id) is None
+            and state.observations.latest_nonempty_picshare_browse_index(
+                character_id, state.consumed_browse_obs_index.get(character_id, -1)
+            )
+            is not None
+        ):
+            return False
+        return self.closure_plan(due) is not None
+
     def is_issued(self, plan: ProposalPlan) -> bool:
         """这份计划是不是本引擎此刻为它那条到期签发着的免费收尾。"""
         entry = self._issued.get(plan.due.due_id)

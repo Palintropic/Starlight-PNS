@@ -179,7 +179,10 @@ function describePause(pause: UsagePause): string {
         (pace.source === 'fallback' ? '（读不到额度，按固定次数）' : '') +
         `，23:00 前最多 ${pace.daytime} 次` +
         (!pace.night && pace.released !== undefined ? `，现在放到 ${pace.released} 次` : '') +
-        `，已用 ${pace.used} 次`,
+        `，已用 ${pace.used} 次` +
+        (!pace.night && pace.released !== undefined && pace.used > pace.released
+          ? `（比放出的多 ${pace.used - pace.released} 次，后面几段少放）`
+          : ''),
     );
   }
   return parts.join('，');

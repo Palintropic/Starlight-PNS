@@ -16,7 +16,9 @@
 # 算出每个请求的价，再乘上这一周平均每次生成带几个请求；不然安静的白天会把单价拉低，
 # 到了话多的深夜就不够。读数可能晚几分钟才跟上，再留 OWN_MARGIN 的余地。
 #
-# 白天的份分段放出（RELEASE_EVERY），免得一早就说完、之后整天没声。
+# 白天的份分段放出（RELEASE_EVERY），免得一早就说完、之后整天没声。一段用完时还有人
+# 等着接话，可以从后面的段预支几次（REPLY_LOAN）；放出的数是累计的，预支多少，后面
+# 自然少多少。
 #
 # 几条约束：
 #
@@ -71,6 +73,8 @@ DAYTIME_SHARE = 0.5
 # 白天的份每隔这么久放出一段，没用完的留着往后用。分段而不是匀速滴，是为了一段对话
 # 能接着说完；段太长又会一早说完、之后整天没声。
 RELEASE_EVERY = timedelta(hours=2)
+# 一段用完之后，回话最多再用几次。上限越大，聊完之后安静得越久。
+REPLY_LOAN = 4
 
 
 @dataclass(frozen=True)
@@ -153,6 +157,11 @@ def daytime_released(daytime: int, clock: datetime, day_end: datetime) -> int:
     segments = -((start - _evening(day_end)) // RELEASE_EVERY)
     opened = max(1, min(segments, (clock - start) // RELEASE_EVERY + 1))
     return -(-daytime * opened // segments)
+
+
+def reply_limit(daytime: int, released: int) -> int:
+    """深夜之前，回话此刻最多用到第几次：放出的加预支的，不超过白天的份。"""
+    return max(released, min(daytime, released + REPLY_LOAN))
 
 
 def next_release(daytime: int, used: int, clock: datetime, day_end: datetime) -> datetime:
@@ -388,4 +397,5 @@ __all__ = [
     "is_night",
     "next_release",
     "own_price",
+    "reply_limit",
 ]
