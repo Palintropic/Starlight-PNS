@@ -10,7 +10,11 @@
 # 把别人花的也算进来：读数里已经少了那一份，单价再高一次，等于扣两遍。所以沿路记下
 # 读数和次数，任取两次之间来看：涨的点数是这里花的加上别处花的，于是每一段都给出单价
 # 的一个上界，取最低的那个，也就是别处最安静的那一段。读数是整数，涨 d 个点实际不到
-# d+1，按 d+1 算，所以不会算便宜。还没记够时用整周的数字，再不够就用起始值。
+# d+1，按 d+1 算。还没记够时用整周的数字，再不够就用起始值。
+#
+# 一次生成不都一样贵：选择不说的那次没有判分。所以沿路数的是请求（生成和判分都算），
+# 算出每个请求的价，再乘上这一周平均每次生成带几个请求；不然安静的白天会把单价拉低，
+# 到了话多的深夜就不够。读数可能晚几分钟才跟上，再留 OWN_MARGIN 的余地。
 #
 # 白天的份分段放出（RELEASE_EVERY），免得一早就说完、之后整天没声。
 #
@@ -49,11 +53,13 @@ DEFAULT_PERCENT_PER_CALL = 0.04
 # 读数和次数都够大才拿来算单价。
 CALIBRATE_MIN_PERCENT = 5.0
 CALIBRATE_MIN_CALLS = 50
-# 每多说这么多次记一笔读数；只用最近这么久的，说话的提示词变长、换了模型时跟得上。
-SAMPLE_EVERY_CALLS = 10
-# 两笔之间至少隔这么多次才拿来算：每次长短不一，要平均得开。取整的误差已经按最坏算，
-# 次数少只会让算出来的价偏高。
-OWN_MIN_CALLS = 30
+# 每多这么多个请求记一笔读数；只用最近这么久的，说话的提示词变长、换了模型时跟得上。
+SAMPLE_EVERY_REQUESTS = 10
+# 两笔之间至少隔这么多个请求才拿来算：每次长短不一，要平均得开。
+OWN_MIN_REQUESTS = 50
+OWN_MARGIN = 1.15
+# 一次生成最多带一次判分；这一周还没说过话时按最贵的算。
+MAX_REQUESTS_PER_CALL = 2.0
 SAMPLES_KEPT = timedelta(days=3)
 MAX_SAMPLES = 300
 # 周窗的重置时刻挪动超过这么多，算换了一个窗。
@@ -91,13 +97,13 @@ class DayPace:
 
 @dataclass(frozen=True)
 class PriceSample:
-    """某次读数那一刻：周额度用到百分之几，从这个窗的第一笔起说了几次。"""
+    """某次读数那一刻：周额度用到百分之几，从这个窗的第一笔起发了几个请求。"""
 
     at: str
     account: str
     weekly_resets_at: str
     percent: float
-    calls: int
+    requests: int
 
     def __post_init__(self) -> None:
         for moment in (self.at, self.weekly_resets_at):
@@ -105,8 +111,8 @@ class PriceSample:
                 raise ValueError("sample time")
         if type(self.percent) not in (int, float) or not 0 <= self.percent < float("inf"):
             raise ValueError("percent")
-        if type(self.calls) is not int or self.calls < 0:
-            raise ValueError("calls")
+        if type(self.requests) is not int or self.requests < 0:
+            raise ValueError("requests")
 
     def same_window(self, other: "PriceSample") -> bool:
         moved = datetime.fromisoformat(self.weekly_resets_at) - datetime.fromisoformat(
@@ -116,13 +122,12 @@ class PriceSample:
 
 
 def own_price(samples: Sequence[PriceSample]) -> Optional[float]:
-    """这里自己说一次最多占几个百分点；记得还不够时是 None。"""
+    """这里自己一个请求最多占几个百分点；记得还不够时是 None。"""
     bounds = [
-        (later.percent - earlier.percent + 1) / (later.calls - earlier.calls)
+        (later.percent - earlier.percent + 1) / (later.requests - earlier.requests)
         for index, earlier in enumerate(samples)
         for later in samples[index + 1 :]
-        if later.calls - earlier.calls >= OWN_MIN_CALLS
-        and later.percent >= earlier.percent
+        if later.requests - earlier.requests >= OWN_MIN_REQUESTS
         and earlier.same_window(later)
     ]
     return min(bounds, default=None)
@@ -162,11 +167,13 @@ def next_release(daytime: int, used: int, clock: datetime, day_end: datetime) ->
 
 
 def percent_per_call(weekly_percent: float, calls: int, own: Optional[float] = None) -> float:
-    """每次花多少。`own` 是 own_price() 的上界；它跟整周的平均都偏高，取低的。"""
+    """每次花多少。量得出自己的价（`own`）就只用它：整周的平均会混进别处花的，刚换过
+    账号时还会混进旧账号的次数。"""
+    if own is not None:
+        return own
     if weekly_percent < CALIBRATE_MIN_PERCENT or calls < CALIBRATE_MIN_CALLS:
-        return DEFAULT_PERCENT_PER_CALL if own is None else own
-    average = weekly_percent / calls
-    return average if own is None else min(average, own)
+        return DEFAULT_PERCENT_PER_CALL
+    return weekly_percent / calls
 
 
 def day_target(
@@ -200,10 +207,12 @@ class UsagePacer:
         state_path: Path,
         *,
         calls_since: Callable[[datetime], int],
+        requests_since: Callable[[datetime], int],
         clock: Callable[[], datetime] = _utcnow,
     ) -> None:
         self._path = Path(state_path)
         self._calls_since = calls_since
+        self._requests_since = requests_since
         self._clock = clock
         self._lock = threading.RLock()
         self._days: Dict[str, DayPace] = {}
@@ -235,17 +244,27 @@ class UsagePacer:
             if current is not None and current.day_start != day_start.isoformat():
                 current = None
             if current is not None and not self._outdated(current, weekly):
+                if (
+                    weekly is not None
+                    and weekly.used_percent >= WEEKLY_TARGET_PERCENT
+                    and current.target > used
+                ):
+                    # 单价估低了，或者别处花得多：余量不动，今天到此为止。
+                    current = replace(current, target=used)
+                    self._days[world_id] = current
+                    self._save()
                 return current
             if weekly is None:
                 pace = DayPace(day_start.isoformat(), FALLBACK_PER_DAY, SOURCE_FALLBACK)
             else:
+                calls = self._calls_since(weekly.resets_at - WEEK)
                 target = day_target(
                     weekly_percent=weekly.used_percent,
                     resets_in=weekly.resets_at - self._clock(),
                     day_left=day_end - clock,
                     used=used,
-                    calls=self._calls_since(weekly.resets_at - WEEK),
-                    own=own_price(self._samples),
+                    calls=calls,
+                    own=self._own_price_per_call(weekly.resets_at - WEEK, calls),
                 )
                 pace = DayPace(
                     day_start.isoformat(), target, SOURCE_QUOTA, weekly.resets_at.isoformat()
@@ -254,9 +273,21 @@ class UsagePacer:
             self._save()
             return pace
 
+    def _own_price_per_call(self, since: datetime, calls: int) -> Optional[float]:
+        oldest = self._clock() - SAMPLES_KEPT
+        per_request = own_price(
+            [kept for kept in self._samples if datetime.fromisoformat(kept.at) >= oldest]
+        )
+        if per_request is None:
+            return None
+        ratio = MAX_REQUESTS_PER_CALL
+        if calls >= CALIBRATE_MIN_CALLS:
+            ratio = max(1.0, self._requests_since(since) / calls)
+        return per_request * ratio * OWN_MARGIN
+
     def _sample(self, reading: QuotaReading) -> None:
-        """同一份读数只看一次；次数数到读数那一刻为止，之后说的还没算进读数里。"""
-        if self._sampled_at is not None and reading.read_at <= self._sampled_at:
+        """同一份读数只看一次；请求数到读数那一刻为止，之后的还没算进读数里。"""
+        if reading.read_at == self._sampled_at:
             return
         self._sampled_at = reading.read_at
         sample = PriceSample(
@@ -264,17 +295,24 @@ class UsagePacer:
             account=reading.account_fingerprint,
             weekly_resets_at=reading.weekly.resets_at.isoformat(),
             percent=reading.weekly.used_percent,
-            calls=0,
+            requests=0,
         )
         last = self._samples[-1] if self._samples else None
+        if last is not None and reading.read_at < datetime.fromisoformat(last.at):
+            # 时钟往回拨过，前后对不上了：从头记。
+            self._samples, last = [], None
         if last is not None and last.same_window(sample):
-            since = datetime.fromisoformat(last.at)
-            if reading.read_at <= since:
-                return
-            said = self._calls_since(since) - self._calls_since(reading.read_at)
-            if said < SAMPLE_EVERY_CALLS:
-                return
-            sample = replace(sample, calls=last.calls + said)
+            if sample.percent < last.percent:
+                # 同一个窗里读数变小：额度调过，跨着这一下量出来的价是假的。
+                self._samples = [
+                    kept for kept in self._samples if not kept.same_window(sample)
+                ]
+            else:
+                since = datetime.fromisoformat(last.at)
+                sent = self._requests_since(since) - self._requests_since(reading.read_at)
+                if sent < SAMPLE_EVERY_REQUESTS:
+                    return
+                sample = replace(sample, requests=last.requests + sent)
         oldest = reading.read_at - SAMPLES_KEPT
         self._samples = [
             kept

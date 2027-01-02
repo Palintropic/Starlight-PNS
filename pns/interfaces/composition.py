@@ -472,6 +472,7 @@ class WorldControlPlane:
                         pacer=UsagePacer(
                             self._usage_ledger.root / PACE_FILE,
                             calls_since=self._siwc_calls_since,
+                            requests_since=self._siwc_requests_since,
                             clock=self._usage_ledger.now,
                         ),
                     )
@@ -490,6 +491,15 @@ class WorldControlPlane:
             if record.protocol == "openai_siwc"
             and record.path == PATH_GENERATION
             and record.operation == OPERATION_OK
+        )
+
+    def _siwc_requests_since(self, since: datetime) -> int:
+        """套餐线路从那时起发成了几个请求，生成和判分都算：花额度的是请求。"""
+        records, _ = self._usage_ledger.read(since)
+        return sum(
+            1
+            for record in records
+            if record.protocol == "openai_siwc" and record.operation == OPERATION_OK
         )
 
     def _siwc_fingerprint(self) -> Optional[str]:
