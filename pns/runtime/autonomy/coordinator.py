@@ -796,6 +796,8 @@ class AutonomousRuntime:
         就能结案的节拍不停，轮与轮之间还有回话等着也不停。别的来源正在故障时照常
         登记，免得那边一解除就以为可以说话了。
         """
+        if self._fault_sources - {FAULT_PACE}:
+            return False
         if due is not None and _is_reply(due):
             return self._may_lend(self.clock)
         if self._fault_sources:
@@ -804,8 +806,8 @@ class AutonomousRuntime:
             return self._reply_can_go()
         return self._may_lend(self.clock) and self._agency.closes_for_free(due)
 
-    def _reply_can_go(self) -> bool:
-        """有没有一条回话在等，而且轮到它时还有得用。
+    def _reply_can_go(self, by: Optional[datetime] = None) -> bool:
+        """有没有一条回话在等（给了 `by` 就得在那之前到期），而且轮到它时还有得用。
 
         等着的有两种：已经到期、上次没处理成要重试的；和下一个到期时刻的。
         """
@@ -815,11 +817,13 @@ class AutonomousRuntime:
         if next_at is None:
             return False
         moment = _ceil_minute(next_at)
+        if by is not None and moment > by:
+            return False
         return any(
             _is_reply(item) for item in self._scheduler.preview_due(moment)
         ) and self._may_lend(moment)
 
-    def _lend_to_replies(self) -> None:
+    def _lend_to_replies(self, target: datetime) -> None:
         """正等着今天的份、却有回话马上到期：还有得用的话，走下一步之前先放开。
 
         到期在时钟步里就会按不可用收尾，所以必须赶在那一步之前。按时钟放开，不按
@@ -830,7 +834,7 @@ class AutonomousRuntime:
             return
         # 时钟可能已经走过了上一次对齐的那一刻，先按现在重算。
         self._pace = self._plan_pace()
-        if not self._reply_can_go():
+        if not self._reply_can_go(by=target):
             return
         self._ledger(
             lambda state: state.set_cognition(
@@ -875,7 +879,8 @@ class AutonomousRuntime:
             pending = sorted(pending, key=lambda due: (due.fired_at, not _is_reply(due)))
         for due in pending:
             if paced and not _is_reply(due) and any(
-                _is_reply(other) for other in self._agency.pending_due()
+                _is_reply(other) and other.fired_at <= due.fired_at
+                for other in self._agency.pending_due()
             ):
                 # 回话没办成、要重试：节拍等它。先办节拍会停下，重试时就没得用了。
                 break
@@ -1426,7 +1431,7 @@ class AutonomousRuntime:
                     or (keep_going is not None and not keep_going())
                 ):
                     break
-                self._lend_to_replies()
+                self._lend_to_replies(target)
                 tick, transitions = self._clock_step_locked(target)
                 steps += 1
             due_ids.extend(tick.due_ids)

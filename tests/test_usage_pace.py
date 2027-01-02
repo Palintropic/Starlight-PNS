@@ -498,6 +498,16 @@ class ReplyLoanTests(PacedWorldCase):
         self.step(world, 720, 721)
         self.assertEqual(self.spoken(world), 8, "07:00 放出新的一段，那句接得上")
 
+    def test_the_hold_stays_until_the_minute_the_reply_is_due(self):
+        self.delay = 3
+        world = self.morning()
+        self.wake(world, "a", 610)
+        self.wake(world, "beat", 613, "mizuki")  # 613 绘名回完，这条节拍让它停下
+        self.step(world, 609, 615)
+        self.assertEqual(world.clock_worker.status()["cognition_causes"], ["fault"])
+        self.step(world, 616, 616)
+        self.assertEqual(self.spoken(world), 3)
+
     def test_a_slower_reply_is_not_stepped_over_in_a_catch_up(self):
         self.delay = 3
         world = self.morning()
