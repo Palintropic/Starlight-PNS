@@ -27,6 +27,7 @@ from pns.interfaces.composition import WorldControlPlane
 from pns.interfaces.usage_meter import MeteredClient, UsageMeter
 from pns.logic import openai_responses
 from pns.models.agency import AgencyBudget, AgencyOutcome
+from pns.runtime.autonomy.generation import GenerationError
 from pns.runtime.codex_quota import QuotaReading, QuotaWindow, account_fingerprint, save_quota
 from pns.runtime.usage_breaker import CONTROL_ENFORCE, CONTROL_OBSERVE, UsageBreaker
 from pns.runtime.usage_pace import (
@@ -365,8 +366,27 @@ class ReplyLoanTests(PacedWorldCase):
         fixed.start()
         self.addCleanup(fixed.stop)
 
+    delay = 1
+    truncate = 0
+
     def adapters(self):
-        return replace(super().adapters(), budget=AgencyBudget(reply_delay_minutes=1))
+        adapters = super().adapters()
+
+        def policy(state):
+            inner = adapters.policy_factory(state)
+            generate = inner._generator.generate
+
+            def once(context):
+                if self.truncate:
+                    self.truncate -= 1
+                    raise GenerationError("没说完", retryable=True)
+                return generate(context)
+
+            inner._generator.generate = once
+            return inner
+
+        return replace(adapters, policy_factory=policy,
+                       budget=AgencyBudget(reply_delay_minutes=self.delay))
 
     def morning(self, allowance=50):
         world = self.open_siwc(allowance)
@@ -446,6 +466,67 @@ class ReplyLoanTests(PacedWorldCase):
         self.step(world, 609, 625)
         wait_for(lambda: self.pace(world)["holding"], what="预支用完")
         self.assertEqual(len(world.state.cognition.intervals), before + 1)
+
+    def test_the_last_daytime_segment_never_borrows_from_the_night(self):
+        world = self.morning()
+        self.go(world, 1562)  # 21:02，白天的 18 次全放出来了
+        self.wake(world, "a", 1570)
+        self.step(world, 1569, 1595)
+        self.assertEqual(self.spoken(world), 9, "半小时里回话最多 8 句，加开头那句")
+        self.wake_many(world, "b", (1610, 1650))
+        self.step(world, 1609, 1670)
+        self.assertEqual(self.plan.calls, 18)
+
+    def test_a_reply_that_has_to_be_tried_again_keeps_its_turn(self):
+        world = self.morning()
+        self.wake(world, "a", 610)
+        self.wake(world, "beat", 612, "ena")  # 612 该回话的是瑞希
+        self.step(world, 609, 611)
+        self.assertEqual(self.spoken(world), 2, "这一段用完了")
+        self.truncate = 2  # 下一句头两次没说完整，第三次才成
+        self.step(world, 612, 612)
+        self.assertEqual(self.truncate, 0)
+        self.assertEqual(self.spoken(world), 3)
+        self.assertEqual(self.replies(world, AgencyOutcome.REJECTED_UNAVAILABLE), [])
+        self.assertIs(self.record(world, "beat").outcome, AgencyOutcome.REJECTED_UNAVAILABLE)
+
+    def test_a_reply_due_as_the_next_segment_opens_is_answered(self):
+        world = self.morning()
+        self.wake(world, "a", 714)  # 06:54 起，06:59 正好把预支用完
+        self.step(world, 713, 719)
+        self.assertEqual(self.spoken(world), 6)
+        self.step(world, 720, 721)
+        self.assertEqual(self.spoken(world), 8, "07:00 放出新的一段，那句接得上")
+
+    def test_a_slower_reply_is_not_stepped_over_in_a_catch_up(self):
+        self.delay = 3
+        world = self.morning()
+        self.wake(world, "a", 610)
+        self.wake(world, "beat0", 613, "mizuki")  # 613 该回话的是绘名，616 是瑞希
+        self.wake(world, "beat1", 616, "ena")
+        self.go(world, 650)
+        self.assertEqual(self.spoken(world), 6)
+
+    def test_an_unread_post_is_not_used_up_by_a_turn_that_cannot_speak(self):
+        world = self.morning()
+        self.wake(world, "a", 610)
+        self.wake(world, "beat", 612, "ena")  # 612 该回话的是瑞希
+        seen = type(world.state.observations)
+        with patch.object(seen, "latest_nonempty_picshare_browse_index", return_value=0), \
+                patch.object(type(world.state), "claim_browse_wake", return_value=True) as claim:
+            self.step(world, 609, 612)
+        self.assertIs(self.record(world, "beat").outcome, AgencyOutcome.REJECTED_UNAVAILABLE)
+        self.assertNotIn(self.record(world, "beat").due_id,
+                         [call.args[-1] for call in claim.call_args_list])
+
+    def test_the_status_does_not_say_waiting_while_a_talk_goes_on(self):
+        world = self.morning()
+        self.wake(world, "a", 610)
+        self.step(world, 609, 612)
+        wait_for(lambda: self.pace(world)["used"] == 3, what="借了一次")
+        pace = self.pace(world)
+        self.assertEqual((pace["holding"], pace["resumes_at"], pace["released"]), (False, None, 2))
+        self.assertEqual(world.clock_worker.status()["cognition_causes"], [])
 
     def test_nothing_is_borrowed_at_night_or_past_the_days_total(self):
         with patch("pns.runtime.usage_pace.FALLBACK_PER_DAY", 4):
