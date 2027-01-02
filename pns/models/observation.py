@@ -235,13 +235,11 @@ class ObservationLog:
         记忆层用它来确认一条观察确实是本会话产出的那一条 —— 手工拼出来的
         观察不该能长出记忆。
         """
-        for observation in self._observations:
-            if (
-                observation.observer_id == observer_id
-                and observation.source_event_id == source_event_id
-            ):
-                return observation
-        return None
+        # 走索引，不扫日志：恢复世界时每条记忆都要来查一次。
+        try:
+            return self._observations[self._keys[(source_event_id, observer_id)]]
+        except (KeyError, TypeError):
+            return None
 
     # ── 序列化 ──────────────────────────────────────────────────────────
     def to_dict(self) -> Dict:
