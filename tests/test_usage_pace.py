@@ -4,7 +4,8 @@
 #   1. 只会比操作员填的 N 少，不会多；一天中间重算不多给一整天的份；
 #   2. 没有可信读数时用固定次数；刚读到、或周窗换了才重算；重启不重算；
 #   3. 世界时间 23:00 之前最多用一半，分段放出；23:00 自动再开，05:00 换新的一天；
-#   4. 停着的时候一个请求都不发；只展示（observe）时完全不管。
+#   4. 一段用完时，等着的回话最多预支 REPLY_LOAN 次，节拍不行；当天总数不变；
+#   5. 停着的时候一个请求都不发；只展示（observe）时完全不管。
 #
 # 运行: python -m unittest tests.test_usage_pace
 import json
@@ -25,7 +26,7 @@ for _path in (str(REPO_ROOT), str(REPO_ROOT / "scripts"), str(REPO_ROOT / "tests
 from pns.interfaces.composition import WorldControlPlane
 from pns.interfaces.usage_meter import MeteredClient, UsageMeter
 from pns.logic import openai_responses
-from pns.models.agency import AgencyOutcome
+from pns.models.agency import AgencyBudget, AgencyOutcome
 from pns.runtime.codex_quota import QuotaReading, QuotaWindow, account_fingerprint, save_quota
 from pns.runtime.usage_breaker import CONTROL_ENFORCE, CONTROL_OBSERVE, UsageBreaker
 from pns.runtime.usage_pace import (
@@ -37,6 +38,7 @@ from pns.runtime.usage_pace import (
     daytime_released,
     is_night,
     next_release,
+    reply_limit,
 )
 from pns.runtime.usage_ledger import (
     CODE_USAGE_LIMIT,
@@ -126,6 +128,12 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(daytime=daytime, used=used, hours=hours):
                 self.assertEqual(
                     next_release(daytime, used, self.at(hours), DAY_END), self.at(expected))
+
+
+    def test_replies_may_borrow_four_but_never_from_the_night(self):
+        for daytime, released, expected in ((38, 26, 30), (38, 36, 38), (38, 38, 38), (2, 1, 2), (0, 0, 0)):
+            with self.subTest(daytime=daytime, released=released):
+                self.assertEqual(reply_limit(daytime, released), expected)
 
 
 class PacerTests(unittest.TestCase):
@@ -346,6 +354,106 @@ class PacedWorldTests(PacedWorldCase):
         wait_for(lambda: self.breaker.state == "probing", what="深夜开始试探")
         self.go(world, 251)
         self.assertEqual((self.plan.calls, self.breaker.state), (3, "open"))
+
+
+class ReplyLoanTests(PacedWorldCase):
+    """一句话会引来对方的回话，两个人一直聊得下去；白天 18 次，每段 2 次。"""
+
+    def setUp(self):
+        super().setUp()
+        fixed = patch("pns.runtime.usage_pace.FALLBACK_PER_DAY", 36)
+        fixed.start()
+        self.addCleanup(fixed.stop)
+
+    def adapters(self):
+        return replace(super().adapters(), budget=AgencyBudget(reply_delay_minutes=1))
+
+    def morning(self, allowance=50):
+        world = self.open_siwc(allowance)
+        self.go(world, 602)  # 05:02，第一段
+        wait_for(lambda: self.pace(world)["used"] == 0, what="新的一天")
+        return world
+
+    def step(self, world, start, end):
+        for minute in range(start, end + 1):
+            self.go(world, minute)
+
+    def replies(self, world, outcome):
+        return [r for r in world.state.agency.records()
+                if r.due_id.startswith("reply.activation:") and r.outcome is outcome]
+
+    def test_a_talk_goes_on_for_four_more_lines_and_the_next_segments_pay(self):
+        world = self.morning()
+        self.wake(world, "a", 610)
+        self.step(world, 609, 625)
+        self.assertEqual(self.spoken(world), 6, "这一段的 2 次，加预支的 4 次")
+        self.assertEqual(len(self.replies(world, AgencyOutcome.REJECTED_UNAVAILABLE)), 1)
+        wait_for(lambda: self.pace(world)["holding"], what="预支用完")
+        self.assertEqual(self.pace(world)["used"], 6)
+        self.assertEqual(self.pace(world)["resumes_at"], self.minute(960), "放到 8 次才又有得用")
+        self.wake_many(world, "b", (730, 850))
+        self.go(world, 860)
+        self.assertEqual(self.plan.calls, 6, "07:00、09:00 那两段已经预支掉了")
+        self.assertEqual(self.pace(world)["daytime"], 18)
+
+    def test_an_ordinary_turn_never_spends_the_loan(self):
+        world = self.morning()
+        self.wake(world, "a", 610)
+        for index, minute in enumerate((611, 612, 613, 614)):
+            self.wake(world, f"beat{index}", minute, "ena" if index % 2 else "mizuki")
+        self.step(world, 609, 630)
+        beats = [self.record(world, f"beat{index}").outcome for index in range(4)]
+        self.assertEqual(beats, [AgencyOutcome.REJECTED_UNAVAILABLE] * 4)
+        self.assertEqual(self.pace(world)["used"], 6)
+
+    def test_replies_go_before_an_ordinary_turn_in_the_same_minute(self):
+        world = self.morning()
+        # 节拍先排进队列，按触发顺序本来在前。
+        self.wake(world, "beat", 611, "mizuki")
+        self.wake(world, "a", 610)
+        self.step(world, 609, 611)
+        self.assertEqual(self.spoken(world), 2)
+        self.assertEqual(len(self.replies(world, AgencyOutcome.ACTED)), 1)
+        self.assertIs(self.record(world, "beat").outcome, AgencyOutcome.REJECTED_UNAVAILABLE)
+
+    def test_a_catch_up_lends_no_more_than_a_live_talk(self):
+        world = self.morning()
+        self.wake(world, "a", 610)
+        for index, minute in enumerate((611, 612, 613)):  # 途中停三次，也要放开三次
+            self.wake(world, f"beat{index}", minute, "ena" if index % 2 else "mizuki")
+        self.go(world, 640)
+        self.assertEqual((self.spoken(world), self.pace(world)["used"]), (6, 6))
+
+    def test_a_restart_in_the_middle_lends_no_more(self):
+        world = self.morning()
+        self.wake(world, "a", 610)
+        self.step(world, 609, 613)
+        self.assertEqual(self.spoken(world), 4)
+        self.service.close("nightcord")
+        self.breaker = self.new_breaker()
+        world = self.service.restore("nightcord", adapters=self.adapters(), clock=FAST,
+                                     wall_clock=self.wall)
+        world.clock_worker.start_cognition(50)
+        self.wake(world, "b", 620)
+        self.step(world, 614, 640)
+        self.assertEqual(self.spoken(world), 6, "重启前借过的 2 次照算，只剩 2 次")
+        self.assertIs(self.record(world, "b").outcome, AgencyOutcome.REJECTED_UNAVAILABLE)
+
+    def test_a_talk_with_nobody_else_around_holds_only_once(self):
+        world = self.morning()
+        before = len(world.state.cognition.intervals)
+        self.wake(world, "a", 610)
+        self.step(world, 609, 625)
+        wait_for(lambda: self.pace(world)["holding"], what="预支用完")
+        self.assertEqual(len(world.state.cognition.intervals), before + 1)
+
+    def test_nothing_is_borrowed_at_night_or_past_the_days_total(self):
+        with patch("pns.runtime.usage_pace.FALLBACK_PER_DAY", 4):
+            world = self.open_siwc()
+            self.go(world, 241)
+            self.wake(world, "a", 250)
+            self.step(world, 249, 265)
+            self.assertEqual(self.plan.calls, 4)
 
 
 class ObservedWorldTests(PacedWorldCase):

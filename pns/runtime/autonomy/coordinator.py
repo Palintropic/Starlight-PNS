@@ -88,8 +88,14 @@ from pns.runtime.formal_world import (
 )
 from pns.runtime.agency.context import upcoming_routine
 from pns.runtime.rhythm import RhythmDirector
-from pns.runtime.scheduler import PersistentScheduler
-from pns.runtime.usage_pace import daytime_released, daytime_share, is_night, next_release
+from pns.runtime.scheduler import REPLY_ACTIVATION_PREFIX, PersistentScheduler
+from pns.runtime.usage_pace import (
+    daytime_released,
+    daytime_share,
+    is_night,
+    next_release,
+    reply_limit,
+)
 from pns.world.occasions import describe_today
 
 # 已经是这些原因时 Stop 什么都不写：授权本来就没开，或已经关了。
@@ -107,6 +113,11 @@ _RECENT = 20
 # 超过就按一次可重试的失败交回，到期仍待处理（不落任何记录）。
 _QUIET_RECHECKS = 3
 _AUDIT_RECENT_LINES = 12
+
+
+def _is_reply(item) -> bool:
+    """一条排期或到期是不是回话机会。前缀是保留的，只有系统排得进来。"""
+    return item.activation_id.startswith(REPLY_ACTIVATION_PREFIX)
 
 
 class AllowanceSpentToday(ValueError):
@@ -185,6 +196,8 @@ class AutonomousRuntime:
         self._usage_breaker = usage_breaker
         self._fault_sources: Set[str] = set()
         self._pace: Optional[Dict] = None
+        # 此刻回话最多用到第几次（含预支）。只给 _sync_pace 用，不进状态投影。
+        self._reply_limit = 0
 
         # 已经绑在这个会话上的服务原样复用；没有的才建。协调器不是它们的
         # 拥有者，只是它们的编排者 —— 所以它绝不会造出第二份权威。
@@ -544,7 +557,7 @@ class AutonomousRuntime:
                     closure = self._agency.closure_plan(due)
                     if closure is not None:
                         return self._record(self._commit_admitted(due, closure, attempt))
-                self._sync_pace(may_clear=False)
+                self._sync_pace(may_clear=False, due=due)
                 closed = self._close_if_unavailable(due, attempt)
                 if closed is not None:
                     return closed
@@ -721,6 +734,7 @@ class AutonomousRuntime:
         daytime = daytime_share(target)
         night = is_night(self.clock, end)
         released = target if night else daytime_released(daytime, self.clock, end)
+        self._reply_limit = released if night else reply_limit(daytime, released)
         holding = used >= released
         resumes = None
         if holding:
@@ -736,20 +750,74 @@ class AutonomousRuntime:
             "source": pace.source,
         }
 
-    def _sync_pace(self, wall: Optional[datetime] = None, *, may_clear: bool = True) -> None:
+    def _sync_pace(
+        self,
+        wall: Optional[datetime] = None,
+        *,
+        may_clear: bool = True,
+        due: Optional[ActivationDue] = None,
+    ) -> None:
         """今天（或白天到此刻放出）的次数用完就停下，到点再开。调用方持着闸门。
 
         处理每条到期之前也要问一次：一轮里可能连着处理好几条，只在轮初问会超。
         只数已经落账的次数，跟每日上限一样：一个世界只有时钟 worker 一个线程在逐条处理。
+
+        `due` 是回话时可以用到预支的上限；节拍不行，照样停下。
         """
         if self._usage_breaker is None or not self._running:
             return
         self._pace = self._plan_pace()
         holding = self._pace is not None and self._pace["holding"]
+        if holding and self._may_lend() and self._lending(due):
+            return
         if holding and FAULT_PACE not in self._fault_sources:
             self.begin_fault(wall=wall, source=FAULT_PACE)
         elif not holding and may_clear and FAULT_PACE in self._fault_sources:
             self.clear_fault(wall=wall, source=FAULT_PACE)
+
+    def _may_lend(self) -> bool:
+        return self._pace is not None and self._pace["used"] < self._reply_limit
+
+    def _lending(self, due: Optional[ActivationDue]) -> bool:
+        """今天的份放到此刻已经用完，但预支还有：这一次先不停。
+
+        每停一次、开一次，认知时间线就长两段，所以能不停就不停：回话不停，不花次数
+        就能结案的节拍不停，轮与轮之间还有回话排着也不停。
+        """
+        if due is None:
+            return FAULT_PACE not in self._fault_sources and self._reply_is_next()
+        return _is_reply(due) or (
+            FAULT_PACE not in self._fault_sources
+            and self._agency.closure_plan(due) is not None
+        )
+
+    def _reply_is_next(self) -> bool:
+        next_minute = self.clock + timedelta(minutes=1)
+        return any(_is_reply(item) for item in self._scheduler.preview_due(next_minute))
+
+    def _lend_to_replies(self) -> None:
+        """正等着今天的份、却有回话马上到期：还能预支的话，走下一步之前先放开。
+
+        到期在时钟步里就会按不可用收尾，所以必须赶在那一步之前。按时钟放开，不按
+        锚点：时钟落后几分钟时，按锚点会把这条回话也算进停着的那一段。回话办完，
+        同一分钟的节拍或下一轮对齐会再停下。调用方持着闸门。
+        """
+        if self._fault_sources != {FAULT_PACE}:
+            return
+        if not self._reply_is_next():
+            return
+        # 时钟可能已经走过了上一次对齐的那一刻，先按现在重算。
+        self._pace = self._plan_pace()
+        if not self._may_lend():
+            return
+        self._ledger(
+            lambda state: state.set_cognition(
+                self._timeline(state).fault_cleared(
+                    log_length=len(state.agency), sim=self.clock, wall=self._wall(None)
+                )
+            )
+        )
+        self._fault_sources.discard(FAULT_PACE)
 
     @property
     def usage_breaker(self):
@@ -777,7 +845,11 @@ class AutonomousRuntime:
             ):
                 raise AutonomyError("max_results 必须是非负整数或 None")
         results = []
-        for due in self._agency.pending_due():
+        pending = self._agency.pending_due()
+        if self._pace is not None:
+            # 次数有限时，同一刻到期的先办回话：不让旁人的节拍用掉最后一次。
+            pending = sorted(pending, key=lambda due: not _is_reply(due))
+        for due in pending:
             if max_results is not None and len(results) >= max_results:
                 break
             with self._gate:
@@ -1325,6 +1397,7 @@ class AutonomousRuntime:
                     or (keep_going is not None and not keep_going())
                 ):
                     break
+                self._lend_to_replies()
                 tick, transitions = self._clock_step_locked(target)
                 steps += 1
             due_ids.extend(tick.due_ids)
