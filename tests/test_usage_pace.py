@@ -39,6 +39,8 @@ from pns.runtime.usage_pace import (
     daytime_released,
     is_night,
     next_release,
+    own_price,
+    percent_per_call,
     reply_limit,
 )
 from pns.runtime.usage_ledger import (
@@ -150,7 +152,8 @@ class PacerTests(unittest.TestCase):
             self.asked.append(since)
             return 0
 
-        return UsagePacer(self.path, calls_since=calls_since, clock=lambda: NOW)
+        return UsagePacer(self.path, calls_since=calls_since, requests_since=lambda _since: 0,
+                          clock=lambda: NOW)
 
     def plan(self, pacer=None, *, quota=None, used=0, hours=0, day=0, world="w"):
         shift = timedelta(days=day)
@@ -207,6 +210,165 @@ class PacerTests(unittest.TestCase):
         self.assertEqual(self.plan(world="other").source, SOURCE_FALLBACK)
 
 
+class OwnPriceTests(unittest.TestCase):
+    """两个来源一起花同一份周额度：这里每个请求 0.03 个点，别处随它。读数只给整数。"""
+
+    PRICE = 0.03
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "pace.json"
+        self.now, self.resets = NOW, NOW + timedelta(days=6)
+        self.calls, self.requests, self.spent, self.email = [], [], 0.0, EMAIL
+        self.pacer = self.new()
+
+    def new(self):
+        def since(moments):
+            return lambda start: sum(at >= start for at in getattr(self, moments))
+
+        return UsagePacer(self.path, calls_since=since("calls"), requests_since=since("requests"),
+                          clock=lambda: self.now)
+
+    def talk(self, count, *, others=0.0, spoken=True):
+        """生成几次；说出口的各带一次判分。`others` 是这段时间别处花掉的点数。"""
+        for index in range(count):
+            self.now += timedelta(minutes=1)
+            self.calls.append(self.now)
+            sent = 2 if spoken else 1
+            self.requests.extend([self.now] * sent)
+            self.spent += self.PRICE * sent + others / count
+            if index % 5 == 4:
+                self.read()
+
+    def read(self, day=0, used=0):
+        self.now += timedelta(seconds=1)
+        quota = replace(
+            reading(weekly=int(self.spent), resets_at=self.resets, at=self.now),
+            account_fingerprint=account_fingerprint(self.email))
+        shift = timedelta(days=day)
+        return self.pacer.plan("w", day_start=DAY_START + shift, day_end=DAY_END + shift,
+                               clock=DAY_START + shift, used=used, reading=quota)
+
+    def price(self):
+        return own_price(self.pacer._samples)
+
+    def counts(self):
+        return [sample.requests for sample in self.pacer._samples]
+
+    def test_what_others_spend_lowers_what_is_left_but_not_the_price(self):
+        self.read()
+        self.talk(50, others=20)
+        self.talk(100)
+        self.assertGreaterEqual(self.price(), self.PRICE, "只会偏高，不会算便宜")
+        self.assertLess(self.price(), self.PRICE * 1.25)
+        days = (self.resets - self.now) / timedelta(days=1)
+        fair = (90 - self.spent) / days / (self.PRICE * 2)
+        target = self.read(day=1).target
+        self.assertLess(target, fair)
+        self.assertGreater(target, fair * 0.7)
+        average = (90 - self.spent) / days / (self.spent / len(self.calls))
+        self.assertGreater(target, average * 1.5, "照整周平均算会少很多")
+
+    def test_the_price_is_never_below_the_real_one(self):
+        for others in (0, 0.3, 3, 30):
+            with self.subTest(others=others):
+                self.setUp()
+                self.read()
+                for _ in range(6):
+                    self.talk(20, others=others / 6)
+                    self.assertGreaterEqual(self.price() or 1, self.PRICE)
+
+    def test_a_quiet_day_does_not_make_the_talkative_night_look_cheap(self):
+        self.read()
+        self.talk(100, spoken=True)
+        self.talk(100, spoken=False)
+        per_call = self.pacer._own_price_per_call(self.resets - timedelta(days=7), 200)
+        self.assertGreaterEqual(per_call, self.PRICE * 1.5, "这一周平均每次带 1.5 个请求")
+        self.assertGreaterEqual(
+            self.pacer._own_price_per_call(self.now, 0), self.PRICE * 2, "没说过话按最贵算")
+
+    def test_too_little_to_measure_keeps_the_weekly_average(self):
+        self.read()
+        self.talk(24)
+        self.assertIsNone(self.price())
+        self.assertIsNone(self.pacer._own_price_per_call(NOW, 24))
+        self.assertEqual(percent_per_call(28, 214), 28 / 214)
+        self.assertEqual(percent_per_call(28, 214, 0.06), 0.06)
+        self.assertEqual(percent_per_call(6, 500, 0.06), 0.06, "换号之后旧号的次数不算数")
+
+    def test_a_new_week_remembers_the_price_but_never_measures_across_the_reset(self):
+        self.read()
+        self.talk(50)
+        before = self.price()
+        self.resets += timedelta(days=7)
+        self.spent = float(self.spent)  # 新的一周碰巧从同一个读数记起
+        self.read()
+        self.assertEqual(self.counts()[-1], 0)
+        self.assertEqual(self.price(), before)
+        fake = replace(self.pacer._samples[-1], requests=1000)
+        self.assertEqual(own_price([*self.pacer._samples[:-1], fake]), before)
+
+    def test_a_reading_that_drops_starts_the_measuring_over(self):
+        self.spent = 40.0
+        self.read()
+        self.talk(5)
+        self.spent = 35.0
+        self.read()
+        self.assertEqual(self.counts(), [0])
+        self.talk(80)
+        self.assertGreaterEqual(self.price(), self.PRICE)
+
+    def test_a_clock_set_back_starts_the_measuring_over(self):
+        self.read()
+        self.talk(50)
+        self.now -= timedelta(hours=3)
+        self.calls, self.requests = [], []
+        self.read()
+        self.assertEqual(self.counts(), [0])
+        self.talk(50)
+        self.assertGreaterEqual(self.price(), self.PRICE)
+
+    def test_another_account_starts_over_and_old_samples_go(self):
+        self.read()
+        self.talk(50)
+        self.now += timedelta(days=4)
+        self.assertIsNone(self.pacer._own_price_per_call(NOW, 50), "三天没动静，旧的不算数")
+        self.talk(5)
+        self.assertEqual(self.counts(), [110])
+        self.email = "other@example.com"
+        self.read()
+        self.assertEqual(self.counts(), [0])
+
+    def test_a_restart_keeps_the_samples_and_an_older_file_has_none(self):
+        self.read()
+        self.talk(50)
+        self.assertEqual(self.new()._samples, self.pacer._samples)
+        payload = json.loads(self.path.read_text())
+        for samples in (None, [{"at": "x"}], "no"):
+            with self.subTest(samples=samples):
+                payload.pop("samples", None)
+                if samples is not None:
+                    payload["samples"] = samples
+                self.path.write_text(json.dumps(payload))
+                self.assertEqual(self.new()._samples, [])
+
+    def test_requests_after_the_reading_wait_for_the_next_one(self):
+        self.read()
+        self.talk(5)
+        at = self.now + timedelta(seconds=1)
+        self.requests.extend([at] * 12 + [at + timedelta(seconds=30)] * 40)
+        self.now = at + timedelta(seconds=10)  # 这份读数之后又发了 40 个
+        self.read()
+        self.assertEqual(self.counts(), [0, 10, 22])
+
+    def test_the_day_ends_when_the_weekly_reserve_is_reached(self):
+        self.assertGreater(self.read().target, 100)
+        self.spent = 90.0
+        self.assertEqual(self.read(used=30).target, 30)
+        self.assertEqual(self.read(used=30).target, 30)
+
+
 class PacedWorldCase(PlanWorldCase):
     """真的世界和时钟 worker。没有读数、固定次数压到 4，好在几条到期里走到头。"""
 
@@ -220,7 +382,8 @@ class PacedWorldCase(PlanWorldCase):
         super().setUp()
 
     def new_breaker(self):
-        pacer = UsagePacer(self.usage / "pace.json", calls_since=lambda _since: 0, clock=self.wall)
+        pacer = UsagePacer(self.usage / "pace.json", calls_since=lambda _since: 0,
+                           requests_since=lambda _since: 0, clock=self.wall)
         return UsageBreaker(
             self.usage / "siwc_pause.json", clock=self.wall, control=self.control, pacer=pacer,
             quota_path=self.usage / "quota.json", fingerprint=lambda: account_fingerprint(EMAIL))
@@ -588,6 +751,7 @@ class CallCountTests(BreakerCase):
         self.assertEqual(len(ledger.read()[0]), 6)
         plane = SimpleNamespace(_usage_ledger=ledger)
         self.assertEqual(WorldControlPlane._siwc_calls_since(plane, since), 2)
+        self.assertEqual(WorldControlPlane._siwc_requests_since(plane, since), 3)
 
 
 if __name__ == "__main__":
