@@ -89,10 +89,8 @@ class EventStore:
         return tuple(self._events)
 
     def get(self, event_id: str) -> Event:
-        for event in self._events:
-            if event.event_id == event_id:
-                return event
-        raise EventStoreError(f"未知的 event_id: {event_id}")
+        # 走索引，不扫历史：恢复世界时每条 Agency 记录和记忆都要来查一次。
+        return self._events[self.sequence_of(event_id)]
 
     def sequence_of(self, event_id: str) -> int:
         try:
