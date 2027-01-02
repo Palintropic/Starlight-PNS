@@ -37,6 +37,8 @@ from pns.runtime.usage_pace import (
     daytime_released,
     is_night,
     next_release,
+    own_price,
+    percent_per_call,
 )
 from pns.runtime.usage_ledger import (
     CODE_USAGE_LIMIT,
@@ -196,6 +198,122 @@ class PacerTests(unittest.TestCase):
     def test_worlds_are_kept_apart(self):
         self.plan(quota=reading())
         self.assertEqual(self.plan(world="other").source, SOURCE_FALLBACK)
+
+
+class OwnPriceTests(unittest.TestCase):
+    """两个来源一起花同一份周额度：这里每次 0.05 个点，别处随它。读数只给整数。"""
+
+    PRICE = 0.05
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "pace.json"
+        self.now, self.resets = NOW, NOW + timedelta(days=6)
+        self.calls, self.others, self.email = [], 0.0, EMAIL
+        self.pacer = self.new()
+
+    def new(self):
+        return UsagePacer(self.path, clock=lambda: self.now,
+                          calls_since=lambda since: sum(at >= since for at in self.calls))
+
+    def talk(self, count, *, others=0.0, hours=1):
+        """这么久里说了几次，别处又花了几个点；每说 5 次读一次。"""
+        for index in range(count):
+            self.now += timedelta(hours=hours) / count
+            self.calls.append(self.now)
+            self.others += others / count
+            if index % 5 == 4:
+                self.read()
+
+    def read(self, day=0):
+        self.now += timedelta(seconds=1)
+        quota = replace(
+            reading(weekly=int(len(self.calls) * self.PRICE + self.others),
+                    resets_at=self.resets, at=self.now),
+            account_fingerprint=account_fingerprint(self.email))
+        shift = timedelta(days=day)
+        return self.pacer.plan("w", day_start=DAY_START + shift, day_end=DAY_END + shift,
+                               clock=DAY_START + shift, used=0, reading=quota)
+
+    def price(self):
+        return own_price(self.pacer._samples)
+
+    def test_what_others_spend_lowers_what_is_left_but_not_the_price(self):
+        self.read()
+        self.talk(100, others=20)
+        self.talk(150)
+        self.assertGreater(len(self.calls) * self.PRICE + self.others, 30)
+        self.assertGreaterEqual(self.price(), self.PRICE, "只会偏高，不会算便宜")
+        self.assertLess(self.price(), 0.06)
+        days = (self.resets - self.now) / timedelta(days=1)
+        fair = (90 - 32) / days / self.PRICE
+        target = self.read(day=1).target
+        self.assertLess(target, fair + 2)
+        self.assertGreater(target, fair * 0.8, "照整周平均算只有四成")
+
+    def test_the_price_is_never_below_the_real_one(self):
+        for others in (0, 0.3, 3, 30):
+            with self.subTest(others=others):
+                self.setUp()
+                self.read()
+                for _ in range(6):
+                    self.talk(40, others=others / 6)
+                    self.assertGreaterEqual(self.price() or 1, self.PRICE)
+
+    def test_too_little_to_measure_keeps_the_weekly_average(self):
+        self.read()
+        self.talk(29)
+        self.assertIsNone(self.price())
+        self.assertEqual(percent_per_call(28, 214, None), 28 / 214)
+        self.assertEqual(percent_per_call(28, 214, 0.06), 0.06)
+        self.assertEqual(percent_per_call(28, 1000, 0.06), 0.028)
+        self.assertEqual(percent_per_call(1, 10, 0.06), 0.06)
+
+    def test_a_new_week_remembers_the_price_but_never_measures_across_the_reset(self):
+        self.read()
+        self.talk(100)
+        before = self.price()
+        self.resets += timedelta(days=7)
+        self.calls, self.others = [], 0.0
+        self.read()
+        self.assertEqual(self.price(), before)
+        self.assertEqual(self.pacer._samples[-1].calls, 0)
+
+    def test_another_account_starts_over_and_old_samples_go(self):
+        self.read()
+        self.talk(100)
+        self.now += timedelta(days=4)
+        self.talk(10)
+        self.assertEqual([s.calls for s in self.pacer._samples], [110])
+        self.email = "other@example.com"
+        self.read()
+        self.assertEqual([s.calls for s in self.pacer._samples], [0])
+
+    def test_a_restart_keeps_the_samples_and_an_older_file_has_none(self):
+        self.read()
+        self.talk(100)
+        again = self.new()
+        self.assertEqual(again._samples, self.pacer._samples)
+        payload = json.loads(self.path.read_text())
+        for samples in (None, [{"at": "x"}], "no"):
+            with self.subTest(samples=samples):
+                payload.pop("samples", None)
+                if samples is not None:
+                    payload["samples"] = samples
+                self.path.write_text(json.dumps(payload))
+                self.assertEqual(self.new()._samples, [])
+
+    def test_a_reading_is_counted_once_and_later_calls_wait(self):
+        self.read()
+        self.talk(60)
+        asked = len(self.pacer._samples)
+        quota = reading(weekly=3, resets_at=self.resets, at=self.now)
+        for _ in range(3):
+            self.calls.extend([self.now + timedelta(seconds=5)] * 20)
+            self.pacer.plan("w", day_start=DAY_START, day_end=DAY_END, clock=DAY_START,
+                            used=0, reading=quota)
+        self.assertEqual(len(self.pacer._samples), asked)
 
 
 class PacedWorldCase(PlanWorldCase):
